@@ -33,12 +33,14 @@ bool muse_voice_in_call(void) { return s_in_call; }
 bool muse_voice_reply_waiting(void) { return false; }
 static bool s_sound_playing;   /* sound=true: Muse's sound.play clip plays */
 static float s_sound_progress = -1.0f;
+static uint32_t s_sound_session;
 bool muse_voice_sound_playing(void) { return s_sound_playing; }
 float muse_voice_sound_progress(void) { return s_sound_playing ? s_sound_progress : -1.0f; }
 float muse_voice_clip_progress(void) { return muse_voice_sound_progress(); }
-void muse_voice_set_stream_progress(float progress) { (void)progress; }
-void sim_services_set_sound(bool on) { s_sound_playing = on; if (!on) s_sound_progress = -1.0f; }
-void sim_services_set_sound_progress(float progress) { s_sound_progress = progress; s_sound_playing = progress >= 0; }
+uint32_t muse_voice_sound_session(void) { return s_sound_session; }
+void muse_voice_set_stream_progress(float progress) { sim_services_set_sound_progress(progress); }
+void sim_services_set_sound(bool on) { if (on && !s_sound_playing) s_sound_session++; s_sound_playing = on; if (!on) s_sound_progress = -1.0f; }
+void sim_services_set_sound_progress(float progress) { if (progress >= 0 && !s_sound_playing) s_sound_session++; s_sound_progress = progress; s_sound_playing = progress >= 0; }
 muse_voice_view_t muse_voice_call_view(void) { return s_in_call ? MUSE_VOICE_VIEW_SPEAKING : MUSE_VOICE_VIEW_NONE; }
 
 #define SIM_DEFAULT_NAME "MuseGadget-SIM001"

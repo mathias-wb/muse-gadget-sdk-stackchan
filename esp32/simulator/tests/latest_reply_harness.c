@@ -417,5 +417,78 @@ int main(int argc, char **argv)
     muse_latest_reply_tick();
     assert(lv_obj_get_scroll_y(s_scroll) == 0);
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    /* Sequence: push-to-talk turn with several spoken segments, then an
+     * app-typed reply. Each segment must auto-nav and stay blank until its
+     * own audio, even though segments share one chat turn. */
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    sim_services_set_sound(false);
+    frame_tick(NULL);   /* previous reply handled */
+    lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
+    lv_obj_update_layout(lv_screen_active());
+    frame_tick(NULL);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);
+    uint32_t ptt_turn = muse_review_turn();
+    muse_review_store_partial(ptt_turn, "msg-wx", "Weather segment one is sunny", false);
+    muse_state_set_mode(MUSE_MODE_THINKING);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* no nav before audio */
+    muse_review_store_reply(ptt_turn, "msg-wx", "Weather segment one is sunny", false);
+    sim_services_set_sound_progress(0.0f);   /* media.stream_file session 1 */
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* auto-nav segment 1 */
+    assert(lv_label_get_text(s_label)[0] == '\0');         /* blank at audio start */
+    sim_services_set_sound_progress(0.5f);
+    muse_latest_reply_tick();
+    assert(strlen(lv_label_get_text(s_label)) > 0);
+    assert(strlen(lv_label_get_text(s_label)) < strlen("Weather segment one is sunny"));
+    sim_services_set_sound_progress(1.0f);
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "Weather segment one is sunny"));
+    sim_services_set_sound(false);
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    frame_tick(NULL);
+    /* User swipes back to face; second segment same turn appends. */
+    muse_ui_show_face();
+    lv_obj_update_layout(lv_screen_active());
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);
+    muse_review_store(ptt_turn, "Segment two follows later on");
+    frame_tick(NULL);
+    advance_reply(420);
+    /* Same-turn idle final does not nav on text; its audio session does. */
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);
+    assert(!strstr(lv_label_get_text(s_label), "Segment two"));
+    advance_reply(5000);
+    muse_latest_reply_tick();
+    assert(!strstr(lv_label_get_text(s_label), "Segment two"));   /* grace restarted */
+    sim_services_set_sound_progress(0.0f);   /* session 2, same turn */
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* auto-nav segment 2 */
+    assert(!strstr(lv_label_get_text(s_label), "Segment two"));
+    sim_services_set_sound_progress(0.5f);
+    muse_latest_reply_tick();
+    assert(strstr(lv_label_get_text(s_label), "Segment") || strlen(lv_label_get_text(s_label)) > strlen("Weather segment one is sunny"));
+    sim_services_set_sound_progress(1.0f);
+    muse_latest_reply_tick();
+    assert(strstr(lv_label_get_text(s_label), "Segment two follows later on"));
+    sim_services_set_sound(false);
+    frame_tick(NULL);
+    /* App-typed reply: one idle final, auto-nav + blank until MP3. */
+    muse_ui_show_face();
+    lv_obj_update_layout(lv_screen_active());
+    frame_tick(NULL);
+    muse_review_store(muse_review_turn(), "Typed app reply arrives now");
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+    assert(lv_label_get_text(s_label)[0] == '\0');
+    sim_services_set_sound_progress(1.0f);
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "Typed app reply arrives now"));
+    sim_services_set_sound(false);
     return 0;
 }

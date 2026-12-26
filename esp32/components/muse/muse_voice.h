@@ -64,6 +64,10 @@ bool muse_voice_sound_playing(void);
  * across segments (0 before the first audio), so Latest Reply reveal follows
  * the stream, not each segment. */
 float muse_voice_sound_progress(void);
+/* Monotonic id of the current sound.play/media.stream_file audio session;
+ * increments each time a new clip/stream starts, so UI can auto-nav and
+ * reset reveal per spoken reply even within one chat turn. Any task. */
+uint32_t muse_voice_sound_session(void);
 /* media.stream_file (main/sound_play.c) reports its cumulative progress here:
  * 0..1 while active, -1 when it ends. Any task. */
 void muse_voice_set_stream_progress(float progress);

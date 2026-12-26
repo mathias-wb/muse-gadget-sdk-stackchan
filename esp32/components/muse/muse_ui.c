@@ -5146,30 +5146,55 @@ static void frame_tick_body(void)
      * revision changes also auto-shows. Never steal Settings/status,
      * options, menu/passcode, dashboard image, call, sleep or touch. */
     {
-        static uint32_t handled_turn, seen_revision;
+        /* Keyed by revision + audio session, not chat turn alone: one
+         * push-to-talk turn can carry several spoken segments (weather
+         * answer, follow-ups), and turn-keying consumed auto-nav on an
+         * earlier segment so a later segment never scrolled left. App-typed
+         * replies are one idle final per turn, which is why they worked.
+         * A blocked attempt (dashboard image, touch, menu) is not marked
+         * handled: retry every frame until it lands or the user is on
+         * another tile. */
+        static uint32_t handled_turn, handled_revision, handled_session, seen_revision;
+        static bool speaking_armed = true;
         static bool seen_init;
         muse_review_snapshot_t snapshot;
         muse_review_snapshot(NULL, 0, &snapshot);
-        if (!seen_init) { seen_init = true; seen_revision = snapshot.revision; handled_turn = snapshot.turn; }
+        if (!seen_init) {
+            seen_init = true; seen_revision = snapshot.revision;
+            handled_turn = snapshot.turn; handled_revision = snapshot.revision;
+            handled_session = muse_voice_sound_session();
+        }
+        uint32_t session = muse_voice_sound_session();
+        if (mode != MUSE_MODE_SPEAKING) speaking_armed = true;
+        /* An idle final in a turn already handled is the tail of that
+         * segment (or the next segment awaiting its audio): nav on its
+         * audio session, not on text landing. App-typed replies are a new
+         * turn, so they still nav on the idle final. */
         bool idle_new = mode == MUSE_MODE_IDLE && snapshot.available && !snapshot.streaming &&
-                        snapshot.revision != seen_revision;
-        if (snapshot.revision != seen_revision && mode != MUSE_MODE_IDLE) seen_revision = snapshot.revision;
-        bool want = snapshot.available &&
-                    (((mode == MUSE_MODE_SPEAKING || muse_voice_sound_playing()) &&
-                      snapshot.turn != handled_turn) || idle_new);
+                        snapshot.revision != seen_revision && snapshot.turn != handled_turn;
+        bool audio_new = snapshot.available && muse_voice_sound_playing() && session != handled_session;
+        bool speaking_new = snapshot.available && mode == MUSE_MODE_SPEAKING && speaking_armed &&
+                            snapshot.revision != handled_revision;
+        bool want = idle_new || audio_new || speaking_new;
         lv_obj_t *active = s_tv ? lv_tileview_get_tile_active(s_tv) : NULL;
         if (want && s_tv && (active == s_face || active == muse_latest_reply_tile()) &&
             !muse_options_ui_open() && !muse_menu_is_open() && !muse_passcode_ui_covering() &&
             !muse_passcode_ui_locked_face() && !s_image_dsc.data && !muse_voice_in_call() &&
             !muse_state_asleep() && !s_touch_talk_down && !s_volume_swiping) {
             handled_turn = snapshot.turn;
+            handled_revision = snapshot.revision;
+            handled_session = session;
             seen_revision = snapshot.revision;
+            if (mode == MUSE_MODE_SPEAKING) speaking_armed = false;
             muse_latest_reply_show_newest();
             if (active != muse_latest_reply_tile())
                 lv_tileview_set_tile(s_tv, muse_latest_reply_tile(), LV_ANIM_ON);
-        } else if (idle_new && active != s_face && active != muse_latest_reply_tile()) {
+        } else if (want && active != s_face && active != muse_latest_reply_tile()) {
             seen_revision = snapshot.revision;   /* in Settings etc: replace behind, do not steal later */
             handled_turn = snapshot.turn;
+            handled_revision = snapshot.revision;
+            handled_session = session;
+            if (mode == MUSE_MODE_SPEAKING) speaking_armed = false;
         }
     }
 #endif

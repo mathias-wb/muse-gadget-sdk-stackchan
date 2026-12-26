@@ -445,6 +445,7 @@ static uint32_t s_clip_token;
 static volatile bool s_clip_playing;
 static volatile float s_clip_progress = -1.0f;
 static volatile float s_stream_progress = -1.0f;   /* media.stream_file cumulative progress, -1 inactive */
+static volatile uint32_t s_sound_session;
 static volatile uint32_t s_clip_drops;   /* under s_clip_mux: each stop for good, the one playing's too */
 static volatile uint32_t s_clip_mutes;   /* under s_clip_mux: mutes alone, so a press can't look like one */
 /* The stops a clip goes on after, told apart by identity (clip_stop returns these very arrays), not by their text. */
@@ -517,6 +518,15 @@ float muse_voice_sound_progress(void)
 #endif
 }
 
+uint32_t muse_voice_sound_session(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    return s_sound_session;
+#else
+    return 0;
+#endif
+}
+
 float muse_voice_clip_progress(void)
 {
 #if CONFIG_MUSE_SOUND_PLAY
@@ -529,6 +539,7 @@ float muse_voice_clip_progress(void)
 void muse_voice_set_stream_progress(float progress)
 {
 #if CONFIG_MUSE_SOUND_PLAY
+    if (progress >= 0.0f && s_stream_progress < 0.0f) s_sound_session++;
     s_stream_progress = progress;
 #else
     (void)progress;
@@ -3466,6 +3477,7 @@ static void play_clip(void)
     muse_voice_clip_fence_t fence = s_clip_fence;
     uint32_t token = s_clip_token;
     s_clip = NULL;
+    if (pcm && !from && s_stream_progress < 0.0f) s_sound_session++;
     s_clip_playing = pcm != NULL;
     s_clip_progress = pcm && n ? (float)from / (float)n : -1.0f;
     uint32_t drops = s_clip_drops;

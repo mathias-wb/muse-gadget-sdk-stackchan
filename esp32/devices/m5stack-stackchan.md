@@ -141,6 +141,15 @@ printf '%s' "$reply" | esp32/tools/muse/speak_stream.py \
 #      media.stream_file {"path": "stackchan-reply.mp3", "text": "<reply>"}
 ```
 
+**Muse usage rule for StackChan Voice replies:** every spoken reply in the
+StackChan Voice chat must use this `speak_stream.py` + `media.stream_file`
+flow, with `text` set to the full plain reply. Do not use `sound.play` with a
+pre-generated MP3 for these replies: `sound.play` carries no text, so Latest
+Reply depends on the native chat text landing first and its reveal can run
+ahead of, or detach from, the clip. `media.stream_file` binds text, auto-nav
+and reveal to one audio session. One invocation per spoken segment, even
+within one chat turn; a fresh output path per segment.
+
 `text` is the reply text to reveal. The optional `kind` (`"page"` or `"caption"`) picks how that text is
 shown, as for other replies; omit it for the default. Never issue
 `media.stream_file` before the `started` line, or the gadget may poll a file that doesn't exist yet (or, with

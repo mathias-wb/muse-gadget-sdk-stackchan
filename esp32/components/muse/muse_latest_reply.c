@@ -39,10 +39,11 @@ static bool s_shown_available;   /* the copy on screen is a reply, not "No reply
 static uint32_t s_revision;
 static uint32_t s_shown_turn;
 static bool s_shown_streaming;
-static size_t s_reveal_len, s_full_len;
+static size_t s_reveal_len, s_full_len, s_reveal_base;   /* base: already-read prefix of a same-turn appended segment */
 static uint32_t s_reveal_started;   /* lv_tick speech/timed reveal began; 0 = not started */
 static uint32_t s_reply_loaded;     /* lv_tick this reply arrived; audio grace starts here */
-static bool s_audio_started;        /* actual native/clip playback has begun for this reply */
+static bool s_audio_started;        /* actual native/clip playback has begun for this segment */
+static uint32_t s_audio_session;    /* sound session bound to this segment, 0 = none yet */
 static bool s_reveal_complete, s_was_speaking, s_reveal_timing;
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
@@ -122,6 +123,17 @@ static void update_reveal(void)
     bool speaking = mode == MUSE_MODE_SPEAKING;
     float clip_progress = muse_voice_sound_progress();
     bool clip_playing = clip_progress >= 0.0f;
+    uint32_t session = muse_voice_sound_session();
+    if (clip_playing && session && session != s_audio_session) {
+        /* A new spoken segment (even same chat turn): rebind reveal to this
+         * audio from its start, whatever a previous segment left behind. */
+        s_audio_session = session;
+        s_audio_started = false;
+        s_reveal_complete = false;
+        s_reveal_timing = false;
+        s_reveal_len = s_reveal_base;
+        s_reply_loaded = lv_tick_get();
+    }
     if (speaking || clip_playing) s_audio_started = true;
     if (s_audio_started && !speaking && !clip_playing && mode == MUSE_MODE_IDLE) {
         s_reveal_complete = true;
@@ -131,7 +143,7 @@ static void update_reveal(void)
     }
     s_was_speaking = speaking;
     if (!s_audio_started && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_LISTENING || s_shown_streaming)) {
-        if (s_reveal_len) { s_reveal_len = 0; show_reveal(false); }
+        if (s_reveal_len != s_reveal_base) { s_reveal_len = s_reveal_base; show_reveal(false); }
         return;   /* nothing before talking */
     }
     uint32_t now = lv_tick_get();
@@ -139,15 +151,15 @@ static void update_reveal(void)
     if (speaking || clip_playing) {
         float progress = clip_playing ? clip_progress : muse_state_progress();
         if (progress <= 0.001f) return;   /* playback just started: first words only as progress moves */
-        target = progress >= 0.999f ? s_full_len : (size_t)(progress * (float)s_full_len);
+        target = progress >= 0.999f ? s_full_len : s_reveal_base + (size_t)(progress * (float)(s_full_len - s_reveal_base));
     } else {
         if (!s_audio_started && lv_tick_diff(now, s_reply_loaded) < AUDIO_GRACE_MS) {
-            if (s_reveal_len) { s_reveal_len = 0; show_reveal(false); }
+            if (s_reveal_len != s_reveal_base) { s_reveal_len = s_reveal_base; show_reveal(false); }
             return;   /* wait for TTS generation/download/playback */
         }
         if (!s_reveal_timing) { s_reveal_timing = true; s_reveal_started = now; }
         uint32_t elapsed = lv_tick_diff(now, s_reveal_started);
-        target = (size_t)((uint64_t)elapsed * 14 / 1000);
+        target = s_reveal_base + (size_t)((uint64_t)elapsed * 14 / 1000);
     }
     if (target > s_full_len) target = s_full_len;
     if (target <= s_reveal_len) return;
@@ -172,6 +184,12 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
         }
     }
     muse_review_snapshot_t snapshot;
+    size_t old_full_len = s_full_len;
+    uint32_t old_revision = s_revision;
+    /* Keep the old prefix to tell a same-turn append from a replacement. */
+    static char *old_prefix;
+    if (!old_prefix) old_prefix = heap_caps_malloc(MUSE_REVIEW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (old_prefix && old_full_len < MUSE_REVIEW_CAP) memcpy(old_prefix, s_display, old_full_len + 1);
     memset(s_display, 0, MUSE_REVIEW_CAP);   /* nothing of an earlier copy stays past the new one */
     uint32_t old_turn = s_shown_turn;
     bool was_available = s_shown_available;
@@ -186,12 +204,29 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
     if (snapshot.available) {
         prepare_display(s_display, snapshot.shortened);
         s_full_len = strlen(s_display);
-        if (!same_turn) {
-            s_reveal_len = 0;
+        bool revision_changed = snapshot.revision != old_revision;
+        /* Reset per spoken segment, not per chat turn. One turn can hold
+         * several messages: partials stream in, audio plays, then more text
+         * lands. Keying reset on turn alone left s_audio_started/grace from
+         * the previous segment, so later text completed instantly or the
+         * 45 s grace (started at the first partial) expired before its MP3.
+         * Streaming partials before audio restart the grace; a final or an
+         * append after audio ended starts a fresh segment. Partials during
+         * audio keep the running reveal. */
+        bool audio_live = muse_state_mode(NULL) == MUSE_MODE_SPEAKING || muse_voice_sound_progress() >= 0.0f;
+        bool new_segment = !same_turn ||
+            (revision_changed && (!audio_live ? (!snapshot.streaming || !s_audio_started || s_reveal_complete)
+                                              : s_reveal_complete));
+        if (new_segment) {
+            bool append = same_turn && old_prefix && old_full_len && old_full_len < s_full_len &&
+                          !memcmp(old_prefix, s_display, old_full_len);
+            s_reveal_base = append ? old_full_len : 0;
+            s_reveal_len = s_reveal_base;
             s_reveal_started = 0; s_reveal_timing = false;
             s_reveal_complete = false;
             s_was_speaking = false;
             s_audio_started = false;
+            s_audio_session = 0;
             s_reply_loaded = lv_tick_get();
         }
         lv_obj_set_style_text_font(s_label, s_font_for(s_display), 0);
