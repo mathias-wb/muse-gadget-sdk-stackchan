@@ -43,6 +43,8 @@ void muse_clock_get(int64_t *unix_ms, int16_t *offset_min, uint8_t *flags);
 bool muse_clock_local(struct tm *out);
 /* A 24-hour clock (mg_clock_flag_24_hour). */
 bool muse_clock_24h(void);
+/* Start SNTP once (quiet hours on a Wi-Fi gadget with no phone clock). */
+void muse_clock_ensure_sntp(void);
 
 #ifdef __cplusplus
 }

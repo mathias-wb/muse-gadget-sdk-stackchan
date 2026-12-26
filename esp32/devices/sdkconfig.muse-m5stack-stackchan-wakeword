@@ -22,11 +22,11 @@
 # measurements behind Low are about 0.3 false wakes/hour and 71% caught
 # on synthetic held-out speech; real voices still need hardware testing.
 CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y
-# No speech within 5 s: cancel, upload nothing. Then 1.2 s trailing
+# No speech within 5 s: cancel, upload nothing. Then 2 s trailing
 # silence ends the note, so a natural pause mid-request does not cut it
 # short; 15 s hard cap, same as push-to-talk.
 CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000
-CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=1200
+CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000
 CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000
 # Quiet hours 22:00-07:00 local time by default. Hey Muse still listens;
 # output is silent/text-only, LEDs dim and the head stays still.

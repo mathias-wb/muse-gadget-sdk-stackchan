@@ -35,6 +35,10 @@
 #include "freertos/task.h"
 
 #include "muse_audio.h"
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+#include "muse_clock.h"
+#include "muse_wifi.h"
+#endif
 #include "muse_input.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
@@ -386,6 +390,8 @@ static bool quiet_now(void)
     s_quiet_recheck = false;
     s_quiet_checked_us = now;
     muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    /* No phone sets this gadget's clock: SNTP is the quiet-hours clock. */
+    if (q.enabled && muse_wifi_connected()) muse_clock_ensure_sntp();
     bool quiet = muse_settings_quiet_hours_active();
     if (quiet != s_quiet) {
         ESP_LOGI(TAG, "quiet hours %s (%s %02d:%02d-%02d:%02d local): Hey Muse still listens, "

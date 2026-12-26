@@ -108,7 +108,7 @@ dim while paused by playback, push-to-talk or resting; quiet hours do not pause 
 Stack-Chan's overlay
 (`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
 sensitivity (fewest false wakes), a 5 s no-speech cancel that uploads
-nothing, 1.2 s trailing silence (a natural pause mid-request does not
+nothing, 2 s trailing silence (a natural pause mid-request does not
 cut it short), the 15 s capture cap, quiet hours
 22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
 for Link DMA headroom. Quiet hours are programmable on the device at

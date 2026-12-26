@@ -12,7 +12,7 @@ class StackChanWakeWordTest(unittest.TestCase):
         for line in [
             "CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y",
             "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000",
-            "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=1200",
+            "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000",
             "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000",
             "CONFIG_MUSE_WAKEWORD_QUIET_HOURS=y",
             "CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR=22",
@@ -82,6 +82,11 @@ int main(void) {
         self.assertIn("bool muse_wakeword_armed(void)", glue)
         settings = read("components", "muse", "muse_settings.c")
         self.assertIn("muse_clock_local(&tm)", settings)
+        clock = read("components", "muse", "muse_clock.c")
+        self.assertIn("muse_clock_ensure_sntp", clock)
+        self.assertIn("1704067200000LL", clock)
+        self.assertIn("london_offset_min", clock)
+        self.assertIn("muse_clock_ensure_sntp()", glue)
         self.assertIn("muse_settings_quiet_speech_muted", settings)
         voice = read("components", "muse", "muse_voice.c")
         self.assertIn("muse_wakeword_enabled()", voice)
