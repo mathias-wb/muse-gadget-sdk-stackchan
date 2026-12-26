@@ -5729,7 +5729,7 @@ struct muse_mp3_stream {
 
 extern "C" muse_mp3_stream_t *muse_mp3_stream_create(void)
 {
-    auto *st = (muse_mp3_stream_t *)psram_alloc(sizeof(*st));
+    muse_mp3_stream_t *st = (muse_mp3_stream_t *)psram_alloc(sizeof(*st));
     if (!st) return nullptr;
     memset(st, 0, sizeof(*st));
     st->dec = (mp3dec_t *)psram_alloc(sizeof(mp3dec_t));
