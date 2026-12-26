@@ -43,7 +43,7 @@
 
 #include "muse_link.h"
 #include "muse_wifi.h"
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #include "muse_review.h"
 #endif
 
@@ -228,7 +228,7 @@ static struct {
     char error[EV_TEXT];                /* why the turn failed, repeated at the release */
     char text[TEXT_MAX];
     char shown[EV_TEXT];
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     uint32_t review;                    /* this turn's identity for reply review */
 #endif
 } s_turn;
@@ -1198,7 +1198,7 @@ static void replace_seen(unsigned k, const char *text)
  * shows what's left, or nothing. Every message whose text the reply holds is known apart (the latest LINK_IDS). */
 static void retract(const char *msg)
 {
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     muse_review_drop(msg);
 #endif
     for (unsigned k = 0; k < s_turn.seen_count; k++) {
@@ -1253,7 +1253,7 @@ static void on_row(row_t *r)
             (from <= to && to - from == strlen(r->text) && !strncmp(s_turn.text + from, r->text, to - from))) {
             return;   /* the same text again, or a live done's stand-in after what was shown */
         }
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
         muse_review_drop(r->msg);
         muse_review_store_reply(s_turn.review, r->msg, r->text, false);
 #endif
@@ -1288,7 +1288,7 @@ static void on_row(row_t *r)
             s_turn.seen_to[s_turn.seen_count] = strlen(s_turn.text);
             strlcpy(s_turn.seen[s_turn.seen_count++], r->msg, sizeof(s_turn.seen[0]));
         }
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
         shown = true;   /* the review copy keeps it either way: its take-back counts */
         muse_review_drop(r->msg);   /* a reply kept before (one that didn't fit, given again) is kept once */
         muse_review_store_reply(s_turn.review, r->msg, r->text, false);
@@ -1499,7 +1499,7 @@ void muse_chat_turn_begin(void)
     end_turn();
     xQueueReset(s_events);
     memset(&s_turn, 0, sizeof(s_turn));
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     s_turn.review = muse_review_turn();
 #endif
     s_turn.stage = malloc(STAGE_BYTES);

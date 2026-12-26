@@ -122,6 +122,14 @@ int main(int argc, char **argv)
     open_latest();
     assert(!strcmp(lv_label_get_text(s_label), "No reply yet"));
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    /* The first reply arriving while the empty page is open replaces it directly. */
+    muse_review_store(muse_review_turn(), "First reply");
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "First reply"));
+    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    muse_review_forget();
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "No reply yet"));
     muse_ui_show_face();
     lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
     lv_obj_update_layout(lv_screen_active());

@@ -3174,6 +3174,59 @@ static void incoming_play(uint32_t gen)
     }
 }
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+/* A finished assistant row in the followed chat that no live turn owns (the turn detached and expired, the reply
+ * was typed in the app, or it answers another message in the same chat): still the latest reply, so keep it for
+ * review. Rows a live turn owns are stored by message_done() instead. */
+static void store_unowned_reply(cJSON *payload, cJSON *line)
+{
+    const char *id = msg_id(payload, line);
+    if (!id || cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
+        return;
+    }
+    char *owned = nullptr;
+    const char *text = reply_text(payload, id, &owned);
+    if (!text || !text[0]) {
+        free(owned);
+        return;
+    }
+    static char last_id[80];
+    static uint32_t last_hash;
+    static size_t last_len;
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        hash = (hash ^ *p) * 16777619u;
+    }
+    size_t len = strlen(text);
+    if (!strcmp(last_id, id) && last_hash == hash && last_len == len) {
+        free(owned);
+        return;   /* the same row again (a replay, or incoming_play storing it too) */
+    }
+    strlcpy(last_id, id, sizeof(last_id));
+    last_hash = hash;
+    last_len = len;
+    char *visible = nullptr;
+    if (strstr(text, "[[hatch_widget:")) {
+        visible = static_cast<char *>(psram_alloc(len + 1));
+        if (visible) {
+            strlcpy(visible, text, len + 1);
+            remove_widget_marker(visible);
+            text = visible;
+        }
+    }
+    /* A row replayed after its turn already stored it changes nothing. */
+    char *kept = static_cast<char *>(psram_alloc(MUSE_REVIEW_CAP));
+    muse_review_snapshot_t snapshot{};
+    if (kept) muse_review_snapshot(kept, MUSE_REVIEW_CAP, &snapshot);
+    if (!kept || !snapshot.available || strcmp(kept, text)) {
+        muse_review_store_reply(muse_review_turn(), id, text, false);
+    }
+    free(kept);
+    free(visible);
+    free(owned);
+}
+#endif
+
 static void on_event(cJSON *line)
 {
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
@@ -3267,6 +3320,11 @@ static void on_event(cJSON *line)
         }
     }
     pending_retract(event, payload, line);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    if (s_turn.phase != P_WAIT_REPLY && !strcmp(event, "message.assistant")) {
+        store_unowned_reply(payload, line);
+    }
+#endif
     if (s_turn.phase == P_IDLE) {
         pending_event(event, payload, line);
         return;

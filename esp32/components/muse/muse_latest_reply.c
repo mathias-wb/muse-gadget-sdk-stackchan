@@ -33,6 +33,7 @@ static lv_obj_t *s_tile, *s_scroll, *s_label, *s_new, *s_previous_label;
 static char *s_display, *s_previous_display;
 static bool s_transition;
 static bool s_visible;
+static bool s_shown_available;   /* the copy on screen is a reply, not "No reply yet" */
 static uint32_t s_revision;
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
@@ -91,6 +92,7 @@ static void load_reply(void)
     s_revision = snapshot.revision;
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
+    s_shown_available = snapshot.available;
     if (snapshot.available) {
         prepare_display(s_display, snapshot.shortened);
         lv_obj_set_style_text_font(s_label, s_font_for(s_display), 0);
@@ -142,6 +144,7 @@ static void new_reply_cb(lv_event_t *event)
     s_revision = snapshot.revision;
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
+    s_shown_available = true;
     /* Put the new answer before the old one. Offset the viewport by the same
      * amount, so tapping doesn't jump the text under the reader's finger.
      * Scrolling to zero then brings the new answer into view naturally. */
@@ -255,7 +258,8 @@ void muse_latest_reply_set_visible(bool visible)
         muse_review_snapshot(NULL, 0, &snapshot);
         /* The kept answer forgotten (another account, muse_review_forget()): the copy shown goes with it, whatever
          * the new account has stored since. */
-        if (!s_display || !s_revision || snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn) load_reply();
+        if (!s_display || !s_revision || snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn ||
+            (!s_shown_available && snapshot.available)) load_reply();
     }
     s_visible = visible;
 }
@@ -283,8 +287,9 @@ void muse_latest_reply_tick(void)
     if (!s_visible || s_transition) return;
     muse_review_snapshot_t snapshot;
     muse_review_snapshot(NULL, 0, &snapshot);
-    if (snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn) {
-        load_reply();   /* forgotten while shown, or a reply in it taken back */
+    if (snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn ||
+        (!s_shown_available && snapshot.available)) {
+        load_reply();   /* forgotten while shown, a reply in it taken back, or the first reply arrived */
         return;
     }
     lv_obj_set_flag(s_new, LV_OBJ_FLAG_HIDDEN,
