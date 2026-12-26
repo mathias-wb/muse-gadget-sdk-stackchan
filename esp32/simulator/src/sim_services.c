@@ -32,8 +32,13 @@ static bool s_in_call;
 bool muse_voice_in_call(void) { return s_in_call; }
 bool muse_voice_reply_waiting(void) { return false; }
 static bool s_sound_playing;   /* sound=true: Muse's sound.play clip plays */
+static float s_sound_progress = -1.0f;
 bool muse_voice_sound_playing(void) { return s_sound_playing; }
-void sim_services_set_sound(bool on) { s_sound_playing = on; }
+float muse_voice_sound_progress(void) { return s_sound_playing ? s_sound_progress : -1.0f; }
+float muse_voice_clip_progress(void) { return muse_voice_sound_progress(); }
+void muse_voice_set_stream_progress(float progress) { (void)progress; }
+void sim_services_set_sound(bool on) { s_sound_playing = on; if (!on) s_sound_progress = -1.0f; }
+void sim_services_set_sound_progress(float progress) { s_sound_progress = progress; s_sound_playing = progress >= 0; }
 muse_voice_view_t muse_voice_call_view(void) { return s_in_call ? MUSE_VOICE_VIEW_SPEAKING : MUSE_VOICE_VIEW_NONE; }
 
 #define SIM_DEFAULT_NAME "MuseGadget-SIM001"

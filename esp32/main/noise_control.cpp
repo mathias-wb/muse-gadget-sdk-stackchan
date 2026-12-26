@@ -2492,6 +2492,24 @@ static char *build_register_json(void) {
         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "sound.play"), "timeout_ms", 60000);
     }
 #endif
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+    {
+        cJSON *stream_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(stream_required, "path", string_param(
+            "Growing MP3 on this VM, e.g. workspace/reply.mp3. Start tools/muse/speak_stream.py "
+            "in the background first; it appends TTS MP3 chunks and writes <path>.json state."));
+        cJSON *stream_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(stream_optional, "text", string_param(
+            "Reply text (plain, max 8192 bytes): shown on Latest Reply, revealed as the audio plays."));
+        cJSON_AddItemToObject(stream_optional, "kind", string_param(
+            "\"page\" (default) or \"caption\": both use the Latest Reply page on this gadget."));
+        add_command(commands, "media.stream_file",
+                    "Streams a growing MP3 from this VM and starts speaking before synthesis finishes. "
+                    "Success means the first segment is queued; playback continues in the background.",
+                    stream_required, stream_optional);
+        cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "media.stream_file"), "timeout_ms", 120000);
+    }
+#endif
 #if CONFIG_MUSE_WASM_APPS
     muse_apps_advertise(commands);   // app.run and app.stop
 #endif

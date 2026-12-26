@@ -136,10 +136,18 @@ int main(int argc, char **argv)
     /* The first reply arriving while the empty page is open replaces it directly. */
     muse_review_store(muse_review_turn(), "First reply");
     muse_latest_reply_tick();
-    assert(lv_label_get_text(s_label)[0] == '\0');   /* timed reveal has not spoken it yet */
-    advance_reply(1000);
+    assert(lv_label_get_text(s_label)[0] == '\0');   /* no audio yet: text must not run ahead */
+    advance_reply(5000);
+    muse_latest_reply_tick();
+    assert(lv_label_get_text(s_label)[0] == '\0');   /* still waiting for TTS/playback grace */
+    sim_services_set_sound_progress(0.5f);
+    muse_latest_reply_tick();
+    assert(strlen(lv_label_get_text(s_label)) > 0);
+    assert(strlen(lv_label_get_text(s_label)) < strlen("First reply"));
+    sim_services_set_sound_progress(1.0f);
     muse_latest_reply_tick();
     assert(!strcmp(lv_label_get_text(s_label), "First reply"));
+    sim_services_set_sound(false);
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     muse_review_forget();
     muse_latest_reply_tick();
@@ -328,10 +336,15 @@ int main(int argc, char **argv)
     advance_reply(420);
     assert(lv_tileview_get_tile_active(s_tv) == s_tile);
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_label_get_text(s_label)[0] == '\0');   /* app text waits for its MP3 */
+    sim_services_set_sound_progress(0.25f);
+    muse_latest_reply_tick();
+    assert(strlen(lv_label_get_text(s_label)) > 0);
     assert(strlen(lv_label_get_text(s_label)) < strlen("Read along with me now please"));
-    advance_reply(3000);
+    sim_services_set_sound_progress(1.0f);
     muse_latest_reply_tick();
     assert(!strcmp(lv_label_get_text(s_label), "Read along with me now please"));
+    sim_services_set_sound(false);
     lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
     muse_review_store(muse_review_turn(), "Settings reply");
     muse_state_set_mode(MUSE_MODE_SPEAKING);

@@ -5155,7 +5155,8 @@ static void frame_tick_body(void)
                         snapshot.revision != seen_revision;
         if (snapshot.revision != seen_revision && mode != MUSE_MODE_IDLE) seen_revision = snapshot.revision;
         bool want = snapshot.available &&
-                    ((mode == MUSE_MODE_SPEAKING && snapshot.turn != handled_turn) || idle_new);
+                    (((mode == MUSE_MODE_SPEAKING || muse_voice_sound_playing()) &&
+                      snapshot.turn != handled_turn) || idle_new);
         lv_obj_t *active = s_tv ? lv_tileview_get_tile_active(s_tv) : NULL;
         if (want && s_tv && (active == s_face || active == muse_latest_reply_tile()) &&
             !muse_options_ui_open() && !muse_menu_is_open() && !muse_passcode_ui_covering() &&

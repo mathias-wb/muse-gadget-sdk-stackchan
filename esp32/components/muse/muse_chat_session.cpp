@@ -5710,6 +5710,157 @@ static size_t mp3_decode_buf(const uint8_t *mp3_start, size_t len, size_t cap, i
     return n;
 }
 
+
+/* ---- Incremental MP3 decoding (media.stream_file) ---- */
+#define MP3_STREAM_IN (32 * 1024)
+struct muse_mp3_stream {
+    mp3dec_t *dec;
+    int16_t *pcm;      /* one frame, MINIMP3_MAX_SAMPLES_PER_FRAME */
+    int16_t *frame;    /* one frame resampled to 16 kHz */
+    uint8_t *in;       /* MP3_STREAM_IN: bytes not yet decoded */
+    size_t in_len;
+    size_t skip;       /* ID3 tag bytes still to pass over */
+    resampler_t rs;
+    int rate;
+    int kbps;
+    size_t junk;       /* bytes since the last decoded frame */
+    bool truncated;
+};
+
+extern "C" muse_mp3_stream_t *muse_mp3_stream_create(void)
+{
+    auto *st = (muse_mp3_stream_t *)psram_alloc(sizeof(*st));
+    if (!st) return nullptr;
+    memset(st, 0, sizeof(*st));
+    st->dec = (mp3dec_t *)psram_alloc(sizeof(mp3dec_t));
+    st->pcm = (int16_t *)psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
+    st->frame = (int16_t *)psram_alloc((MINIMP3_MAX_SAMPLES_PER_FRAME + 2) * sizeof(int16_t));
+    st->in = (uint8_t *)psram_alloc(MP3_STREAM_IN);
+    if (!st->dec || !st->pcm || !st->frame || !st->in) {
+        muse_mp3_stream_destroy(st);
+        return nullptr;
+    }
+    mp3dec_init(st->dec);
+    return st;
+}
+
+extern "C" void muse_mp3_stream_destroy(muse_mp3_stream_t *st)
+{
+    if (!st) return;
+    free(st->dec);
+    free(st->pcm);
+    free(st->frame);
+    free(st->in);
+    free(st);
+}
+
+extern "C" size_t muse_mp3_stream_feed(muse_mp3_stream_t *st, const uint8_t *mp3, size_t len, bool final,
+                                       size_t max_frames, int16_t **pcm_out, size_t *consumed,
+                                       bool *truncated, int *bitrate_kbps)
+{
+    *pcm_out = nullptr;
+    if (consumed) *consumed = 0;
+    if (truncated) *truncated = st ? st->truncated : true;
+    if (bitrate_kbps) *bitrate_kbps = st ? st->kbps : 0;
+    if (!st || !max_frames) return 0;
+
+    /* Take what fits; the caller keeps the rest for the next call. An ID3 tag
+     * larger than the buffer is skipped by count, never buffered whole. */
+    size_t taken = 0;
+    if (st->skip && len) {
+        size_t n = len < st->skip ? len : st->skip;
+        st->skip -= n;
+        taken += n;
+        mp3 += n;
+        len -= n;
+    }
+    if (len) {
+        size_t room = MP3_STREAM_IN - st->in_len;
+        size_t n = len < room ? len : room;
+        memcpy(st->in + st->in_len, mp3, n);
+        st->in_len += n;
+        taken += n;
+    }
+    if (consumed) *consumed = taken;
+
+    if (st->in_len >= 3 && !memcmp(st->in, "ID3", 3)) {
+        if (st->in_len < 10 && !final) return 0;   /* wait for the tag header */
+        size_t tag = id3v2_size(st->in, st->in_len);
+        if (tag) {
+            if (tag > st->in_len && !final) {
+                st->skip = tag - st->in_len;
+                st->in_len = 0;
+                return 0;
+            }
+            size_t n = tag < st->in_len ? tag : st->in_len;
+            memmove(st->in, st->in + n, st->in_len - n);
+            st->in_len -= n;
+        }
+    }
+
+    int16_t *out = (int16_t *)psram_alloc((max_frames + MINIMP3_MAX_SAMPLES_PER_FRAME) * sizeof(int16_t));
+    if (!out) {
+        if (truncated) *truncated = true;
+        return 0;
+    }
+    size_t n = 0, off = 0;
+    /* Until final, hold the last frame's bytes: minimp3 only takes a frame
+     * once it can see the next header (see decode()). */
+    size_t hold = final ? 0 : MP3_HOLD;
+    while (st->in_len - off > hold && n < max_frames) {
+        mp3dec_frame_info_t info;
+        int samples = mp3dec_decode_frame(st->dec, st->in + off, (int)(st->in_len - off), st->pcm, &info);
+        if (!info.frame_bytes) {
+            if (final) off = st->in_len;   /* trailing junk */
+            break;
+        }
+        off += (size_t)info.frame_bytes;
+        if (!samples || info.hz == 8000) {
+            st->junk += (size_t)info.frame_bytes;
+            if (st->junk > MP3_DECODE_JUNK_MAX) st->truncated = true;
+            if (st->truncated) break;
+            continue;
+        }
+        st->junk = 0;
+        if (info.channels == 2) {
+            for (int k = 0; k < samples; k++) st->pcm[k] = (st->pcm[2 * k] + st->pcm[2 * k + 1]) / 2;
+        }
+        if (st->rate != info.hz) {
+            st->rate = info.hz;
+            resampler_init(&st->rs, info.hz, MIC_RATE);
+        }
+        if (info.bitrate_kbps > 0) st->kbps = info.bitrate_kbps;
+        size_t got = resample(&st->rs, st->pcm, (size_t)samples, st->frame);
+        memcpy(out + n, st->frame, got * sizeof(int16_t));
+        n += got;
+    }
+    if (off) {
+        memmove(st->in, st->in + off, st->in_len - off);
+        st->in_len -= off;
+    }
+    /* A buffer full of undecodable bytes must not wedge the stream: keep only
+     * a tail a split frame could still complete from. */
+    if (!final && st->in_len >= MP3_STREAM_IN - MP3_HOLD) {
+        size_t keep = MP3_DECODE_BACKUP;
+        memmove(st->in, st->in + st->in_len - keep, keep);
+        st->junk += st->in_len - keep;
+        st->in_len = keep;
+        if (st->junk > MP3_DECODE_JUNK_MAX) st->truncated = true;
+    }
+    if (truncated) *truncated = st->truncated;
+    if (bitrate_kbps) *bitrate_kbps = st->kbps;
+    if (!n) {
+        free(out);
+        return 0;
+    }
+    if (n < max_frames) {
+        int16_t *fit = (int16_t *)heap_caps_realloc(out, n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (fit) out = fit;
+    }
+    *pcm_out = out;
+    return n;
+}
+
 struct decode_t {
     TaskHandle_t caller;
     const uint8_t *mp3;

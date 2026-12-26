@@ -228,6 +228,21 @@ size_t muse_chat_mp3_selftest(int16_t **pcm);
 size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t max_frames, int16_t **pcm, bool *truncated,
                             int64_t deadline_us);
 
+/* Incremental MP3 decoding for a growing file (media.stream_file): feed bytes
+ * as they arrive; each call returns one newly allocated 16 kHz mono segment
+ * (caller frees *pcm) once roughly max_frames are ready, or fewer at final.
+ * *consumed is how many input bytes were taken into the decoder's bounded
+ * buffer; call again with the rest, or with len 0 to drain. The decoder keeps
+ * the last frame's bytes until the next header arrives, as reply decoding
+ * does, so a frame split across Range replies is not dropped. Call from a
+ * task with at least 24 KiB of stack (minimp3). */
+typedef struct muse_mp3_stream muse_mp3_stream_t;
+muse_mp3_stream_t *muse_mp3_stream_create(void);
+void muse_mp3_stream_destroy(muse_mp3_stream_t *stream);
+size_t muse_mp3_stream_feed(muse_mp3_stream_t *stream, const uint8_t *mp3, size_t len, bool final,
+                            size_t max_frames, int16_t **pcm, size_t *consumed, bool *truncated,
+                            int *bitrate_kbps);
+
 /*
  * As muse_chat_turn_audio, for a note recorded before the turn began: takes
  * what fits of it, waiting up to wait_ms for room if not all of it does, and

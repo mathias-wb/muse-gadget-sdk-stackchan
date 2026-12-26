@@ -1182,6 +1182,21 @@ menu "ESP32 Device SDK"
             played; about 1.5 MB at once while it decodes, one sound at a
             time.
 
+    config MUSE_MEDIA_STREAM_FILE
+        bool "media.stream_file: stream a growing MP3 from the VM"
+        depends on MUSE_SOUND_PLAY && MUSE_LATEST_REPLY
+        default n
+        help
+            Registers media.stream_file {path, text?, kind?}: Muse starts
+            TTS writing a growing MP3 on its VM (tools/muse/speak_stream.py),
+            then passes its path at once; the gadget Range-polls the file and
+            its <path>.json sidecar, decodes MP3 frames as they arrive and
+            plays them in segments, so speech starts before synthesis ends.
+            Optional text is kept as the Latest Reply and revealed in step
+            with actual playback progress. Bounded buffers in PSRAM; the
+            whole file is never held. Off by default; the StackChan overlay
+            turns it on.
+
     config HOMEHUB_PRE_DVT_GPIO
         bool "Use pre-DVT GPIO assignments"
         depends on HOMEHUB_LED_BACKEND_PWM_RGB

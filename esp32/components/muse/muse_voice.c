@@ -443,6 +443,8 @@ static unsigned s_clip_owner;
 static muse_voice_clip_fence_t s_clip_fence;
 static uint32_t s_clip_token;
 static volatile bool s_clip_playing;
+static volatile float s_clip_progress = -1.0f;
+static volatile float s_stream_progress = -1.0f;   /* media.stream_file cumulative progress, -1 inactive */
 static volatile uint32_t s_clip_drops;   /* under s_clip_mux: each stop for good, the one playing's too */
 static volatile uint32_t s_clip_mutes;   /* under s_clip_mux: mutes alone, so a press can't look like one */
 /* The stops a clip goes on after, told apart by identity (clip_stop returns these very arrays), not by their text. */
@@ -499,9 +501,37 @@ bool muse_voice_wifi_busy(void) { return atomic_load(&s_wifi_turn) || muse_voice
 bool muse_voice_sound_playing(void)
 {
 #if CONFIG_MUSE_SOUND_PLAY
-    return s_clip_playing;
+    return s_clip_playing || s_stream_progress >= 0.0f;
 #else
     return false;
+#endif
+}
+
+float muse_voice_sound_progress(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    if (s_stream_progress >= 0.0f) return s_stream_progress;
+    return s_clip_playing ? s_clip_progress : -1.0f;
+#else
+    return -1.0f;
+#endif
+}
+
+float muse_voice_clip_progress(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    return s_clip_playing ? s_clip_progress : -1.0f;
+#else
+    return -1.0f;
+#endif
+}
+
+void muse_voice_set_stream_progress(float progress)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    s_stream_progress = progress;
+#else
+    (void)progress;
 #endif
 }
 
@@ -3437,6 +3467,7 @@ static void play_clip(void)
     uint32_t token = s_clip_token;
     s_clip = NULL;
     s_clip_playing = pcm != NULL;
+    s_clip_progress = pcm && n ? (float)from / (float)n : -1.0f;
     uint32_t drops = s_clip_drops;
     taskEXIT_CRITICAL(&s_clip_mux);
     if (!pcm) {
@@ -3464,6 +3495,7 @@ static void play_clip(void)
             break;
         }
         played += chunk;
+        s_clip_progress = n ? (float)played / (float)n : 1.0f;
     }
     if (played == n) {
         muse_audio_write_end();
@@ -3484,6 +3516,7 @@ static void play_clip(void)
         pcm = NULL;
     }
     s_clip_playing = false;
+    s_clip_progress = -1.0f;
     taskEXIT_CRITICAL(&s_clip_mux);
     ESP_LOGI(TAG, "sound.play: played %.2f to %.2f of %.2f s%s%s%s", from / (double)MUSE_AUDIO_RATE,
              played / (double)MUSE_AUDIO_RATE, n / (double)MUSE_AUDIO_RATE, stop ? ", stopped: " : "",

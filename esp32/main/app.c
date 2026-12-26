@@ -5267,6 +5267,11 @@ static cJSON *on_ws_command(
         return sound_play_command(params, request_id, session_generation);
     }
 #endif
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+    if (strcmp(command, "media.stream_file") == 0) {
+        return media_stream_file_command(params, request_id, session_generation);
+    }
+#endif
 #if CONFIG_MUSE_SESSION_IMAGE
     if (strcmp(command, "display.show_image") == 0) {
         return session_image_command(params, request_id, session_generation);

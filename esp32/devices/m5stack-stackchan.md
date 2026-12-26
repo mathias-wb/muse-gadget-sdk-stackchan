@@ -120,6 +120,62 @@ before the screen shows listening) to its end, and on builds with calls while a 
 commands are refused, a move under way or queued ends, and the head's own patterns wait too; the lights still
 work.
 
+### 6. Streaming spoken replies (`media.stream_file`)
+
+A spoken reply doesn't have to wait for synthesis to finish. The VM-side tool
+[`tools/muse/speak_stream.py`](../tools/muse/speak_stream.py) streams `tts` output into a growing MP3 in the
+workspace, and the gadget's `media.stream_file` command Range-polls that file and starts playing the prefix
+while the rest is still being synthesized. The Latest Reply text is revealed in step with playback progress,
+so the words appear as they are spoken rather than all at once up front.
+
+The sequence on the VM side:
+
+```bash
+# 1. Start synthesis in the background (text on stdin, or --text "...").
+printf '%s' "$reply" | esp32/tools/muse/speak_stream.py \
+    --output ~/workspace/stackchan-reply.mp3 --text-stdin --force \
+    > ~/workspace/stackchan-reply.log 2>&1 &
+# 2. Wait for the {"event": "started", ...} JSON line in the log: the empty
+#    MP3 and its sidecar exist from that moment.
+# 3. Only then issue the gadget command, with the workspace-relative path:
+#      media.stream_file {"path": "stackchan-reply.mp3", "text": "<reply>"}
+```
+
+`text` is the reply text to reveal. The optional `kind` (`"page"` or `"caption"`) picks how that text is
+shown, as for other replies; omit it for the default. Never issue
+`media.stream_file` before the `started` line, or the gadget may poll a file that doesn't exist yet (or, with
+`--force`, the previous reply).
+
+Beside the MP3 the tool maintains a sidecar at `<path>.json` — here `stackchan-reply.mp3.json` — which the
+gadget polls alongside its Range requests. The sidecar is a JSON object with exactly three keys:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `state` | string | `"streaming"` while synthesis runs, then exactly one of `"done"` or `"error"` |
+| `bytes` | integer | MP3 bytes written and flushed so far; monotonic within a run, never more than the MP3's size when the sidecar was written |
+| `final_size` | integer or null | `null` unless `state` is `"done"`, when it equals `bytes` and the finished MP3's size |
+
+```json
+{"state": "streaming", "bytes": 12345, "final_size": null}
+{"state": "done", "bytes": 54321, "final_size": 54321}
+{"state": "error", "bytes": 12345, "final_size": null}
+```
+
+On `"error"` the MP3 holds only a partial prefix of `bytes` bytes and must not be treated as a complete
+reply. The sidecar is replaced atomically (temp file, fsync, rename) and the MP3 only ever grows by appends
+within a run, so a poller never reads a torn sidecar and a Range offset it has already fetched never changes
+under it. The first synthesized chunk is reflected in the sidecar immediately; later updates are throttled
+(`--update-interval-ms`, 100 ms by default). A sidecar stuck at `"streaming"` means the tool died without
+writing its final state — the caller should time out rather than poll forever.
+
+The tool itself is background-friendly: stdout carries one JSON object per line (`started`, then `done` or
+`error`, plus `progress` lines with `--progress`) and nothing else. Exit codes are 0 for done, 1 for a
+synthesis or I/O failure (sidecar left at `"error"`), 2 for a usage error or refused overwrite (nothing
+written), and 130/143 when interrupted by SIGINT/SIGTERM (sidecar left at `"error"`). It refuses to overwrite
+an existing MP3/sidecar pair without `--force`, and refuses to write through a symlink even with it. `--voice`,
+`--language` and `--speed` (1–200) pass through to `tts speak --stream --format mp3`; the text reaches `tts`
+on its stdin from an argv list, with no shell involved, so reply text is never interpreted.
+
 ---
 
 ## Building from Source

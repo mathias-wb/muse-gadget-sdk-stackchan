@@ -39,6 +39,7 @@
 #include "muse_chat.h"
 #include "muse_avatar_motion.h"
 #include "muse_settings.h"
+#include "muse_review.h"
 #include "muse_voice.h"
 #include "noise_control.h"
 #include "sound_play.h"
@@ -492,6 +493,45 @@ size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t max_frames, i
     return g_not_mp3 ? 0 : frames;
 }
 
+
+// ---- Fake streaming decoder, Latest Reply store and progress -----------------
+struct muse_mp3_stream { size_t fed; };
+static int g_stream_creates, g_stream_segments;
+static char g_review_text[256];
+static float g_stream_progress = -1, g_stream_progress_max = -1;
+static int g_stream_progress_calls;
+
+muse_mp3_stream_t *muse_mp3_stream_create(void) {
+    g_stream_creates++;
+    return sound_test_calloc(1, sizeof(struct muse_mp3_stream));
+}
+void muse_mp3_stream_destroy(muse_mp3_stream_t *stream) { sound_test_free(stream); }
+// One sample per byte fed, in one segment per call: enough to drive polling,
+// segment queueing and progress without a real MP3.
+size_t muse_mp3_stream_feed(muse_mp3_stream_t *stream, const uint8_t *mp3, size_t len, bool final,
+                            size_t max_frames, int16_t **pcm, size_t *consumed, bool *truncated,
+                            int *bitrate_kbps) {
+    (void)mp3; (void)final; (void)max_frames;
+    *pcm = NULL; *consumed = len; *truncated = false; *bitrate_kbps = 64;
+    if (!len) return 0;
+    stream->fed += len;
+    g_stream_segments++;
+    *pcm = sound_test_malloc(len * sizeof(int16_t));
+    return len;
+}
+uint32_t muse_review_turn(void) { return 7; }
+void muse_review_store(uint32_t turn, const char *text) {
+    CHECK(turn == 7 && text, "stream text stored for the current turn");
+    snprintf(g_review_text, sizeof(g_review_text), "%s", text);
+}
+float muse_voice_clip_progress(void) { return 0.5f; }   // mid-segment, whenever asked
+void muse_voice_set_stream_progress(float progress) {
+    g_stream_progress = progress;
+    g_stream_progress_calls++;
+    if (progress > g_stream_progress_max) g_stream_progress_max = progress;
+}
+static bool g_stream_auto_finish;   // queued segments finish on the next pending check
+
 static bool g_supported = true, g_speaker_on = true;
 static int g_volume = 50;
 static unsigned g_owner = 5;
@@ -528,6 +568,11 @@ bool muse_voice_clip_muted(void) {
 static void (*g_after_pending_check)(void);   // runs once, just after a look at the clip slot
 
 bool muse_voice_clip_pending(void) {
+    if (g_stream_auto_finish && g_clip) {   // the segment played out
+        sound_test_free(g_clip);
+        g_clip = NULL;
+        g_clip_frames = 0;
+    }
     bool pending = g_clip || g_clip_playing;
     void (*after)(void) = g_after_pending_check;
     g_after_pending_check = NULL;
@@ -629,6 +674,10 @@ static void reset(size_t file_len) {
     g_psram_free = 8 * 1024 * 1024;
     g_avatar_held = g_avatar_frame = 0;
     g_avatar_yields = g_avatar_drops = 0;
+    g_stream_creates = g_stream_segments = g_stream_progress_calls = 0;
+    g_review_text[0] = '\0';
+    g_stream_progress = g_stream_progress_max = -1;
+    g_stream_auto_finish = false;
 }
 
 static cJSON *params_with_path(const char *path) {
@@ -1340,6 +1389,43 @@ static void test_an_avatar_clip_steps_aside_only_when_its_memory_helps(void) {
     expect_dropped();
 }
 
+
+static void test_media_stream_file_polls_and_queues_segments(void) {
+    // Bad kind and non-string text are refused before anything starts.
+    reset(40000);
+    cJSON *params = params_with_path("reply.mp3");
+    cJSON_AddStringToObject(params, "kind", "banner");
+    cJSON *answer = media_stream_file_command(params, "req-42", GEN);
+    cJSON_Delete(params);
+    expect_error(answer, "invalid_params", "kind must be \"page\" or \"caption\"");
+    cJSON_Delete(answer);
+    CHECK(!g_requests && !g_stream_creates, "a refused stream starts nothing");
+
+    // A growing file with no readable sidecar: segments queue as bytes land,
+    // the result goes with the first segment, text reaches Latest Reply, and
+    // progress runs to 1 then clears. The fake daemon serves the same bytes
+    // for the sidecar path, which parses as no sidecar, so the no-growth
+    // fallback ends the stream.
+    reset(40000);
+    g_stream_auto_finish = true;
+    params = params_with_path("workspace/reply.mp3");
+    cJSON_AddStringToObject(params, "text", "hello from the stream");
+    cJSON_AddStringToObject(params, "kind", "page");
+    answer = media_stream_file_command(params, "req-42", GEN);
+    cJSON_Delete(params);
+    CHECK(is_async(answer), "stream refused: %s", cJSON_PrintUnformatted(answer));
+    cJSON_Delete(answer);
+    CHECK(g_results == 1 && g_result, "one result, with the first segment");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(g_result, "ok")), "stream ok: %s",
+          cJSON_PrintUnformatted(g_result));
+    CHECK(!strcmp(g_review_text, "hello from the stream"), "text stored: %s", g_review_text);
+    CHECK(g_stream_creates == 1 && g_stream_segments >= 3, "segments %d", g_stream_segments);
+    CHECK(g_clip_requests >= 3, "queued %d segments", g_clip_requests);
+    CHECK(g_stream_progress_max == 1.0f && g_stream_progress == -1, "progress %f then %f",
+          g_stream_progress_max, g_stream_progress);
+    CHECK(!live_allocs(), "%d buffers leaked", live_allocs());
+}
+
 int main(void) {
     cJSON_Hooks hooks = {json_malloc, free};
     cJSON_InitHooks(&hooks);
@@ -1373,6 +1459,7 @@ int main(void) {
     test_a_sound_is_queued_only_with_its_answer();
     test_an_error_answer_is_whole_or_none();
     test_an_avatar_clip_steps_aside_only_when_its_memory_helps();
+    test_media_stream_file_polls_and_queues_segments();
     reset(0);
     puts("sound_play harness: ok");
     return 0;

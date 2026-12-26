@@ -59,6 +59,17 @@ void muse_voice_set_duplex_gate(bool on);
 bool muse_voice_reply_holds_panel(void);
 /* Muse's own sound (sound.play) plays now: the home's top row shows a speaker while it does. Any task. */
 bool muse_voice_sound_playing(void);
+/* sound.play clip playback progress 0..1, or -1 when no clip is playing. Any task.
+ * While a media.stream_file stream is active this is its cumulative progress
+ * across segments (0 before the first audio), so Latest Reply reveal follows
+ * the stream, not each segment. */
+float muse_voice_sound_progress(void);
+/* media.stream_file (main/sound_play.c) reports its cumulative progress here:
+ * 0..1 while active, -1 when it ends. Any task. */
+void muse_voice_set_stream_progress(float progress);
+/* Raw sound.play clip progress, ignoring any stream overlay (the stream
+ * worker uses it to build the cumulative progress). Any task. */
+float muse_voice_clip_progress(void);
 bool muse_voice_ptt_call(void);
 bool muse_voice_ptt_enabled(void);   /* next press, not the current call */
 #if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS

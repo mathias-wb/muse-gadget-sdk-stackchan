@@ -46,6 +46,9 @@
 #include "muse_avatar_motion.h"
 #endif
 #include "muse_voice.h"
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+#include "muse_review.h"
+#endif
 #include "vm_file_path.h"
 
 #define TAG "link.sound"
@@ -56,7 +59,11 @@
 #define SOUND_TIMEOUT_US (45 * 1000000LL)   /* the whole download */
 #define SOUND_ANSWER_US (55 * 1000000LL)    /* queued by then, or not at all: inside timeout_ms (60 s) */
 #define SOUND_POLL_MS 20
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+#define SOUND_TASK_STACK 32768   /* minimp3 streaming decode runs on this task */
+#else
 #define SOUND_TASK_STACK 6144
+#endif
 #define SOUND_DECODE_WORKSPACE (64 * 1024)   /* its task, decoder and frame buffers */
 
 typedef struct {
@@ -65,6 +72,9 @@ typedef struct {
     unsigned owner;     /* muse_voice_owner() then */
     uint32_t drops;     /* muse_voice_clip_drops() then */
     int64_t asked_us;
+    bool stream;        /* media.stream_file, not sound.play */
+    char *text;         /* stream only: Latest Reply text, or NULL */
+    char kind[8];       /* stream only: "page" or "caption" */
     char path[SOUND_PATH_MAX + 1];
     char request_id[];
 } job_t;
@@ -370,9 +380,9 @@ static bool download(const job_t *job, const char *url, uint8_t *mp3, size_t *le
     return true;
 }
 
-static bool queue_clip(const job_t *job, int16_t **pcm, size_t frames, outcome_t *o)
+static bool queue_clip_by(const job_t *job, int16_t **pcm, size_t frames, outcome_t *o, bool answer_deadline)
 {
-    if (esp_timer_get_time() - job->asked_us > SOUND_ANSWER_US) {
+    if (answer_deadline && esp_timer_get_time() - job->asked_us > SOUND_ANSWER_US) {
         return fail(o, "timed_out", "the sound took too long to get ready: nothing was played");
     }
     switch (muse_voice_request_clip(*pcm, frames, job->owner, job->drops, session_is, job->session)) {
@@ -481,7 +491,7 @@ static void run(job_t *job)
         ok = fail(&o, "out_of_memory", "the gadget couldn't allocate the answer: nothing was played");
     }
     if (ok) {
-        ok = queue_clip(job, &pcm, frames, &o);
+        ok = queue_clip_by(job, &pcm, frames, &o, true);
     }
     free(pcm);
     cJSON *result;
@@ -498,8 +508,253 @@ static void run(job_t *job)
     avatar_back(aside);
     atomic_store(&s_busy, false);
     noise_ctrl_send_command_result(job->generation, job->request_id, result);
+    free(job->text);
     free(job);
 }
+
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+/* ---- media.stream_file: a growing MP3, played before synthesis ends ---- */
+#define STREAM_MAX_BYTES (8 * 1024 * 1024)
+#define STREAM_OVERALL_US (10 * 60 * 1000000LL)
+#define STREAM_NO_GROWTH_US (45 * 1000000LL)
+#define STREAM_FIRST_FRAMES (SOUND_RATE / 2)   /* first segment: start speaking sooner */
+#define STREAM_SEGMENT_FRAMES SOUND_RATE       /* then one second at a time */
+#define STREAM_POLL_MS 100
+#define STREAM_SIDE_POLL_US (500 * 1000LL)
+#define STREAM_TEXT_MAX 8192
+
+typedef struct {
+    job_t *job;
+    outcome_t *o;
+    bool result_sent;
+    size_t offset;          /* MP3 bytes fetched */
+    size_t decoded_frames;  /* PCM frames decoded so far */
+    size_t base_frames;     /* frames of segments fully played */
+    size_t current_frames;  /* segment queued/playing now */
+    size_t estimate_frames; /* total duration estimate for reveal progress */
+    int kbps;
+    bool truncated;
+} stream_t;
+
+static void stream_progress(stream_t *st, bool complete)
+{
+    float progress;
+    if (complete) {
+        progress = 1.0f;
+    } else {
+        float clip = muse_voice_clip_progress();
+        size_t played = st->base_frames + (clip > 0.0f ? (size_t)(clip * (float)st->current_frames) : 0);
+        size_t total = st->estimate_frames;
+        if (total < st->decoded_frames) total = st->decoded_frames;
+        progress = total ? (float)played / (float)total : 0.0f;
+        if (progress > 0.99f) progress = 0.99f;
+        if (progress < 0.0f) progress = 0.0f;
+    }
+    muse_voice_set_stream_progress(progress);
+}
+
+static bool stream_send_queued(stream_t *st)
+{
+    if (st->result_sent) return true;
+    int duration_ms = (int)(st->estimate_frames * 1000 / SOUND_RATE);
+    cJSON *answer = queued_json(st->offset, duration_ms, st->truncated);
+    if (!answer) return fail(st->o, "out_of_memory", "the gadget couldn't allocate the answer");
+    noise_ctrl_send_command_result(st->job->generation, st->job->request_id, answer);
+    st->result_sent = true;
+    return true;
+}
+
+/* Waits for the previous segment to finish, then queues this one. Decoding
+ * the next segment happens while this one plays, so the gap is one voice-task
+ * pass, not a download. */
+static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
+{
+    job_t *job = st->job;
+    while (muse_voice_clip_pending()) {
+        stream_progress(st, false);
+        if (!session_current(job)) {
+            free(pcm);
+            return fail(st->o, "session_changed", MSG_STALE);
+        }
+        if (muse_voice_clip_drops() != job->drops) {
+            free(pcm);
+            return fail(st->o, "interrupted", "a talk press, a call or a mute stopped the stream");
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (st->current_frames) {
+        st->base_frames += st->current_frames;
+        st->current_frames = 0;
+    }
+    if (!queue_clip_by(job, &pcm, frames, st->o, false)) {
+        free(pcm);
+        return false;
+    }
+    st->current_frames = frames;
+    stream_progress(st, false);
+    return stream_send_queued(st);
+}
+
+static bool stream_feed(stream_t *st, muse_mp3_stream_t *dec, const uint8_t *data, size_t len, bool final)
+{
+    size_t at = 0;
+    for (;;) {
+        int16_t *pcm = NULL;
+        size_t consumed = 0;
+        bool truncated = false;
+        size_t want = st->decoded_frames ? STREAM_SEGMENT_FRAMES : STREAM_FIRST_FRAMES;
+        size_t frames = muse_mp3_stream_feed(dec, data ? data + at : NULL, len - at, final, want,
+                                             &pcm, &consumed, &truncated, &st->kbps);
+        at += consumed;
+        if (truncated) st->truncated = true;
+        if (frames) {
+            st->decoded_frames += frames;
+            if (!stream_queue_segment(st, pcm, frames)) return false;
+            continue;   /* drain more segments from the same bytes */
+        }
+        if (at >= len) return true;
+        if (!consumed) return true;   /* decoder buffer full of a split frame: wait for more */
+    }
+}
+
+/* Sidecar state: 1 done, 0 streaming/unknown, -1 error. */
+static int stream_sidecar(job_t *job, const char *url, uint32_t *final_size, bool *seen)
+{
+    char buf[1024];
+    reply_t r;
+    get_range(job, url, 0, (uint8_t *)buf, sizeof(buf) - 1, esp_timer_get_time() + 10 * 1000000LL, &r);
+    if (!r.complete || (r.status != 200 && r.status != 206) || !r.len || r.len >= sizeof(buf)) return 0;
+    buf[r.len] = '\0';
+    cJSON *json = cJSON_Parse(buf);
+    if (!json) return 0;
+    *seen = true;
+    const char *state = cJSON_GetStringValue(cJSON_GetObjectItem(json, "state"));
+    cJSON *size = cJSON_GetObjectItem(json, "final_size");
+    if (cJSON_IsNumber(size) && size->valuedouble > 0) *final_size = (uint32_t)size->valuedouble;
+    int out = 0;
+    if (state && !strcmp(state, "done")) out = 1;
+    if (state && !strcmp(state, "error")) out = -1;
+    cJSON_Delete(json);
+    return out;
+}
+
+static void run_stream(job_t *job)
+{
+    outcome_t o = { 0 };
+    stream_t st = { .job = job, .o = &o };
+    if (job->text) {
+        st.estimate_frames = strlen(job->text) * SOUND_RATE / 14;   /* speech pace until audio says otherwise */
+        muse_review_store(muse_review_turn(), job->text);
+    }
+    muse_voice_set_stream_progress(0.0f);   /* auto-nav left, text blank until audio */
+    char *url = vm_file_request_path(job->path);
+    char side_path[SOUND_PATH_MAX + 8];
+    snprintf(side_path, sizeof(side_path), "%s.json", job->path);
+    char *side_url = vm_file_request_path(side_path);
+    size_t chunk_cap = noise_ctrl_req_max_body();
+    if (chunk_cap > 16384) chunk_cap = 16384;
+    uint8_t *chunk = heap_caps_malloc(chunk_cap, MALLOC_CAP_SPIRAM);
+    muse_mp3_stream_t *dec = muse_mp3_stream_create();
+    bool ok = url && side_url && chunk && dec;
+    if (!ok) fail(&o, "out_of_memory", "the gadget couldn't allocate the stream");
+
+    int64_t deadline = job->asked_us + STREAM_OVERALL_US;
+    int64_t last_growth = esp_timer_get_time();
+    int64_t last_side = 0;
+    uint32_t final_size = 0, current_total = 0;
+    bool side_seen = false, side_done = false, final = false;
+    while (ok && !final) {
+        if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
+        if (muse_voice_clip_drops() != job->drops) {
+            ok = fail(&o, "interrupted", "a talk press, a call or a mute stopped the stream");
+            break;
+        }
+        int64_t now = esp_timer_get_time();
+        if (now >= deadline) { ok = fail(&o, "timed_out", "the stream took too long"); break; }
+        if (now - last_side >= STREAM_SIDE_POLL_US) {
+            last_side = now;
+            int side = stream_sidecar(job, side_url, &final_size, &side_seen);
+            if (side < 0) { ok = fail(&o, "stream_error", "TTS streaming failed on the VM"); break; }
+            if (side > 0) side_done = true;
+        }
+        if (side_done && st.offset >= final_size) { final = true; break; }
+        if (st.offset >= STREAM_MAX_BYTES) { st.truncated = true; final = true; break; }
+        size_t want = chunk_cap;
+        if (want > STREAM_MAX_BYTES - st.offset) want = STREAM_MAX_BYTES - st.offset;
+        reply_t r;
+        get_range(job, url, st.offset, chunk, want, now + 10 * 1000000LL, &r);
+        if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
+        if (r.timed_out || r.not_sent) {
+            vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            continue;
+        }
+        if (r.status == 404 || r.status == 416) {
+            /* Not created yet, or caught up with the writer: poll again. */
+            if (!side_seen && st.offset && now - last_growth > 5 * 1000000LL) final = true;
+            else if (now - last_growth > STREAM_NO_GROWTH_US)
+                ok = fail(&o, "timed_out", "the MP3 stopped growing and never finished");
+            else vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            continue;
+        }
+        if (!r.complete || r.too_large || (r.status != 206 && !(r.status == 200 && st.offset == 0))) {
+            ok = fail(&o, "download_failed", "the VM answered HTTP %d for the stream", r.status);
+            break;
+        }
+        if (r.status == 206 && r.sized) {
+            current_total = r.total;
+            if (!r.start_ok || r.start != st.offset) {
+                ok = fail(&o, "download_failed", MSG_OTHER_PART);
+                break;
+            }
+        }
+        if (!r.len) {
+            if (side_done) final = true;
+            else vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            continue;
+        }
+        st.offset += r.len;
+        last_growth = esp_timer_get_time();
+        if (st.kbps > 0 && final_size) {
+            size_t by_bytes = (size_t)((uint64_t)final_size * 8 * SOUND_RATE / ((uint64_t)st.kbps * 1000));
+            if (by_bytes > st.estimate_frames) st.estimate_frames = by_bytes;
+        }
+        ok = stream_feed(&st, dec, chunk, r.len, false);
+        if (ok && side_done && st.offset >= final_size) final = true;
+        if (ok && r.len < want && !(current_total > st.offset))
+            vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));   /* caught up: don't spin Range requests */
+    }
+    if (ok && final) ok = stream_feed(&st, dec, NULL, 0, true);
+    if (ok && !st.decoded_frames)
+        ok = fail(&o, "not_mp3", "the stream produced no MP3 audio");
+    if (ok) {
+        /* Wait out the last segment, following progress to the end. */
+        while (muse_voice_clip_pending()) {
+            stream_progress(&st, false);
+            if (muse_voice_clip_drops() != job->drops || !session_current(job)) break;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        stream_progress(&st, true);
+        vTaskDelay(pdMS_TO_TICKS(300));   /* Latest Reply completes its reveal */
+        ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s)%s", (unsigned)st.offset,
+                 (unsigned)st.decoded_frames, job->kind, st.truncated ? ", truncated" : "");
+    } else {
+        ESP_LOGW(TAG, "media.stream_file not played: %s (%u bytes)", o.code ? o.code : "?", (unsigned)st.offset);
+    }
+    muse_voice_set_stream_progress(-1.0f);
+    muse_mp3_stream_destroy(dec);
+    free(chunk);
+    free(url);
+    free(side_url);
+    atomic_store(&s_busy, false);
+    if (!st.result_sent)
+        noise_ctrl_send_command_result(job->generation, job->request_id,
+                                       ok ? queued_json(st.offset, (int)(st.decoded_frames * 1000 / SOUND_RATE),
+                                                        st.truncated)
+                                          : failure_json(&o));
+    free(job->text);
+    free(job);
+}
+#endif /* CONFIG_MUSE_MEDIA_STREAM_FILE */
 
 /* One task for every sound, never deleted: deleting a task made with caps can need internal RAM, and abort
  * without it. */
@@ -510,12 +765,19 @@ static void worker(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         job_t *job = s_job;
         s_job = NULL;
-        if (job) run(job);
+        if (job) {
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+            if (job->stream) run_stream(job);
+            else
+#endif
+            run(job);
+        }
     }
 }
 
-cJSON *sound_play_command(cJSON *params, const char *request_id,
-                          noise_ctrl_session_generation_t session_generation)
+static cJSON *start_command(cJSON *params, const char *request_id,
+                            noise_ctrl_session_generation_t session_generation,
+                            bool stream, const char *text, const char *kind)
 {
     const char *path = cJSON_GetStringValue(cJSON_GetObjectItem(params, "path"));
     const char *problem = path_problem(path);
@@ -561,20 +823,57 @@ cJSON *sound_play_command(cJSON *params, const char *request_id,
     job->owner = muse_voice_owner();
     job->drops = muse_voice_clip_drops();   /* a press, a call or a mute from here on refuses it */
     job->asked_us = esp_timer_get_time();
+    job->stream = stream;
+    if (text) {
+        job->text = malloc(strlen(text) + 1);
+        if (job->text) memcpy(job->text, text, strlen(text) + 1);
+        if (!job->text) {
+            free(job);
+            atomic_store(&s_busy, false);
+            return error_result("out_of_memory", "the gadget couldn't allocate the download");
+        }
+    }
+    snprintf(job->kind, sizeof(job->kind), "%s", kind ? kind : "page");
     strcpy(job->path, path);
     strcpy(job->request_id, request_id);
     /* Before the worker has it: once it does, its result follows, and a failed answer here would be a second. */
     cJSON *async = cJSON_CreateObject();
     if (!cJSON_AddBoolToObject(async, "_async", true)) {
         cJSON_Delete(async);
+        free(job->text);
         free(job);
         atomic_store(&s_busy, false);
         return error_result("out_of_memory", "the gadget couldn't start the download");
     }
     s_job = job;
     xTaskNotifyGive(s_worker);
-    ESP_LOGI(TAG, "sound.play: %u-character path", (unsigned)strlen(path));
+    ESP_LOGI(TAG, "%s: %u-character path", stream ? "media.stream_file" : "sound.play",
+             (unsigned)strlen(path));
     return async;
 }
+
+cJSON *sound_play_command(cJSON *params, const char *request_id,
+                          noise_ctrl_session_generation_t session_generation)
+{
+    return start_command(params, request_id, session_generation, false, NULL, NULL);
+}
+
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+cJSON *media_stream_file_command(cJSON *params, const char *request_id,
+                                 noise_ctrl_session_generation_t session_generation)
+{
+    cJSON *text_item = cJSON_GetObjectItem(params, "text");
+    const char *text = cJSON_GetStringValue(text_item);
+    if (text_item && !text)
+        return error_result("bad_params", "text must be a string");
+    if (text && strlen(text) > STREAM_TEXT_MAX)
+        return error_result("bad_params", "text is too long: %d bytes at most", STREAM_TEXT_MAX);
+    cJSON *kind_item = cJSON_GetObjectItem(params, "kind");
+    const char *kind = cJSON_GetStringValue(kind_item);
+    if (kind_item && (!kind || (strcmp(kind, "page") && strcmp(kind, "caption"))))
+        return error_result("bad_params", "kind must be \"page\" or \"caption\"");
+    return start_command(params, request_id, session_generation, true, text, kind);
+}
+#endif
 
 #endif /* CONFIG_MUSE_SOUND_PLAY */

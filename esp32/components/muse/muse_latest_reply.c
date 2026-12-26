@@ -29,6 +29,7 @@
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_ui.h"
+#include "muse_voice.h"
 
 static lv_obj_t *s_tile, *s_scroll, *s_label, *s_new, *s_previous_label;
 static char *s_display, *s_previous_display, *s_reveal;
@@ -40,6 +41,8 @@ static uint32_t s_shown_turn;
 static bool s_shown_streaming;
 static size_t s_reveal_len, s_full_len;
 static uint32_t s_reveal_started;   /* lv_tick speech/timed reveal began; 0 = not started */
+static uint32_t s_reply_loaded;     /* lv_tick this reply arrived; audio grace starts here */
+static bool s_audio_started;        /* actual native/clip playback has begun for this reply */
 static bool s_reveal_complete, s_was_speaking, s_reveal_timing;
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
@@ -104,36 +107,47 @@ static void show_reveal(bool follow_bottom)
     if (follow_bottom) lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
 }
 
-/* Reveal only as speech progresses. muse_state_progress() is the PCM-cursor
- * caption progress (approximate, no word timestamps); if it has not moved,
- * fall back to about 14 chars/s. Idle/app replies use that timed pace. */
+/* Reveal only with actual audio. Native replies use muse_state_progress()
+ * (PCM cursor); generated MP3 replies use muse_voice_sound_progress()
+ * (sound.play clip cursor). Text often lands while TTS is still being
+ * generated/downloaded, so idle alone must not start a timed reveal: that
+ * showed the whole reply before the MP3 began. Hold blank for a grace
+ * period waiting for playback, then fall back to timed reveal for a
+ * genuinely text-only reply. */
+#define AUDIO_GRACE_MS 45000
 static void update_reveal(void)
 {
     if (!s_shown_available || s_reveal_complete) return;
     muse_mode_t mode = muse_state_mode(NULL);
     bool speaking = mode == MUSE_MODE_SPEAKING;
-    if (s_was_speaking && !speaking && mode == MUSE_MODE_IDLE) {
+    float clip_progress = muse_voice_sound_progress();
+    bool clip_playing = clip_progress >= 0.0f;
+    if (speaking || clip_playing) s_audio_started = true;
+    if (s_audio_started && !speaking && !clip_playing && mode == MUSE_MODE_IDLE) {
         s_reveal_complete = true;
         s_reveal_len = s_full_len;
         show_reveal(lv_obj_get_scroll_bottom(s_scroll) <= 24);
         return;
     }
     s_was_speaking = speaking;
-    if (!speaking && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_LISTENING || s_shown_streaming)) {
+    if (!s_audio_started && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_LISTENING || s_shown_streaming)) {
         if (s_reveal_len) { s_reveal_len = 0; show_reveal(false); }
         return;   /* nothing before talking */
     }
     uint32_t now = lv_tick_get();
-    if (!s_reveal_timing) { s_reveal_timing = true; s_reveal_started = now; }
-    uint32_t elapsed = lv_tick_diff(now, s_reveal_started);
-    size_t timed = (size_t)((uint64_t)elapsed * 14 / 1000);
-    size_t target = timed;
-    if (speaking) {
-        float progress = muse_state_progress();
-        if (progress > 0.001f) {
-            target = (size_t)(progress * (float)s_full_len);
-            if (progress >= 0.999f) target = s_full_len;
+    size_t target;
+    if (speaking || clip_playing) {
+        float progress = clip_playing ? clip_progress : muse_state_progress();
+        if (progress <= 0.001f) return;   /* playback just started: first words only as progress moves */
+        target = progress >= 0.999f ? s_full_len : (size_t)(progress * (float)s_full_len);
+    } else {
+        if (!s_audio_started && lv_tick_diff(now, s_reply_loaded) < AUDIO_GRACE_MS) {
+            if (s_reveal_len) { s_reveal_len = 0; show_reveal(false); }
+            return;   /* wait for TTS generation/download/playback */
         }
+        if (!s_reveal_timing) { s_reveal_timing = true; s_reveal_started = now; }
+        uint32_t elapsed = lv_tick_diff(now, s_reveal_started);
+        target = (size_t)((uint64_t)elapsed * 14 / 1000);
     }
     if (target > s_full_len) target = s_full_len;
     if (target <= s_reveal_len) return;
@@ -177,6 +191,8 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
             s_reveal_started = 0; s_reveal_timing = false;
             s_reveal_complete = false;
             s_was_speaking = false;
+            s_audio_started = false;
+            s_reply_loaded = lv_tick_get();
         }
         lv_obj_set_style_text_font(s_label, s_font_for(s_display), 0);
         show_reveal(follow_bottom);
