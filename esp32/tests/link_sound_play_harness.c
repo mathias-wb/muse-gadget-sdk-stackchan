@@ -507,16 +507,20 @@ muse_mp3_stream_t *muse_mp3_stream_create(void) {
 }
 void muse_mp3_stream_destroy(muse_mp3_stream_t *stream) { sound_test_free(stream); }
 // One sample per byte fed, in one segment per call: enough to drive polling,
-// segment queueing and progress without a real MP3.
+// segment queueing and progress without a real MP3. Like the real decoder it
+// may return more frames than max_frames (whole MP3 frames), and samples are
+// a running sequence so queued segments can be checked for loss/reordering.
 size_t muse_mp3_stream_feed(muse_mp3_stream_t *stream, const uint8_t *mp3, size_t len, bool final,
                             size_t max_frames, int16_t **pcm, size_t *consumed, bool *truncated,
                             int *bitrate_kbps) {
     (void)mp3; (void)final; (void)max_frames;
     *pcm = NULL; *consumed = len; *truncated = false; *bitrate_kbps = 64;
     if (!len) return 0;
+    size_t base = stream->fed;
     stream->fed += len;
     g_stream_segments++;
     *pcm = sound_test_malloc(len * sizeof(int16_t));
+    for (size_t i = 0; i < len; i++) (*pcm)[i] = (int16_t)((base + i) % 32768);
     return len;
 }
 uint32_t muse_review_turn(void) { return 7; }
@@ -543,6 +547,8 @@ static int16_t *g_clip;
 bool muse_voice_sound_audible(void) { return g_clip != NULL; }
 static size_t g_clip_frames;
 static int g_clip_requests;
+static size_t g_queued_frames[8];
+static int g_queued_first[8], g_queued_last[8], g_queued_count;
 static muse_voice_clip_fence_t g_clip_fence;
 static uint32_t g_clip_token;
 static bool g_json_fails_after_busy;   // the next cJSON allocation after a busy refusal fails
@@ -616,6 +622,12 @@ muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned 
     }
     g_clip = pcm;
     g_clip_frames = frames;
+    if (g_queued_count < 8) {
+        g_queued_frames[g_queued_count] = frames;
+        g_queued_first[g_queued_count] = pcm[0];
+        g_queued_last[g_queued_count] = pcm[frames - 1];
+        g_queued_count++;
+    }
     g_clip_fence = fence;
     g_clip_token = token;
     return MUSE_VOICE_CLIP_QUEUED;
@@ -695,6 +707,7 @@ static void reset(size_t file_len) {
     g_avatar_held = g_avatar_frame = 0;
     g_avatar_yields = g_avatar_drops = 0;
     g_stream_creates = g_stream_segments = g_stream_progress_calls = 0;
+    g_queued_count = 0;
     g_clip_segment = 0;
     g_review_text[0] = '\0';
     g_stream_progress = g_stream_progress_max = -1;
@@ -1442,6 +1455,16 @@ static void test_media_stream_file_polls_and_queues_segments(void) {
     CHECK(!strcmp(g_review_text, "hello from the stream"), "text stored: %s", g_review_text);
     CHECK(g_stream_creates == 1 && g_stream_segments >= 2, "segments %d", g_stream_segments);
     CHECK(g_clip_requests == 2, "queued %d segments (2 s prebuffer + tail)", g_clip_requests);
+    // Decoder overshoot regression: two 16384-byte chunks return 32768
+    // frames for a 32000-frame segment. Exactly one segment queues, the 768
+    // excess frames carry into the tail, and no sample is lost or reordered:
+    // segments are [0..31999] then [32000..39999] (sequence modulo 32768).
+    CHECK(g_queued_count == 2 && g_queued_frames[0] == 32000 && g_queued_frames[1] == 8000,
+          "segment frames %u + %u", (unsigned)g_queued_frames[0], (unsigned)g_queued_frames[1]);
+    CHECK(g_queued_first[0] == 0 && g_queued_last[0] == 31999 &&
+          g_queued_first[1] == 32000 % 32768 && g_queued_last[1] == 39999 % 32768,
+          "segment samples %d..%d then %d..%d", g_queued_first[0], g_queued_last[0],
+          g_queued_first[1], g_queued_last[1]);
     CHECK(g_stream_progress_max == 1.0f && g_stream_progress == -1, "progress %f then %f",
           g_stream_progress_max, g_stream_progress);
     CHECK(!live_allocs(), "%d buffers leaked", live_allocs());

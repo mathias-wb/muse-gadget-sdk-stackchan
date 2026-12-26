@@ -524,6 +524,13 @@ static void run(job_t *job)
  * a segment already waiting instead of a download/decode/queue gap every
  * second. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
+/* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
+ * frame more than asked for (max_frames is a target, not a cap). The pending
+ * buffer must hold that overshoot: sizing it at exactly one segment overflowed
+ * PSRAM heap at every segment boundary and queued more frames than the
+ * allocation held, so playback read into adjacent heap and whole lines were
+ * skipped or garbled. Excess frames are carried into the next segment. */
+#define STREAM_PENDING_CAP (STREAM_SEGMENT_FRAMES + 8192)
 #define STREAM_POLL_MS 25
 #define STREAM_SIDE_POLL_US (1000 * 1000LL)
 #define STREAM_TEXT_MAX 8192
@@ -538,8 +545,12 @@ typedef struct {
     size_t base_frames;     /* frames of segments fully played */
     size_t current_frames;  /* segment playing now */
     size_t queued_frames[STREAM_QUEUED_MAX];   /* segments in the next slot / not yet started */
+    uint32_t queued_seq[STREAM_QUEUED_MAX];
     int queued_head, queued_count;
-    int16_t *pending;       /* accumulating segment, STREAM_SEGMENT_FRAMES */
+    uint32_t next_seq;      /* stream segment sequence, for loss logging */
+    uint32_t current_seq;
+    int skipped;            /* segments started with no queue record / records lost */
+    int16_t *pending;       /* accumulating segment, STREAM_PENDING_CAP */
     size_t pending_frames;
     size_t estimate_frames; /* total duration estimate for reveal progress */
     uint32_t segment_seen;  /* muse_voice_clip_segment() last synced */
@@ -556,12 +567,24 @@ static void stream_sync_segments(stream_t *st)
     uint32_t segment = muse_voice_clip_segment();
     while (segment > st->segment_seen) {
         st->segment_seen++;
-        if (st->current_frames) st->base_frames += st->current_frames;
+        if (st->current_frames) {
+            ESP_LOGI(TAG, "media.stream_file segment %u finished (%u frames)",
+                     (unsigned)st->current_seq, (unsigned)st->current_frames);
+            st->base_frames += st->current_frames;
+        }
         st->current_frames = 0;
+        st->current_seq = 0;
         if (st->queued_count) {
             st->current_frames = st->queued_frames[st->queued_head];
+            st->current_seq = st->queued_seq[st->queued_head];
             st->queued_head = (st->queued_head + 1) % STREAM_QUEUED_MAX;
             st->queued_count--;
+            ESP_LOGI(TAG, "media.stream_file segment %u started (%u frames)",
+                     (unsigned)st->current_seq, (unsigned)st->current_frames);
+        } else {
+            st->skipped++;
+            ESP_LOGW(TAG, "media.stream_file segment started with no queue record (skipped %d)",
+                     st->skipped);
         }
     }
 }
@@ -614,31 +637,55 @@ static bool stream_send_queued(stream_t *st)
 
 /* Queues a full segment into the voice task's next slot, waiting only while
  * that slot is taken (one segment playing, one waiting, this one in hand:
- * about 4 s buffered ahead of the speaker). */
+ * about 4 s buffered ahead of the speaker). Backpressure, never loss: a busy
+ * refusal (next slot taken by a race) retries instead of dropping the segment,
+ * bounded by the stream deadline and the usual session/drop checks. Ownership
+ * passes to the voice task only on QUEUED (queue_clip_by nulls pcm then). */
 static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
 {
     job_t *job = st->job;
-    while (muse_voice_clip_queued()) {
-        stream_progress(st, false);
-        stream_check_underrun(st);
-        if (!session_current(job)) {
-            free(pcm);
-            return fail(st->o, "session_changed", MSG_STALE);
+    uint32_t seq = ++st->next_seq;
+    for (;;) {
+        while (muse_voice_clip_queued()) {
+            stream_progress(st, false);
+            stream_check_underrun(st);
+            if (!session_current(job)) {
+                free(pcm);
+                return fail(st->o, "session_changed", MSG_STALE);
+            }
+            if (muse_voice_clip_drops() != job->drops) {
+                free(pcm);
+                return fail(st->o, "interrupted", "a talk press, a call or a mute stopped the stream");
+            }
+            if (esp_timer_get_time() >= job->asked_us + STREAM_OVERALL_US) {
+                free(pcm);
+                return fail(st->o, "timed_out", "the stream took too long");
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
-        if (muse_voice_clip_drops() != job->drops) {
+        if (queue_clip_by(job, &pcm, frames, st->o, false, true)) break;
+        if (!pcm || !st->o->code || strcmp(st->o->code, "busy")) {
             free(pcm);
-            return fail(st->o, "interrupted", "a talk press, a call or a mute stopped the stream");
+            ESP_LOGW(TAG, "media.stream_file segment %u not queued: %s", (unsigned)seq,
+                     st->o->code ? st->o->code : "?");
+            return false;
         }
+        st->o->code = NULL;   /* busy: the segment is still ours, wait and retry */
+        ESP_LOGW(TAG, "media.stream_file segment %u busy, retrying (backpressure)", (unsigned)seq);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    if (!queue_clip_by(job, &pcm, frames, st->o, false, true)) {
-        free(pcm);
-        return false;
-    }
     if (st->queued_count < STREAM_QUEUED_MAX) {
-        st->queued_frames[(st->queued_head + st->queued_count) % STREAM_QUEUED_MAX] = frames;
+        int at = (st->queued_head + st->queued_count) % STREAM_QUEUED_MAX;
+        st->queued_frames[at] = frames;
+        st->queued_seq[at] = seq;
         st->queued_count++;
+    } else {
+        st->skipped++;
+        ESP_LOGW(TAG, "media.stream_file segment %u queued with no progress record (skipped %d)",
+                 (unsigned)seq, st->skipped);
     }
+    ESP_LOGI(TAG, "media.stream_file segment %u queued (%u frames, %d waiting)",
+             (unsigned)seq, (unsigned)frames, st->queued_count);
     st->started = true;
     stream_progress(st, false);   /* 0 until audible: no auto-nav yet */
     stream_check_underrun(st);
@@ -649,14 +696,21 @@ static bool stream_flush_pending(stream_t *st, bool final)
 {
     if (!st->pending_frames) return true;
     if (!final && st->pending_frames < STREAM_SEGMENT_FRAMES) return true;
+    /* Queue exactly one segment; decoder overshoot past it is the next
+     * segment's start, carried over, never dropped and never played from
+     * beyond the allocation. */
     int16_t *pcm = st->pending;
-    size_t frames = st->pending_frames;
-    st->pending = heap_caps_malloc(STREAM_SEGMENT_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    st->pending_frames = 0;
-    if (!st->pending && !final) {
+    size_t frames = st->pending_frames > STREAM_SEGMENT_FRAMES ? STREAM_SEGMENT_FRAMES
+                                                                : st->pending_frames;
+    size_t excess = st->pending_frames - frames;
+    st->pending = heap_caps_malloc(STREAM_PENDING_CAP * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!st->pending && excess) {
         free(pcm);
+        st->pending_frames = 0;
         return fail(st->o, "out_of_memory", "the gadget couldn't allocate the stream");
     }
+    if (excess) memcpy(st->pending, pcm + frames, excess * sizeof(int16_t));
+    st->pending_frames = excess;
     return stream_queue_segment(st, pcm, frames);
 }
 
@@ -674,6 +728,15 @@ static bool stream_feed(stream_t *st, muse_mp3_stream_t *dec, const uint8_t *dat
         if (truncated) st->truncated = true;
         if (frames) {
             if (!st->pending) { free(pcm); return fail(st->o, "out_of_memory", "the gadget couldn't allocate the stream"); }
+            if (frames > STREAM_PENDING_CAP - st->pending_frames) {
+                /* Decoder overshoot beyond one frame: refuse rather than
+                 * overflow the pending buffer into adjacent heap. */
+                ESP_LOGE(TAG, "media.stream_file decoder returned %u frames with %u pending (cap %u)",
+                         (unsigned)frames, (unsigned)st->pending_frames,
+                         (unsigned)STREAM_PENDING_CAP);
+                free(pcm);
+                return fail(st->o, "stream_error", "the stream decoder overran its segment");
+            }
             memcpy(st->pending + st->pending_frames, pcm, frames * sizeof(int16_t));
             free(pcm);
             st->pending_frames += frames;
@@ -728,7 +791,7 @@ static void run_stream(job_t *job)
     if (chunk_cap > 32768) chunk_cap = 32768;   /* larger Range when behind the writer */
     uint8_t *chunk = heap_caps_malloc(chunk_cap, MALLOC_CAP_SPIRAM);
     muse_mp3_stream_t *dec = muse_mp3_stream_create();
-    st.pending = heap_caps_malloc(STREAM_SEGMENT_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    st.pending = heap_caps_malloc(STREAM_PENDING_CAP * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     bool ok = url && side_url && chunk && dec && st.pending;
     if (!ok) fail(&o, "out_of_memory", "the gadget couldn't allocate the stream");
 
@@ -806,7 +869,8 @@ static void run_stream(job_t *job)
     if (ok && final) {
         st.finishing = true;
         ok = stream_feed(&st, dec, NULL, 0, true);
-        if (ok) ok = stream_flush_pending(&st, true);   /* short reply / tail segment */
+        while (ok && st.pending_frames)   /* short reply / tail, excess included */
+            ok = stream_flush_pending(&st, true);
     }
     if (ok && !st.decoded_frames)
         ok = fail(&o, "not_mp3", "the stream produced no MP3 audio");
@@ -819,8 +883,9 @@ static void run_stream(job_t *job)
         }
         stream_progress(&st, true);
         vTaskDelay(pdMS_TO_TICKS(300));   /* Latest Reply completes its reveal */
-        ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s), %d underrun%s%s", (unsigned)st.offset,
-                 (unsigned)st.decoded_frames, job->kind, st.underruns, st.underruns == 1 ? "" : "s",
+        ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s), %u segments, %d underrun%s, %d skipped%s",
+                 (unsigned)st.offset, (unsigned)st.decoded_frames, job->kind,
+                 (unsigned)st.next_seq, st.underruns, st.underruns == 1 ? "" : "s", st.skipped,
                  st.truncated ? ", truncated" : "");
     } else {
         ESP_LOGW(TAG, "media.stream_file not played: %s (%u bytes)", o.code ? o.code : "?", (unsigned)st.offset);

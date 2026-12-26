@@ -447,7 +447,9 @@ typedef struct {
     unsigned owner;
     muse_voice_clip_fence_t fence;
     uint32_t token;
+    uint32_t seq;   /* queue sequence, for segment loss logging */
 } clip_slot_t;
+static uint32_t s_clip_seq;   /* under s_clip_mux */
 static clip_slot_t s_clip_next, s_clip_resume;
 static volatile bool s_clip_playing;
 static volatile uint32_t s_clip_segment;   /* increments as each clip/segment starts playing */
@@ -467,12 +469,16 @@ static void clip_drop_muted(const char *why, bool mute)
 {
     taskENTER_CRITICAL(&s_clip_mux);
     int16_t *next = s_clip_next.pcm, *resume = s_clip_resume.pcm;
+    uint32_t next_seq = s_clip_next.seq, resume_seq = s_clip_resume.seq;
+    size_t next_n = s_clip_next.n, resume_n = s_clip_resume.n - s_clip_resume.at;
     s_clip_next.pcm = s_clip_resume.pcm = NULL;
     s_clip_drops++;   /* and one playing now doesn't go on after a reply */
     s_clip_mutes += mute;
     taskEXIT_CRITICAL(&s_clip_mux);
     if (next || resume) {
-        ESP_LOGI(TAG, "sound.play: dropped for %s", why);
+        ESP_LOGW(TAG, "sound.play: dropped for %s (next seq %u %u frames, resume seq %u %u frames)",
+                 why, (unsigned)next_seq, (unsigned)next_n, (unsigned)resume_seq,
+                 (unsigned)resume_n);
     }
     free(next);
     free(resume);
@@ -3520,6 +3526,7 @@ static void play_clip(void)
         else s_clip_next.pcm = NULL;
         int16_t *pcm = slot.pcm;
         size_t n = slot.n, from = slot.at;
+        uint32_t seq = slot.seq;
         unsigned owner = slot.owner;
         muse_voice_clip_fence_t fence = slot.fence;
         uint32_t token = slot.token;
@@ -3532,6 +3539,8 @@ static void play_clip(void)
         if (!pcm) {
             return;
         }
+        ESP_LOGI(TAG, "sound.play: segment %u started (%u to %u frames)", (unsigned)seq,
+                 (unsigned)from, (unsigned)n);
         bool woke = false;
         const char *stop = NULL;
         size_t played = from;
@@ -3569,6 +3578,9 @@ static void play_clip(void)
             s_clip_settle = SETTLE_CHUNKS;   /* a press now, or in its last chunk: its pre-roll waits for this */
         }
         taskENTER_CRITICAL(&s_clip_mux);
+        /* Should not happen (resume plays before next), but a tail must
+         * never vanish silently: log it as skipped, outside the lock. */
+        uint32_t resume_held_seq = resume && s_clip_resume.pcm ? s_clip_resume.seq : 0;
         if (resume && !s_clip_resume.pcm && s_clip_drops == drops && atomic_load(&s_notes_owner) == owner) {
             s_clip_resume = slot;
             s_clip_resume.at = played;
@@ -3582,7 +3594,12 @@ static void play_clip(void)
         bool again = played == n && s_stream_progress >= 0.0f && s_clip_next.pcm &&
                      !muse_chat_reply_waiting() && !clip_call_waits();
         taskEXIT_CRITICAL(&s_clip_mux);
-        ESP_LOGI(TAG, "sound.play: played %.2f to %.2f of %.2f s%s%s%s", from / (double)MUSE_AUDIO_RATE,
+        if (resume_held_seq) {
+            ESP_LOGW(TAG, "sound.play: segment %u tail skipped, resume slot holds segment %u",
+                     (unsigned)seq, (unsigned)resume_held_seq);
+        }
+        ESP_LOGI(TAG, "sound.play: segment %u played %.2f to %.2f of %.2f s%s%s%s", (unsigned)seq,
+                 from / (double)MUSE_AUDIO_RATE,
                  played / (double)MUSE_AUDIO_RATE, n / (double)MUSE_AUDIO_RATE, stop ? ", stopped: " : "",
                  stop ? stop : "", pcm ? "" : " (goes on after it)");
         free(pcm);
@@ -4295,6 +4312,10 @@ bool muse_voice_clip_pending(void)
             held->pcm = NULL;
         }
         taskEXIT_CRITICAL(&s_clip_mux);
+        if (stale) {
+            ESP_LOGW(TAG, "sound.play: segment %u skipped, its session ended while queued",
+                     (unsigned)slot.seq);
+        }
         free(stale);
     }
     taskENTER_CRITICAL(&s_clip_mux);
@@ -4339,11 +4360,14 @@ static muse_voice_clip_t request_clip(int16_t *pcm, size_t frames, unsigned owne
         /* allow_next (a stream segment) queues behind the clip playing, so the
          * boundary has no silence; a regular sound still needs an idle speaker. */
         s_clip_next = (clip_slot_t){ .pcm = pcm, .n = frames, .at = 0, .owner = owner,
-                                     .fence = fence, .token = token };
+                                     .fence = fence, .token = token, .seq = ++s_clip_seq };
         r = MUSE_VOICE_CLIP_QUEUED;
     }
+    uint32_t queued_seq = r == MUSE_VOICE_CLIP_QUEUED ? s_clip_next.seq : 0;
     taskEXIT_CRITICAL(&s_clip_mux);
     if (r == MUSE_VOICE_CLIP_QUEUED) {
+        ESP_LOGI(TAG, "sound.play: segment %u queued (%u frames%s)", (unsigned)queued_seq,
+                 (unsigned)frames, allow_next ? ", next slot" : "");
         muse_state_nudge();
     }
     return r;
@@ -4383,8 +4407,13 @@ void muse_voice_notes_forget(void)
 #if CONFIG_MUSE_SOUND_PLAY
     taskENTER_CRITICAL(&s_clip_mux);
     int16_t *next = s_clip_next.pcm, *resume = s_clip_resume.pcm;
+    uint32_t next_seq = s_clip_next.seq, resume_seq = s_clip_resume.seq;
     s_clip_next.pcm = s_clip_resume.pcm = NULL;
     taskEXIT_CRITICAL(&s_clip_mux);
+    if (next || resume) {
+        ESP_LOGW(TAG, "sound.play: dropped for owner change (next seq %u, resume seq %u)",
+                 (unsigned)next_seq, (unsigned)resume_seq);
+    }
     free(next);
     free(resume);
 #endif
