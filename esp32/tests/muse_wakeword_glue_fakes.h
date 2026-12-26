@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "sdkconfig.h"
 
@@ -76,6 +77,9 @@ void muse_state_set_mode(muse_mode_t m);
 muse_mode_t muse_state_mode(float *secs_in_mode);
 void muse_state_set_caption(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 uint32_t muse_state_set_caption_owned(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* muse_clock.h: no clock in the harness, so quiet hours never pause. */
+static inline bool muse_clock_local(struct tm *out) { (void)out; return false; }
 
 /* muse_settings.h, muse_voice.h */
 bool muse_settings_wakeword_on(void);

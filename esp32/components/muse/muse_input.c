@@ -3844,9 +3844,14 @@ static bool console_command(char *line, bool whole)
         }
         muse_wakeword_status_t st;
         muse_wakeword_status(&st);
-        printf("@wake {\"enabled\":%s,\"listening\":%s,\"runner\":\"%s\",\"wakes\":%u,\"cancels\":%u,"
-               "\"submits\":%u,\"drops\":%u}\n",
-               st.enabled ? "true" : "false", st.listening ? "true" : "false", st.runner,
+        printf("@wake {\"enabled\":%s,\"listening\":%s,\"quiet\":%s,\"quiet_enabled\":%s,"
+               "\"quiet_start\":\"%02d:%02d\",\"quiet_end\":\"%02d:%02d\",\"armed\":%s,\"runner\":\"%s\","
+               "\"wakes\":%u,\"cancels\":%u,\"submits\":%u,\"drops\":%u}\n",
+               st.enabled ? "true" : "false", st.listening ? "true" : "false",
+               st.quiet ? "true" : "false", st.quiet_enabled ? "true" : "false",
+               st.quiet_start_min / 60, st.quiet_start_min % 60,
+               st.quiet_end_min / 60, st.quiet_end_min % 60,
+               st.armed ? "true" : "false", st.runner,
                (unsigned)st.wakes, (unsigned)st.cancels, (unsigned)st.submits,
                (unsigned)st.dropped_frames);
         fflush(stdout);

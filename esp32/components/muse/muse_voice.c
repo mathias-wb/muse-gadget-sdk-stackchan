@@ -3646,11 +3646,12 @@ static void voice_task(void *arg)
 #endif
             bool battery = muse_state_on_battery();
             /* A client's playback keeps the codecs on, asleep or not, and so
-             * does the wake word opt-in. Not muse_wakeword_listening(): it
-             * reads false while resting, and briefly after a reply until the
-             * wake task applies playback off. */
+             * does the wake word opt-in, unless quiet hours pause it. Not
+             * muse_wakeword_listening(): it reads false while resting, and
+             * briefly after a reply until the wake task applies playback off. */
             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !clip_queued() &&
-                        !app_sound_waiting() && !client_playing() && !muse_wakeword_enabled();
+                        !app_sound_waiting() && !client_playing() &&
+                        !(muse_wakeword_enabled() && !muse_wakeword_quiet());
 #if CONFIG_MUSE_REALTIME_VOICE
             rest = rest && !call_waiting();   /* a call asked for (muse_input_call wakes this wait) starts now */
 #endif

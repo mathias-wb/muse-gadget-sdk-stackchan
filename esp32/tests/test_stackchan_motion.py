@@ -123,6 +123,8 @@ static bool muse_state_asleep(void) {
 static void muse_state_set_asleep(bool asleep) { g_asleep = asleep; }
 static bool g_ring;   /* the mic ring: on from a talk press */
 static bool muse_mic_ring_on(void) { return g_ring; }
+static bool g_wake_armed;
+static bool muse_wakeword_armed(void) { return g_wake_armed; }
 static const char *esp_err_to_name(esp_err_t err) { (void)err; return "error"; }
 /* Muse's plans, under the board's lock (a mutex here). */
 typedef pthread_mutex_t portMUX_TYPE;

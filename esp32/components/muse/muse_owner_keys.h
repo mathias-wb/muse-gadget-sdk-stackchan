@@ -31,6 +31,7 @@
 #define MUSE_SETTINGS_KEY_TOKEN "token"
 #define MUSE_SETTINGS_KEY_DEVELOPER "developer"
 #define MUSE_SETTINGS_KEY_WAKEWORD "ww_on"
+#define MUSE_SETTINGS_KEY_WAKEWORD_QUIET "ww_quiet"
 #define MUSE_SETTINGS_KEY_PHOTO_NOTES "photo_notes"
 #define MUSE_SETTINGS_KEY_PASSCODE "passcode"
 #define MUSE_SETTINGS_KEY_PASSCODE_SET "passcode_set"   /* 1 while the record has a passcode on */

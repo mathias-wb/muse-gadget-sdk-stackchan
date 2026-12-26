@@ -149,6 +149,14 @@ void muse_settings_set_voice_notes(bool on);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 bool muse_settings_wakeword_on(void);   /* hands-free listening opt-in; default off */
 #endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+typedef struct muse_wakeword_quiet_hours muse_wakeword_quiet_hours_t; /* muse_wakeword.h */
+/* Settings > Sound > Wake word quiet hours. Persisted in NVS; defaults are
+ * the board overlay's start/end hours (Stack-Chan: 22:00-07:00), enabled. */
+muse_wakeword_quiet_hours_t muse_settings_wakeword_quiet_hours(void);
+/* False, changing nothing, for invalid times or an enabled equal start/end. */
+bool muse_settings_set_wakeword_quiet_hours(muse_wakeword_quiet_hours_t q);
+#endif
 /* With CONFIG_MUSE_APP_VIEW, Apps in Settings (off until the person turns
  * them on): whether the gadget runs the apps their Muse makes. Changing it
  * restarts the gadget, so Muse learns of the app commands as it reconnects. */

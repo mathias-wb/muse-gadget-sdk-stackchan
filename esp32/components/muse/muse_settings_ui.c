@@ -78,6 +78,9 @@
 #include "muse_vol_show.h"
 #include "muse_voice.h"
 #include "muse_wakeword_glue.h"
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+#include "muse_wakeword.h"
+#endif
 #include "muse_wifi.h"
 #include "muse_wifi_portal.h"
 #include "network_proxy.h"
@@ -349,6 +352,10 @@ static bool s_vol_live, s_gain_live;   /* a drag set it live and hasn't ended (s
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
+#endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+static lv_obj_t *s_quiet_sw, *s_quiet_start_sl, *s_quiet_start_val, *s_quiet_end_sl, *s_quiet_end_val, *s_quiet_note;
+static int64_t s_quiet_warn_until_us;
 #endif
 
 /* Sleep page. */
@@ -2146,6 +2153,92 @@ static void on_wake_sw(lv_event_t *e)
 }
 #endif
 
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+/* Programmable quiet hours in quarter-hour steps: precise enough for a
+ * bedtime, coarse enough to set accurately on a 320x240 touch slider. */
+static void quiet_time_text(char *buf, size_t n, int minutes)
+{
+    snprintf(buf, n, "%02d:%02d", minutes / 60, minutes % 60);
+}
+static void quiet_note_refresh(void)
+{
+    if (!s_quiet_note) return;
+    if (esp_timer_get_time() < s_quiet_warn_until_us) {
+        set_text(s_quiet_note, "Start and end must differ. Use Quiet hours off to disable.");
+        return;
+    }
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    char start[6], end[6], buf[128];
+    quiet_time_text(start, sizeof(start), q.start_min);
+    quiet_time_text(end, sizeof(end), q.end_min);
+    if (!q.enabled) {
+        snprintf(buf, sizeof(buf), "Quiet hours off: Hey Muse can wake at any time. Times kept: %s-%s.", start, end);
+    } else if (muse_wakeword_quiet()) {
+        snprintf(buf, sizeof(buf), "Quiet now until %s: new wakes paused, mic icon dim. Push-to-talk still works.", end);
+    } else {
+        snprintf(buf, sizeof(buf), "Pauses new wakes %s-%s local. Push-to-talk still works.", start, end);
+    }
+    set_text(s_quiet_note, buf);
+}
+static void quiet_controls_refresh(void)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    char buf[6];
+    if (s_quiet_sw && q.enabled != lv_obj_has_state(s_quiet_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_quiet_sw, LV_STATE_CHECKED, q.enabled);
+    }
+    if (s_quiet_start_sl && !lv_obj_has_state(s_quiet_start_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_quiet_start_sl) != q.start_min / 15) {
+        lv_slider_set_value(s_quiet_start_sl, q.start_min / 15, LV_ANIM_OFF);
+    }
+    if (s_quiet_end_sl && !lv_obj_has_state(s_quiet_end_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_quiet_end_sl) != q.end_min / 15) {
+        lv_slider_set_value(s_quiet_end_sl, q.end_min / 15, LV_ANIM_OFF);
+    }
+    if (s_quiet_start_val && !(s_quiet_start_sl && lv_obj_has_state(s_quiet_start_sl, LV_STATE_PRESSED))) {
+        quiet_time_text(buf, sizeof(buf), q.start_min); set_text(s_quiet_start_val, buf);
+    }
+    if (s_quiet_end_val && !(s_quiet_end_sl && lv_obj_has_state(s_quiet_end_sl, LV_STATE_PRESSED))) {
+        quiet_time_text(buf, sizeof(buf), q.end_min); set_text(s_quiet_end_val, buf);
+    }
+    if (s_quiet_start_sl) lv_obj_set_state(s_quiet_start_sl, LV_STATE_DISABLED, !q.enabled);
+    if (s_quiet_end_sl) lv_obj_set_state(s_quiet_end_sl, LV_STATE_DISABLED, !q.enabled);
+    quiet_note_refresh();
+}
+static void on_quiet_sw(lv_event_t *e)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    q.enabled = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    muse_settings_set_wakeword_quiet_hours(q);
+    quiet_controls_refresh();
+}
+static void on_quiet_time(lv_event_t *e)
+{
+    bool start = lv_event_get_target(e) == s_quiet_start_sl;
+    lv_obj_t *sl = start ? s_quiet_start_sl : s_quiet_end_sl;
+    lv_obj_t *val = start ? s_quiet_start_val : s_quiet_end_val;
+    muse_wakeword_quiet_hours_t saved = muse_settings_wakeword_quiet_hours();
+    if (drag_lost(e, sl, (start ? saved.start_min : saved.end_min) / 15)) {
+        quiet_controls_refresh();
+        return;
+    }
+    int minutes = lv_slider_get_value(sl) * 15;
+    char buf[6];
+    quiet_time_text(buf, sizeof(buf), minutes);
+    set_text(val, buf);
+    if (lv_event_get_code(e) != LV_EVENT_RELEASED) return;
+    muse_wakeword_quiet_hours_t q = saved;
+    if (start) q.start_min = minutes; else q.end_min = minutes;
+    if (!muse_settings_set_wakeword_quiet_hours(q)) {
+        /* Enabled equal start/end would be ambiguous: keep the saved window. */
+        s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
+        quiet_controls_refresh();
+        return;
+    }
+    quiet_controls_refresh();
+}
+#endif
+
 #if CONFIG_MUSE_PHOTO_NOTES
 static void on_photo_sw(lv_event_t *e)
 {
@@ -2298,6 +2391,16 @@ static void build_sound_page(lv_obj_t *tile)
     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
 #endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    {
+        muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+        s_quiet_sw = switch_row(list, "Quiet hours", q.enabled, on_quiet_sw);
+        s_quiet_start_sl = slider(list, "Quiet starts", 0, 95, q.start_min / 15, &s_quiet_start_val, on_quiet_time);
+        s_quiet_end_sl = slider(list, "Quiet ends", 0, 95, q.end_min / 15, &s_quiet_end_val, on_quiet_time);
+        s_quiet_note = note(list, "");
+        quiet_controls_refresh();
+    }
+#endif
 #if CONFIG_MUSE_PHOTO_NOTES
     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
@@ -2320,6 +2423,9 @@ static void tick_sound(void)
     if (s_wake_sw && wake_on != lv_obj_has_state(s_wake_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_wake_sw, LV_STATE_CHECKED, wake_on);
     }
+#endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    quiet_controls_refresh();   /* saved times, quiet-now note and dim state stay current */
 #endif
     if (s_spk_mute) {   /* muted for as long as it lasts */
         bool muted = muse_vol_muted(on, muse_settings_volume());

@@ -139,6 +139,34 @@ menu "Muse wake word"
             is the push-to-talk cap in muse_voice.c; a longer hands-free
             turn than a held button could record makes no sense.
 
+    config MUSE_WAKEWORD_QUIET_HOURS
+        bool "Pause wake listening during quiet hours"
+        depends on MUSE_WAKEWORD_ENABLE && MUSE_ENABLED
+        default n
+        help
+            The saved opt-in stays on, but the detector pauses during
+            local quiet hours and the listening indicator goes dim.
+            Settings > Sound > Quiet hours lets the person change the
+            start/end (quarter-hour steps), or turn quiet hours off;
+            the choice persists in NVS. The start/end hours below are
+            only first-boot defaults. Push-to-talk is unchanged. A
+            capture already under way at the start of quiet hours
+            finishes; no new wake is armed. Until the phone has set
+            the gadget clock, quiet hours do not pause listening (the
+            opt-in and indicator still apply).
+
+    config MUSE_WAKEWORD_QUIET_START_HOUR
+        int "Quiet hours default start (local hour, 0-23)"
+        depends on MUSE_WAKEWORD_QUIET_HOURS
+        range 0 23
+        default 22
+
+    config MUSE_WAKEWORD_QUIET_END_HOUR
+        int "Quiet hours default end (local hour, 0-23)"
+        depends on MUSE_WAKEWORD_QUIET_HOURS
+        range 0 23
+        default 7
+
     config MUSE_WAKEWORD_STARTS_CALL
         bool "A wake starts a live voice call instead of a voice note"
         depends on MUSE_ENABLED && MUSE_REALTIME_VOICE

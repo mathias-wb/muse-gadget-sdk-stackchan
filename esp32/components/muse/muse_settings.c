@@ -36,6 +36,9 @@
 #endif
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+#include "muse_wakeword.h"
+#endif
 
 static const char *TAG = "muse_settings";
 
@@ -981,6 +984,58 @@ void muse_settings_set_wakeword_on(bool on)
         erase_key(MUSE_SETTINGS_KEY_WAKEWORD);
     }
     notify(MUSE_SETTING_WAKEWORD);
+}
+#endif
+
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+/* Programmable quiet hours: one packed NVS word (muse_wakeword.h), read on
+ * first use like the opt-in. No/invalid record = the overlay defaults,
+ * enabled (Stack-Chan 22:00-07:00). Atomic so the wake task, Settings UI
+ * and serial status can read while a setter saves. */
+static atomic_uint s_wake_quiet_packed;
+static atomic_bool s_wake_quiet_loaded;
+
+static muse_wakeword_quiet_hours_t wake_quiet_defaults(void)
+{
+    return (muse_wakeword_quiet_hours_t){
+        .enabled = true,
+        .start_min = CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR * 60,
+        .end_min = CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR * 60,
+    };
+}
+
+muse_wakeword_quiet_hours_t muse_settings_wakeword_quiet_hours(void)
+{
+    if (!atomic_load(&s_wake_quiet_loaded)) {
+        uint32_t packed = 0;
+        muse_wakeword_quiet_hours_t q;
+        if (!s_nvs || nvs_get_u32(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_QUIET, &packed) != ESP_OK ||
+            !muse_wakeword_quiet_unpack(packed, &q)) {
+            q = wake_quiet_defaults();
+            packed = muse_wakeword_quiet_pack(q);
+        }
+        atomic_store(&s_wake_quiet_packed, packed);
+        atomic_store(&s_wake_quiet_loaded, true);
+    }
+    muse_wakeword_quiet_hours_t q = wake_quiet_defaults();
+    muse_wakeword_quiet_unpack(atomic_load(&s_wake_quiet_packed), &q);
+    return q;
+}
+
+bool muse_settings_set_wakeword_quiet_hours(muse_wakeword_quiet_hours_t q)
+{
+    if (!muse_wakeword_quiet_hours_valid(q)) {
+        return false;   /* equal enabled start/end: use the disable switch */
+    }
+    uint32_t packed = muse_wakeword_quiet_pack(q);
+    if (s_nvs) {
+        nvs_set_u32(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_QUIET, packed);
+        nvs_commit(s_nvs);
+    }
+    atomic_store(&s_wake_quiet_packed, packed);
+    atomic_store(&s_wake_quiet_loaded, true);
+    notify(MUSE_SETTING_WAKEWORD);   /* app listener asks wake task to recheck now */
+    return true;
 }
 #endif
 

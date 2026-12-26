@@ -84,6 +84,57 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 ### 4. Dual-Mode Input
 - Touch-to-talk: hold the on-screen mic.
 - Physical push-to-talk: press the lateral `PWR` button on the CoreS3.
+- Optional wake word: build with `MUSE_WAKEWORD=1` (below), then opt in
+  on the device. Push-to-talk is unchanged either way.
+
+### 4a. Wake word "Hey Muse" (opt-in, off by default)
+
+Build the wake profile (its own build directory,
+`build-muse-m5stack-stackchan-wakeword/`):
+
+```bash
+MUSE_WAKEWORD=1 ./tools/muse/board.sh build stackchan
+```
+
+Flashing that build never starts listening. Turn it on at the device:
+**Settings > Sound > Wake word**, the quick menu, or serial `>wake.on`
+(`>wake.off` turns it off, `>wake` prints status including `quiet`,
+`quiet_enabled`, `quiet_start`, `quiet_end` and `armed`). The opt-in persists in NVS. Muse can only turn listening off
+remotely (`wakeword.disable`); nothing remote turns it on. The screen
+shows a mic icon while listening is on (lit while actively listening,
+dim while paused by playback, push-to-talk, resting or quiet hours).
+
+Stack-Chan's overlay
+(`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
+sensitivity (fewest false wakes), a 2.5 s no-speech cancel that uploads
+nothing, 700 ms trailing silence, the 15 s capture cap, quiet hours
+22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
+for Link DMA headroom. Quiet hours are programmable on the device at
+**Settings > Sound > Quiet hours**: turn them off, or set **Quiet
+starts** / **Quiet ends** in quarter-hour steps (windows may wrap
+midnight; equal start/end is rejected, use the switch to disable).
+The choice persists in NVS and applies at once; the Sound page note
+says when quiet is active now. Quiet hours pause new wakes only: the
+saved opt-in stays
+on, a capture already under way finishes, push-to-talk still works,
+and on battery asleep the codecs may rest again. Until the phone sets
+the gadget clock, quiet hours do not pause listening.
+
+Detection is on-device (`hey_muse.pte`, ExecuTorch ESP-NN). Audio leaves
+only after a wake plus speech, as the same voice note push-to-talk
+sends, including at most 1 s pre-roll (so it includes "Hey Muse"). A
+false wake with no speech sends nothing; a false wake followed by
+conversation can upload one note, which Low sensitivity and the 2.5 s
+cancel reduce but do not eliminate. While listening is on and not
+quiet, mic/codecs stay powered, so battery life is much shorter.
+
+On a wake, the screen wakes with `HEY MUSE HEARD - SPEAK NOW`, the LEDs
+pulse cyan and the head takes a curious tilt; once speech starts the
+mode becomes Listening (cyan pulse, head still). Speak the request
+after the wake word; trailing silence submits it and Muse replies as
+for a voice note. This profile deliberately does not add
+`MUSE_CALLS=1`: a wake-started live call would stream the mic from the
+wake itself, so a false trigger uploads until the call idle limit.
 
 ### 5. Muse control of the head and LEDs
 

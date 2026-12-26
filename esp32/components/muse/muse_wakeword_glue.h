@@ -44,6 +44,10 @@
 typedef struct {
     bool enabled;
     bool listening;
+    bool quiet;      /* opt-in on, detector paused by quiet hours */
+    bool quiet_enabled; /* programmable quiet-hours switch */
+    int quiet_start_min, quiet_end_min; /* local minutes after midnight */
+    bool armed;      /* wake heard, waiting for speech */
     const char *runner;
     int state;   /* muse_ww_state_t, kept as int to stay dependency-free */
     uint32_t wakes, cancels, submits, conversions, suppressed_wakes;
@@ -76,6 +80,14 @@ bool muse_wakeword_turn_wanted(uint32_t disables);
 /* Enabled, not suppressed by playback, and not resting: what the
  * listening indicator shows. Resting follows muse_wakeword_enabled(). */
 bool muse_wakeword_listening(void);
+/* Wake heard and waiting for speech: boards acknowledge it at once
+ * (Stack-Chan: cyan LEDs and a curious tilt) before capture opens. */
+bool muse_wakeword_armed(void);
+/* Quiet hours are pausing new wakes now (opt-in unchanged). */
+bool muse_wakeword_quiet(void);
+/* Quiet-hours settings changed: recheck at the wake task's next tick rather
+ * than waiting for its once-a-second clock check. Any task. */
+void muse_wakeword_refresh_quiet(void);
 
 /* Reply audio (or a chirp/test) is playing: wakes are discarded and
  * pre-roll is cleared, so Muse never triggers on its own voice. */
@@ -124,6 +136,9 @@ static inline void muse_wakeword_set_enabled(bool on) { (void)on; }
 static inline bool muse_wakeword_enabled(void) { return false; }
 static inline bool muse_wakeword_turn_wanted(uint32_t disables) { (void)disables; return false; }
 static inline bool muse_wakeword_listening(void) { return false; }
+static inline bool muse_wakeword_armed(void) { return false; }
+static inline bool muse_wakeword_quiet(void) { return false; }
+static inline void muse_wakeword_refresh_quiet(void) {}
 static inline void muse_wakeword_set_playback(bool on) { (void)on; }
 static inline void muse_wakeword_set_ptt_turn(bool active) { (void)active; }
 static inline void muse_wakeword_turn_ended(void) {}

@@ -55,6 +55,7 @@
 #include "muse_mic_ring.h"   /* muse_mic_ring_on(): the mic capturing for a talk press, from the press */
 #include "muse_pmu.h"
 #include "muse_state.h"
+#include "muse_wakeword_glue.h"
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
 
@@ -1355,7 +1356,7 @@ static void stackchan_motion_task(void *arg)
             ESP_LOGD(TAG, "Mode changed: %d -> %d", prev_mode, mode);
 
             /* Re-enable torque when leaving idle into an active state */
-            if (mode != MUSE_MODE_IDLE && mode != MUSE_MODE_OFF && !low_battery) {
+            if ((mode != MUSE_MODE_IDLE || muse_wakeword_armed()) && mode != MUSE_MODE_OFF && !low_battery) {
                 if (!torque_active) {
                     scs_set_torque(SERVO_ID_YAW, true);
                     scs_set_torque(SERVO_ID_PITCH, true);
@@ -1391,6 +1392,26 @@ static void stackchan_motion_task(void *arg)
         }
 
         case MUSE_MODE_IDLE: {
+            if (muse_wakeword_armed() && !low_battery && !unread) {
+                /* "Hey Muse" heard, waiting for speech: curious tilt and
+                 * cyan pulse at once, before capture opens. The screen
+                 * already says HEY MUSE HEARD - SPEAK NOW. */
+                target_yaw = YAW_CENTER - 58;      /* about -18 degrees */
+                target_pitch = PITCH_CENTER + 26;  /* about +8 degrees */
+                if (!torque_active) {
+                    scs_set_torque(SERVO_ID_YAW, true);
+                    scs_set_torque(SERVO_ID_PITCH, true);
+                    pitch_stall_reset();
+                    torque_active = true;
+                }
+                idle_settle_ticks = 0;
+                idle_led_ticks = 0;
+                float pulse = 0.6f + 0.4f * sinf(t * 3.5f);
+                if (!lit) {
+                    leds_pattern(0, (uint8_t)(25 * pulse), (uint8_t)(90 * pulse));
+                }
+                break;
+            }
             target_pitch = PITCH_CENTER;
             target_yaw = YAW_CENTER;
             if (idle_settle_ticks <= IDLE_SETTLE_LOOPS) {

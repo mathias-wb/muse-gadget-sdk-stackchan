@@ -43,6 +43,7 @@
 #include "muse_text.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
+#include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
 #if CONFIG_MUSE_VIDEO_WIFI
 #include "muse_video_wifi.h"
@@ -105,6 +106,11 @@ static void on_setting(muse_setting_t what)
 #endif
         muse_chat_config_changed();
         break;
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    case MUSE_SETTING_WAKEWORD:
+        muse_wakeword_refresh_quiet();   /* programmable quiet hours apply at once */
+        break;
+#endif
     case MUSE_SETTING_ACCOUNT:
         muse_account_forget();
         break;
