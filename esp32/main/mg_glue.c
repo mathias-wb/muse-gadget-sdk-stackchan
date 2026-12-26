@@ -118,11 +118,12 @@ static bool haptics_on(void) {
 
 static bool speaker_write(const int16_t *pcm, size_t frames) {
     // The mouth follows the audio, as it does for the Wi-Fi path's replies.
-    muse_state_set_level(muse_settings_speaker_on() ? muse_audio_level(pcm, frames) : 0);
+    muse_state_set_level(muse_settings_speaker_on() && !muse_settings_voice_replies_muted()
+                             ? muse_audio_level(pcm, frames) : 0);
     // The volume and speaker settings apply. Written as they are: the player ran
     // the board's speech chain already (speaker_chain below), and its barge-in
     // rewind is what the DMA held, post-chain.
-    return muse_audio_write_chained(pcm, frames) == ESP_OK;
+    return muse_audio_write_voice_chained(pcm, frames) == ESP_OK;   /* a client reply: Voice replies off / quiet = silent text */
 }
 
 // The speaker's output depth, for buffer_update's queued ms and the live-depth

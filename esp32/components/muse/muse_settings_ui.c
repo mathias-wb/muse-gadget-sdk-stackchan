@@ -348,13 +348,14 @@ static lv_obj_t *s_notes_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
+static lv_obj_t *s_voice_sw, *s_voice_note;   /* Voice replies on/off, independent of quiet hours */
 static bool s_vol_live, s_gain_live;   /* a drag set it live and hasn't ended (saved or put back) */
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
 #endif
 #if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
-static lv_obj_t *s_quiet_sw, *s_quiet_start_sl, *s_quiet_start_val, *s_quiet_end_sl, *s_quiet_end_val, *s_quiet_note;
+static lv_obj_t *s_quiet_sw, *s_quiet_speak_sw, *s_quiet_start_sl, *s_quiet_start_val, *s_quiet_end_sl, *s_quiet_end_val, *s_quiet_note;
 static int64_t s_quiet_warn_until_us;
 #endif
 
@@ -2155,6 +2156,25 @@ static bool drag_lost(lv_event_t *e, lv_obj_t *s, int saved)
     return true;
 }
 
+static void voice_note_refresh(void)
+{
+    if (!s_voice_note) return;
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    set_text(s_voice_note, muse_settings_voice_replies()
+                 ? "On: Muse replies aloud, unless quiet hours or Speaker off mutes them."
+                 : "Off: no spoken voice at all. Replies are text only, always. Other sounds still play unless quiet hours or Speaker off mutes them.");
+#else
+    set_text(s_voice_note, muse_settings_voice_replies()
+                 ? "On: Muse replies aloud, unless Speaker off mutes them."
+                 : "Off: no spoken voice at all. Replies are text only, always. Other sounds still play unless Speaker off mutes them.");
+#endif
+}
+static void on_voice_replies_sw(lv_event_t *e)
+{
+    muse_settings_set_voice_replies(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+    voice_note_refresh();
+}
+
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 /* The listening opt-in, shared with wake.on and the quick menu, and persisted
  * by muse_wakeword_set_enabled. */
@@ -2181,15 +2201,34 @@ static void quiet_note_refresh(void)
         return;
     }
     muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
-    char start[16], end[16], buf[128];
+    char start[16], end[16], buf[256];
     quiet_time_text(start, sizeof(start), q.start_min);
     quiet_time_text(end, sizeof(end), q.end_min);
+    bool voice = muse_settings_voice_replies();
     if (!q.enabled) {
-        snprintf(buf, sizeof(buf), "Quiet hours off: Hey Muse can wake at any time. Times kept: %s-%s.", start, end);
-    } else if (muse_wakeword_quiet()) {
-        snprintf(buf, sizeof(buf), "Quiet now until %s: new wakes paused, mic icon dim. Push-to-talk still works.", end);
+        snprintf(buf, sizeof(buf),
+                 "Quiet hours off. Times kept: %s-%s. Hey Muse and push-to-talk work normally%s. Speak in quiet hours applies when quiet is on.",
+                 start, end, voice ? "" : ", but Voice replies off still means text only");
+    } else if (muse_settings_quiet_hours_active()) {
+        if (!voice) {
+            snprintf(buf, sizeof(buf),
+                     "Quiet now until %s: Hey Muse still listens, replies text only (Voice replies off), LEDs dim, head still. Push-to-talk is the same.",
+                     end);
+        } else if (q.speak_override) {
+            snprintf(buf, sizeof(buf),
+                     "Quiet now until %s: Hey Muse still listens and speech is allowed by override, but other sounds stay muted, LEDs stay dim and the head stays still. Push-to-talk is the same.",
+                     end);
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "Quiet now until %s: Hey Muse still listens, replies text only, LEDs dim, head still. Push-to-talk is the same.",
+                     end);
+        }
     } else {
-        snprintf(buf, sizeof(buf), "Pauses new wakes %s-%s local. Push-to-talk still works.", start, end);
+        snprintf(buf, sizeof(buf),
+                 "%s-%s local: Hey Muse still listens, replies %s, LEDs dim, head still. Push-to-talk follows the same rule.",
+                 start, end,
+                 !voice ? "text only (Voice replies off)" :
+                 q.speak_override ? "may speak by override" : "text only");
     }
     set_text(s_quiet_note, buf);
 }
@@ -2199,6 +2238,9 @@ static void quiet_controls_refresh(void)
     char buf[16];
     if (s_quiet_sw && q.enabled != lv_obj_has_state(s_quiet_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_quiet_sw, LV_STATE_CHECKED, q.enabled);
+    }
+    if (s_quiet_speak_sw && q.speak_override != lv_obj_has_state(s_quiet_speak_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_quiet_speak_sw, LV_STATE_CHECKED, q.speak_override);
     }
     if (s_quiet_start_sl && !lv_obj_has_state(s_quiet_start_sl, LV_STATE_PRESSED) &&
         lv_slider_get_value(s_quiet_start_sl) != q.start_min / 15) {
@@ -2222,7 +2264,18 @@ static void on_quiet_sw(lv_event_t *e)
 {
     muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
     q.enabled = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-    muse_settings_set_wakeword_quiet_hours(q);
+    if (!muse_settings_set_wakeword_quiet_hours(q)) {
+        s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
+    }
+    quiet_controls_refresh();
+}
+static void on_quiet_speak_sw(lv_event_t *e)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    q.speak_override = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    if (!muse_settings_set_wakeword_quiet_hours(q)) {
+        s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
+    }
     quiet_controls_refresh();
 }
 static void on_quiet_time(lv_event_t *e)
@@ -2367,6 +2420,11 @@ static void build_sound_page(lv_obj_t *tile)
                         !muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()));
         s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
     }
+    if (muse_board->audio_init) {
+        s_voice_sw = switch_row(list, "Voice replies", muse_settings_voice_replies(), on_voice_replies_sw);
+        s_voice_note = note(list, "");
+        voice_note_refresh();
+    }
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
     lv_obj_t *meter = lv_obj_create(list);
@@ -2399,6 +2457,7 @@ static void build_sound_page(lv_obj_t *tile)
         s_quiet_sw = switch_row(list, "Quiet hours", q.enabled, on_quiet_sw);
         s_quiet_start_sl = slider(list, "Quiet starts", 0, 95, q.start_min / 15, &s_quiet_start_val, on_quiet_time);
         s_quiet_end_sl = slider(list, "Quiet ends", 0, 95, q.end_min / 15, &s_quiet_end_val, on_quiet_time);
+        s_quiet_speak_sw = switch_row(list, "Speak in quiet hours", q.speak_override, on_quiet_speak_sw);
         s_quiet_note = note(list, "");
         quiet_controls_refresh();
     }
@@ -2420,6 +2479,10 @@ static void tick_sound(void)
     if (s_spk_sw && on != lv_obj_has_state(s_spk_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_spk_sw, LV_STATE_CHECKED, on);
     }
+    if (s_voice_sw && muse_settings_voice_replies() != lv_obj_has_state(s_voice_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_voice_sw, LV_STATE_CHECKED, muse_settings_voice_replies());
+    }
+    voice_note_refresh();
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     bool wake_on = muse_wakeword_enabled();   /* also toggled by the menu, serial, wakeword.disable */
     if (s_wake_sw && wake_on != lv_obj_has_state(s_wake_sw, LV_STATE_CHECKED)) {
@@ -2430,7 +2493,7 @@ static void tick_sound(void)
     quiet_controls_refresh();   /* saved times, quiet-now note and dim state stay current */
 #endif
     if (s_spk_mute) {   /* muted for as long as it lasts */
-        bool muted = muse_vol_muted(on, muse_settings_volume());
+        bool muted = muse_vol_muted(on, muse_settings_volume()) || muse_settings_quiet_speech_muted();
         if (muted == lv_obj_has_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_set_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN, !muted);
             ESP_LOGI("muse_settings_ui", "Sound page: muted icon %s", muted ? "on" : "off");

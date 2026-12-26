@@ -140,20 +140,26 @@ menu "Muse wake word"
             turn than a held button could record makes no sense.
 
     config MUSE_WAKEWORD_QUIET_HOURS
-        bool "Pause wake listening during quiet hours"
+        bool "Quiet hours: silent, dim, minimal output (Hey Muse still listens)"
         depends on MUSE_WAKEWORD_ENABLE && MUSE_ENABLED
         default n
         help
-            The saved opt-in stays on, but the detector pauses during
-            local quiet hours and the listening indicator goes dim.
-            Settings > Sound > Quiet hours lets the person change the
-            start/end (quarter-hour steps), or turn quiet hours off;
-            the choice persists in NVS. The start/end hours below are
-            only first-boot defaults. Push-to-talk is unchanged. A
-            capture already under way at the start of quiet hours
-            finishes; no new wake is armed. Until the phone has set
-            the gadget clock, quiet hours do not pause listening (the
-            opt-in and indicator still apply).
+            Hey Muse still arms and captures during local quiet hours,
+            and push-to-talk follows the same output rule: replies are
+            silent and text-only, other speaker sounds are muted, LEDs
+            are dim, and Stack-Chan's head stays still (no tilt, nod or
+            celebration; only a dim LED acknowledgement). Settings >
+            Sound > Quiet hours lets the person change the start/end
+            (quarter-hour steps), turn quiet hours off, or explicitly
+            turn on "Speak in quiet hours" to allow speech only while
+            generic sounds stay muted and dim/minimal output remains;
+            choices persist in NVS. The
+            start/end hours below are only first-boot defaults.
+            Settings > Sound > Voice replies is independent: off means
+            no spoken voice at any time, and the quiet override never
+            overrides it. Until the phone has set the gadget clock,
+            quiet hours are inactive (the wake opt-in and indicator
+            still apply).
 
     config MUSE_WAKEWORD_QUIET_START_HOUR
         int "Quiet hours default start (local hour, 0-23)"

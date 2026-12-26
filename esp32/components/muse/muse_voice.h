@@ -160,10 +160,18 @@ void muse_voice_request_mp3test(void);
 bool muse_voice_clip_supported(void);
 /* The owner a clip is for: it changes with muse_voice_notes_forget(). Any task. */
 unsigned muse_voice_owner(void);
-/* The speaker off, at volume 0 or quiet face down (muse_motion_quiet()): a clip wouldn't be heard. Any task. */
+/* A generic sound.play clip wouldn't be heard: speaker off, volume 0,
+ * face-down quiet, or quiet hours (their speak override is speech only). Any task. */
 bool muse_voice_clip_muted(void);
-/* The speaker setting or face-down quiet changed (their listeners call it): muted now, a clip waiting to play or
- * to go on after a reply is stopped for good, as one playing is. Any task. */
+/* A media.stream_file spoken reply wouldn't be heard for a reason other
+ * than quiet hours / Voice replies off, which instead play it as silence
+ * at pace so its Latest Reply text reveals. Speaker off, volume 0 or
+ * face-down quiet still refuse/stop it. Any task. */
+bool muse_voice_stream_muted(void);
+/* The speaker setting or face-down quiet changed (their listeners call it):
+ * base-muted now, a clip waiting to play or to go on after a reply is
+ * stopped for good, as one playing is. Quiet hours / Voice replies off do
+ * not call this: a streamed reply continues silently as text. Any task. */
 void muse_voice_clip_mute_changed(void);
 /* A phone's Live call starting (muse_call.c): a sound asked for before it is stale, and goes for good. Any task. */
 void muse_voice_clip_call_started(void);

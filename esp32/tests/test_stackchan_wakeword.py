@@ -1,6 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # Licensed under the Apache License, Version 2.0.
-"""Stack-Chan Hey Muse: overlay, programmable quiet hours, acknowledgement."""
+"""Stack-Chan Hey Muse: overlay, quiet hours, Voice replies, acknowledgement."""
 import os, re, shlex, subprocess, tempfile, unittest
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +33,7 @@ class StackChanWakeWordTest(unittest.TestCase):
         fn = fn[:fn.index("typedef struct {\n    ww_event_t event;")]
         harness = "#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n" + fn + r"""
 int main(void) {
-    muse_wakeword_quiet_hours_t q = {true, 22*60+30, 7*60+15};
+    muse_wakeword_quiet_hours_t q = {true, 22*60+30, 7*60+15, false};
     assert(muse_wakeword_quiet_hours_valid(q));
     assert(!muse_wakeword_quiet_minute(22*60+29, q));
     assert(muse_wakeword_quiet_minute(22*60+30, q));
@@ -43,14 +43,20 @@ int main(void) {
     q.enabled = false;
     assert(muse_wakeword_quiet_hours_valid(q));
     assert(!muse_wakeword_quiet_minute(0, q));
-    q = (muse_wakeword_quiet_hours_t){true, 13*60, 13*60};
+    q = (muse_wakeword_quiet_hours_t){true, 13*60, 13*60, false};
     assert(!muse_wakeword_quiet_hours_valid(q));
     assert(!muse_wakeword_quiet_minute(13*60, q));
-    q = (muse_wakeword_quiet_hours_t){true, 12*60, 14*60};
+    q = (muse_wakeword_quiet_hours_t){true, 12*60, 14*60, false};
     assert(muse_wakeword_quiet_minute(13*60, q));
     muse_wakeword_quiet_hours_t out;
     assert(muse_wakeword_quiet_unpack(muse_wakeword_quiet_pack(q), &out));
-    assert(out.enabled && out.start_min == 720 && out.end_min == 840);
+    assert(out.enabled && out.start_min == 720 && out.end_min == 840 && !out.speak_override);
+    q.speak_override = true;
+    assert(muse_wakeword_quiet_unpack(muse_wakeword_quiet_pack(q), &out));
+    assert(out.speak_override);
+    /* A record packed before the override existed: spare bit clear. */
+    uint32_t old_packed = (0x51u << 24) | (1u << 23) | ((uint32_t)720 << 11) | 840;
+    assert(muse_wakeword_quiet_unpack(old_packed, &out) && !out.speak_override);
     assert(!muse_wakeword_quiet_unpack(0, &out));
     assert(muse_wakeword_quiet_hour(22, 22, 7));
     assert(!muse_wakeword_quiet_hour(7, 22, 7));
@@ -66,19 +72,28 @@ int main(void) {
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
 
-    def test_glue_quiet_pauses_new_wakes_not_capture_or_ptt(self):
+    def test_glue_quiet_never_pauses_wake_capture_or_ptt(self):
         glue = read("components", "muse", "muse_wakeword_glue.c")
-        self.assertIn("muse_clock_local(&tm)", glue)
-        self.assertIn("core_state == MUSE_WW_CAPTURING", glue)
-        self.assertIn("push-to-talk unchanged", glue)
+        self.assertIn("bool wanted = s_enabled;", glue)
+        self.assertNotIn("s_enabled && !quiet", glue)
+        self.assertIn("Hey Muse still listens", glue)
+        self.assertIn("quiet_speech_muted", glue)
+        self.assertIn("voice_replies", glue)
         self.assertIn("bool muse_wakeword_armed(void)", glue)
+        settings = read("components", "muse", "muse_settings.c")
+        self.assertIn("muse_clock_local(&tm)", settings)
+        self.assertIn("muse_settings_quiet_speech_muted", settings)
         voice = read("components", "muse", "muse_voice.c")
-        self.assertIn("muse_wakeword_enabled() && !muse_wakeword_quiet()", voice)
+        self.assertIn("muse_wakeword_enabled()", voice)
+        self.assertNotIn("muse_wakeword_enabled() && !muse_wakeword_quiet()", voice)
 
     def test_board_acknowledges_armed_wake(self):
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
         self.assertIn('#include "muse_wakeword_glue.h"', board)
+        self.assertIn("muse_wakeword_armed() && quiet_hours", board)
         self.assertIn("muse_wakeword_armed() && !low_battery", board)
+        self.assertIn("quiet_dim_rgb", board)
+        self.assertIn("quiet hours: head moves are paused", board)
         self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
 
     def test_quiet_hours_programmable_in_settings(self):
@@ -86,24 +101,48 @@ int main(void) {
         for phrase in ["MUSE_SETTINGS_KEY_WAKEWORD_QUIET", "nvs_get_u32", "nvs_set_u32",
                        "CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR * 60",
                        "CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR * 60",
-                       "muse_wakeword_quiet_hours_valid(q)"]:
+                       "muse_wakeword_quiet_hours_valid(q)",
+                       "muse_settings_voice_replies", "muse_settings_set_voice_replies",
+                       "muse_settings_voice_replies_muted"]:
             self.assertIn(phrase, settings)
+        self.assertIn("voice_reply", read("components", "muse", "muse_owner_keys.h"))
         ui = read("components", "muse", "muse_settings_ui.c")
         for phrase in ['switch_row(list, "Quiet hours"', '"Quiet starts"', '"Quiet ends"',
+                       'switch_row(list, "Voice replies"', 'switch_row(list, "Speak in quiet hours"',
+                       "no spoken voice at all", "Hey Muse still listens",
                        "0, 95", "Start and end must differ", "Quiet now until",
-                       "muse_settings_set_wakeword_quiet_hours"]:
+                       "muse_settings_set_wakeword_quiet_hours",
+                       "muse_settings_set_voice_replies"]:
             self.assertIn(phrase, ui)
         glue = read("components", "muse", "muse_wakeword_glue.c")
         self.assertIn("muse_settings_wakeword_quiet_hours()", glue)
-        self.assertIn("muse_wakeword_quiet_minute(tm.tm_hour * 60 + tm.tm_min, q)", glue)
+        self.assertIn("muse_settings_quiet_hours_active()", glue)
         self.assertIn("s_quiet_recheck", glue)
-        self.assertIn("quiet_start", read("components", "muse", "muse_input.c"))
+        inp = read("components", "muse", "muse_input.c")
+        for phrase in ["quiet_start", "quiet_speak_override", "quiet_speech_muted", "voice_replies"]:
+            self.assertIn(phrase, inp)
+
+    def test_quiet_and_voice_replies_mute_speech_not_capture(self):
+        audio = read("components", "muse", "muse_audio.c")
+        voice = read("components", "muse", "muse_voice.c")
+        sound = read("main", "sound_play.c")
+        self.assertIn("muse_audio_write_voice_chained", audio)
+        self.assertIn("muse_settings_voice_replies_muted()", audio)
+        self.assertIn("muse_settings_quiet_hours_active()", audio)
+        self.assertIn("muse_audio_write_voice_end", audio)
+        self.assertIn("muse_voice_stream_muted", voice)
+        self.assertIn("muse_voice_clip_muted", voice)
+        self.assertIn(".voice_reply = allow_next", voice)
+        self.assertIn("stream ? muse_voice_stream_muted() : muse_voice_clip_muted()", sound)
+        self.assertIn('"text_only"', sound)
+        self.assertIn("generic sounds stay muted", sound)
 
     def test_docs_privacy_and_no_call_streaming(self):
         doc = read("devices", "m5stack-stackchan.md")
         for phrase in ["MUSE_WAKEWORD=1", "Settings > Sound > Wake word",
                        "false wake with no speech sends nothing",
-                       "does not add", "22:00-07:00", "Settings > Sound > Quiet hours", "quarter-hour"]:
+                       "does not add", "22:00-07:00", "Settings > Sound > Quiet hours", "quarter-hour",
+                       "never pause Hey Muse", "Voice replies", "Speak in quiet"]:
             self.assertIn(phrase, doc)
 
 if __name__ == "__main__":

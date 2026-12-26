@@ -37,6 +37,7 @@
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
 #if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+#include "muse_clock.h"
 #include "muse_wakeword.h"
 #endif
 
@@ -95,6 +96,8 @@ static int s_brightness_min = 10;   /* muse_settings_set_brightness_min */
 #endif
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
+static atomic_bool s_voice_replies = true;   /* default on; NVS record read on first use */
+static atomic_bool s_voice_replies_loaded;
 #if CONFIG_MUSE_MOTION_GESTURES
 #if CONFIG_MUSE_SCREEN_ROTATION
 static atomic_int s_rotation = MUSE_ROTATE_AUTO, s_upright;
@@ -621,6 +624,35 @@ void muse_settings_set_voice_notes(bool on)
     notify(MUSE_SETTING_VOICE_NOTES);
 }
 
+bool muse_settings_voice_replies(void)
+{
+    /* Board init runs before muse_settings_init(): never cache the default
+     * before NVS is open, or a persisted off would be ignored all boot. */
+    if (!atomic_load(&s_voice_replies_loaded) && s_nvs) {
+        if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!atomic_load(&s_voice_replies_loaded)) {
+            uint8_t b = 1;
+            if (s_nvs && nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_VOICE_REPLIES, &b) == ESP_OK) {
+                atomic_store(&s_voice_replies, b != 0);
+            }
+            atomic_store(&s_voice_replies_loaded, true);
+        }
+        if (s_lock) xSemaphoreGive(s_lock);
+    }
+    return atomic_load(&s_voice_replies);
+}
+
+void muse_settings_set_voice_replies(bool on)
+{
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    atomic_store(&s_voice_replies, on);
+    atomic_store(&s_voice_replies_loaded, true);
+    if (s_nvs) save_u8(MUSE_SETTINGS_KEY_VOICE_REPLIES, on);
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "voice replies %s", on ? "on" : "off (text only)");
+    notify(MUSE_SETTING_VOICE_REPLIES);
+}
+
 #if CONFIG_MUSE_APP_VIEW
 bool muse_settings_apps_on(void) { return s_apps_on; }
 
@@ -988,7 +1020,8 @@ void muse_settings_set_wakeword_on(bool on)
 #endif
 
 #if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
-/* Programmable quiet hours: one packed NVS word (muse_wakeword.h), read on
+/* Programmable quiet hours: one packed NVS word (muse_wakeword.h, including
+ * the speak override), read on
  * first use like the opt-in. No/invalid record = the overlay defaults,
  * enabled (Stack-Chan 22:00-07:00). Atomic so the wake task, Settings UI
  * and serial status can read while a setter saves. */
@@ -1006,16 +1039,22 @@ static muse_wakeword_quiet_hours_t wake_quiet_defaults(void)
 
 muse_wakeword_quiet_hours_t muse_settings_wakeword_quiet_hours(void)
 {
-    if (!atomic_load(&s_wake_quiet_loaded)) {
-        uint32_t packed = 0;
-        muse_wakeword_quiet_hours_t q;
-        if (!s_nvs || nvs_get_u32(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_QUIET, &packed) != ESP_OK ||
-            !muse_wakeword_quiet_unpack(packed, &q)) {
-            q = wake_quiet_defaults();
-            packed = muse_wakeword_quiet_pack(q);
+    /* As voice replies: board init may ask before NVS opens; defaults then,
+     * but do not cache them over the persisted window. */
+    if (!atomic_load(&s_wake_quiet_loaded) && s_nvs) {
+        if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!atomic_load(&s_wake_quiet_loaded)) {
+            uint32_t packed = 0;
+            muse_wakeword_quiet_hours_t q;
+            if (!s_nvs || nvs_get_u32(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_QUIET, &packed) != ESP_OK ||
+                !muse_wakeword_quiet_unpack(packed, &q)) {
+                q = wake_quiet_defaults();
+                packed = muse_wakeword_quiet_pack(q);
+            }
+            atomic_store(&s_wake_quiet_packed, packed);
+            atomic_store(&s_wake_quiet_loaded, true);
         }
-        atomic_store(&s_wake_quiet_packed, packed);
-        atomic_store(&s_wake_quiet_loaded, true);
+        if (s_lock) xSemaphoreGive(s_lock);
     }
     muse_wakeword_quiet_hours_t q = wake_quiet_defaults();
     muse_wakeword_quiet_unpack(atomic_load(&s_wake_quiet_packed), &q);
@@ -1028,16 +1067,42 @@ bool muse_settings_set_wakeword_quiet_hours(muse_wakeword_quiet_hours_t q)
         return false;   /* equal enabled start/end: use the disable switch */
     }
     uint32_t packed = muse_wakeword_quiet_pack(q);
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_nvs) {
         nvs_set_u32(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_QUIET, packed);
         nvs_commit(s_nvs);
     }
     atomic_store(&s_wake_quiet_packed, packed);
     atomic_store(&s_wake_quiet_loaded, true);
+    if (s_lock) xSemaphoreGive(s_lock);
     notify(MUSE_SETTING_WAKEWORD);   /* app listener asks wake task to recheck now */
     return true;
 }
+
+bool muse_settings_quiet_hours_active(void)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    struct tm tm;
+    /* No clock yet means not quiet: a first boot is not silently muted, and
+     * the wake opt-in/indicator remain the listening privacy gate. */
+    return muse_clock_local(&tm) &&
+           muse_wakeword_quiet_minute(tm.tm_hour * 60 + tm.tm_min, q);
+}
+
+bool muse_settings_quiet_speech_muted(void)
+{
+    return muse_settings_quiet_hours_active() &&
+           !muse_settings_wakeword_quiet_hours().speak_override;
+}
+#else
+bool muse_settings_quiet_hours_active(void) { return false; }
+bool muse_settings_quiet_speech_muted(void) { return false; }
 #endif
+
+bool muse_settings_voice_replies_muted(void)
+{
+    return !muse_settings_voice_replies() || muse_settings_quiet_speech_muted();
+}
 
 #if CONFIG_MUSE_PHOTO_NOTES
 /* Photo with voice notes, kept apart like the wake word so builds without it

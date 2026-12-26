@@ -54,6 +54,7 @@
 #include "muse_mem.h"
 #include "muse_mic_ring.h"   /* muse_mic_ring_on(): the mic capturing for a talk press, from the press */
 #include "muse_pmu.h"
+#include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
 #include "stackchan_commands.h"
@@ -95,6 +96,7 @@
 
 /* Idle settles in the center for this many motion loops (40 ms each, ~1.4 s) before it lets go of torque */
 #define IDLE_SETTLE_LOOPS      35
+#define QUIET_LED_MAX          12   /* quiet-hours LED cap: visible tiny ack, not a glow */
 
 /* Feetech SCSCL registers & instructions */
 #define SCS_INST_READ          0x02
@@ -1009,9 +1011,21 @@ static bool leds_black(void)
     return ok;
 }
 
+/* Quiet hours: every LED colour is capped dim, hue preserved. */
+static void quiet_dim_rgb(uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (!muse_settings_quiet_hours_active()) return;
+    int max = *r > *g ? (*r > *b ? *r : *b) : (*g > *b ? *g : *b);
+    if (max <= QUIET_LED_MAX) return;
+    *r = (uint8_t)(*r * QUIET_LED_MAX / max);
+    *g = (uint8_t)(*g * QUIET_LED_MAX / max);
+    *b = (uint8_t)(*b * QUIET_LED_MAX / max);
+}
+
 /* A pattern's colour (or its black): once it goes, the LEDs show neither Muse's colour nor a pending black. */
 static void leds_pattern(uint8_t r, uint8_t g, uint8_t b)
 {
+    quiet_dim_rgb(&r, &g, &b);
     if (stackchan_set_leds_rgb(r, g, b) == ESP_OK) {
         s_muse_lit = false;
         s_leds_black_unsent = false;
@@ -1024,6 +1038,12 @@ static void leds_pattern(uint8_t r, uint8_t g, uint8_t b)
  * patterns leave the LEDs alone. */
 static sc_light_step_t muse_light(int64_t now, bool others_draw)
 {
+    static bool quiet_was;
+    bool quiet = muse_settings_quiet_hours_active();
+    if (quiet != quiet_was) {
+        quiet_was = quiet;
+        muse_light_redraw();   /* a held colour re-writes dim, or bright again after quiet */
+    }
     uint8_t rgb[3];
     taskENTER_CRITICAL(&s_muse_lock);
     sc_light_step_t step = sc_light_step(&s_muse_light, now, rgb);
@@ -1031,6 +1051,7 @@ static sc_light_step_t muse_light(int64_t now, bool others_draw)
     static bool failed_logged;
     if (step == SC_LIGHT_SHOW) {
         s_muse_lit = true;   /* some of it may show, whatever the write says */
+        quiet_dim_rgb(&rgb[0], &rgb[1], &rgb[2]);
         esp_err_t err = stackchan_set_leds_rgb(rgb[0], rgb[1], rgb[2]);
         if (err != ESP_OK) {
             muse_light_redraw();   /* again next loop */
@@ -1123,6 +1144,9 @@ static const char *muse_refusal(bool head)
     if (low) {
         return MUSE_LOW_BATTERY;
     }
+    if (head && muse_settings_quiet_hours_active()) {
+        return "quiet hours: head moves are paused (dim, minimal output; Hey Muse still listens)";
+    }
     if (head && muse_head_still(mode)) {
         return MUSE_LISTENING;
     }
@@ -1178,16 +1202,27 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
         *why = "busy: four moves are waiting already";
         return ESP_ERR_NO_MEM;
     }
+    /* Outside the spinlock below: first use may read NVS, always the clock.
+     * Refused before muse_wake(): quiet output stays dim/minimal, and a
+     * quiet start racing the queue is caught by the motion task's cancel. */
+    bool quiet = muse_settings_quiet_hours_active();
+    if (quiet) {
+        *why = "quiet hours: head moves are paused (dim, minimal output; Hey Muse still listens)";
+        return ESP_ERR_INVALID_STATE;
+    }
     muse_wake();   /* Muse asked: the screen wakes, as for a touch */
     int starts = 0;
     taskENTER_CRITICAL(&s_muse_lock);
     muse_mode_t mode = muse_state_mode(NULL);   /* as it queues: listening or the goodbye may have begun */
     bool low = s_muse_low, off = atomic_load(&s_motion_req) != 0 || mode == MUSE_MODE_OFF;
     bool listening = muse_head_still(mode);
-    bool queued = !low && !off && !listening && sc_head_push(&s_muse_head, m, esp_timer_get_time(), &starts);
+    bool queued = !low && !off && !listening && !quiet &&
+                  sc_head_push(&s_muse_head, m, esp_timer_get_time(), &starts);
     taskEXIT_CRITICAL(&s_muse_lock);
-    if (low || off || listening) {
-        *why = low ? MUSE_LOW_BATTERY : off ? "Stack-Chan is powering off" : MUSE_LISTENING;
+    if (low || off || listening || quiet) {
+        *why = low ? MUSE_LOW_BATTERY : off ? "Stack-Chan is powering off" : quiet
+                   ? "quiet hours: head moves are paused (dim, minimal output; Hey Muse still listens)"
+                   : MUSE_LISTENING;
         return ESP_ERR_INVALID_STATE;
     }
     if (!queued) {
@@ -1222,8 +1257,9 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
         *why = no;
         return ESP_ERR_INVALID_STATE;
     }
-    if (hold_ms > 0) {
-        muse_wake();
+    bool quiet = muse_settings_quiet_hours_active();
+    if (hold_ms > 0 && !quiet) {
+        muse_wake();   /* in quiet the colour shows dim without lighting the screen */
     }
     /* Red and blue keep 5 bits in RGB565, green 6. */
     r = muse_light_level(r, 8);
@@ -1241,7 +1277,8 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
         *why = low ? MUSE_LOW_BATTERY : "Stack-Chan is powering off";
         return ESP_ERR_INVALID_STATE;
     }
-    ESP_LOGI(TAG, "Muse's colour %d,%d,%d asked for %d ms", r, g, b, hold_ms);
+    ESP_LOGI(TAG, "Muse's colour %d,%d,%d asked for %d ms%s", r, g, b, hold_ms,
+             quiet ? " (quiet hours: shown dim)" : "");
     return ESP_OK;
 }
 
@@ -1254,23 +1291,31 @@ static void stackchan_motion_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "Stack-Chan motion & LED task started (power-save enabled)");
 
-    /* Center servos at startup */
+    /* Center servos at startup, unless quiet hours: minimal servos means no
+     * centring move and no torque until quiet ends or a mode truly needs it
+     * after quiet. The nominal sent pose stays centre. */
     vTaskDelay(pdMS_TO_TICKS(300));
-    scs_set_torque(SERVO_ID_YAW, true);
-    scs_set_torque(SERVO_ID_PITCH, true);
-    scs_write_pos(SERVO_ID_YAW, YAW_CENTER, 60, 0);
-    scs_write_pos(SERVO_ID_PITCH, PITCH_CENTER, 60, 0);
+    bool quiet_start = muse_settings_quiet_hours_active();
+    if (!quiet_start) {
+        scs_set_torque(SERVO_ID_YAW, true);
+        scs_set_torque(SERVO_ID_PITCH, true);
+        scs_write_pos(SERVO_ID_YAW, YAW_CENTER, 60, 0);
+        scs_write_pos(SERVO_ID_PITCH, PITCH_CENTER, 60, 0);
+    }
     muse_power_t power0 = muse_state_power();   /* the start-up colour on USB, or on a battery known not to be low */
     if (power0.usb || (power0.battery_pct > 20 && (power0.battery_mv <= 0 || power0.battery_mv > 3500))) {
-        (void)stackchan_set_leds_rgb(0, 30, 45);
+        uint8_t r = 0, g = 30, b = 45;
+        quiet_dim_rgb(&r, &g, &b);
+        (void)stackchan_set_leds_rgb(r, g, b);
     }
 
     uint32_t tick = 0;
     muse_mode_t prev_mode = MUSE_MODE_BOOT;
-    bool torque_active = true;
+    bool torque_active = !quiet_start;
     uint32_t idle_settle_ticks = 0;
     uint32_t idle_led_ticks = 0;   /* idle's own LED dark: on time, whatever Muse's moves do to the head's settle */
     bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
+    bool quiet_hours_was = quiet_start;   /* programmable quiet hours, output only */
     bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
     int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
 
@@ -1310,6 +1355,19 @@ static void stackchan_motion_task(void *arg)
             s_muse_pose_tries = 0;
         }
         muse_log_cancel(low_ended, true, "a low battery");
+
+        bool quiet_hours = muse_settings_quiet_hours_active();
+        if (quiet_hours && !quiet_hours_was) {
+            taskENTER_CRITICAL(&s_muse_lock);
+            bool quiet_ended = muse_cancel_locked(false);   /* head plans only; Muse's colour goes dim */
+            taskEXIT_CRITICAL(&s_muse_lock);
+            muse_log_cancel(quiet_ended, false, "quiet hours");
+            idle_settle_ticks = 0;
+        }
+        if (!quiet_hours && quiet_hours_was) {
+            prev_mode = (muse_mode_t)-1;   /* restore torque/patterns now, not at the next mode change */
+        }
+        quiet_hours_was = quiet_hours;
 
         /* Asleep (the screen dark) or powered off: torque and LEDs off once,
          * then no servo or LED writes until it wakes (but a black that didn't go). */
@@ -1356,7 +1414,8 @@ static void stackchan_motion_task(void *arg)
             ESP_LOGD(TAG, "Mode changed: %d -> %d", prev_mode, mode);
 
             /* Re-enable torque when leaving idle into an active state */
-            if ((mode != MUSE_MODE_IDLE || muse_wakeword_armed()) && mode != MUSE_MODE_OFF && !low_battery) {
+            if (!quiet_hours && (mode != MUSE_MODE_IDLE || muse_wakeword_armed()) &&
+                mode != MUSE_MODE_OFF && !low_battery) {
                 if (!torque_active) {
                     scs_set_torque(SERVO_ID_YAW, true);
                     scs_set_torque(SERVO_ID_PITCH, true);
@@ -1379,8 +1438,8 @@ static void stackchan_motion_task(void *arg)
 
         switch (mode) {
         case MUSE_MODE_BOOT: {
-            target_yaw = YAW_CENTER;
-            target_pitch = PITCH_CENTER;
+            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER;
+            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER;
             float pulse = 0.5f + 0.5f * sinf(t * 4.0f);
             if (low_battery || unread) {
                 pulse = 0.0f;   /* dark, as in the other modes */
@@ -1392,6 +1451,18 @@ static void stackchan_motion_task(void *arg)
         }
 
         case MUSE_MODE_IDLE: {
+            if (muse_wakeword_armed() && quiet_hours && !low_battery && !unread) {
+                /* Quiet tiny acknowledgement only: screen caption plus a dim
+                 * steady cyan LED. No tilt, no nod, no torque change. */
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+                idle_settle_ticks = 0;
+                idle_led_ticks = 0;
+                if (!lit) {
+                    leds_pattern(0, 6, QUIET_LED_MAX);
+                }
+                break;
+            }
             if (muse_wakeword_armed() && !low_battery && !unread) {
                 /* "Hey Muse" heard, waiting for speech: curious tilt and
                  * cyan pulse at once, before capture opens. The screen
@@ -1412,8 +1483,8 @@ static void stackchan_motion_task(void *arg)
                 }
                 break;
             }
-            target_pitch = PITCH_CENTER;
-            target_yaw = YAW_CENTER;
+            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER;
+            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER;
             if (idle_settle_ticks <= IDLE_SETTLE_LOOPS) {
                 idle_settle_ticks++;   /* it stops one past the settle: no wrap */
             }
@@ -1464,11 +1535,12 @@ static void stackchan_motion_task(void *arg)
                 }
                 break;
             }
-            /* Curious tilted posture while reasoning / thinking */
+            /* Curious tilted posture while reasoning / thinking; quiet
+             * hours hold the current pose instead. */
             float tilt = sinf(t * 2.8f) * 25.0f;
             float nod = cosf(t * 2.8f) * 12.0f;
-            target_yaw = YAW_CENTER + (int)tilt;
-            target_pitch = PITCH_CENTER + 20 + (int)nod;
+            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
+            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 20 + (int)nod;
 
             /* Soft purple / magenta shimmer */
             float pulse = 0.5f + 0.5f * sinf(t * 4.0f);
@@ -1488,11 +1560,12 @@ static void stackchan_motion_task(void *arg)
             /* Expressive conversational micro-movements synced with voice level */
             float nod = sinf(t * 7.5f) * (10.0f + 22.0f * level);
             float tilt = sinf(t * 3.2f) * (12.0f + 28.0f * level);
-            target_pitch = PITCH_CENTER + 10 + (int)nod;
-            target_yaw = YAW_CENTER + (int)tilt;
+            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 10 + (int)nod;
+            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
 
-            /* Cheerful friendly turquoise LEDs reacting to speech level */
-            uint8_t brightness = (uint8_t)(35 + 75.0f * level);
+            /* Cheerful friendly turquoise LEDs reacting to speech level;
+             * quiet is a fixed dim level, never voice-reactive. */
+            uint8_t brightness = quiet_hours ? QUIET_LED_MAX : (uint8_t)(35 + 75.0f * level);
             if (!lit) {
                 leds_pattern(0, brightness, (uint8_t)(brightness * 0.75f));
             }
@@ -1500,8 +1573,8 @@ static void stackchan_motion_task(void *arg)
         }
 
         default:
-            target_yaw = YAW_CENTER;
-            target_pitch = PITCH_CENTER;
+            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER;
+            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER;
             if (!lit) {
                 leds_pattern(0, 0, 0);
             }
@@ -1518,7 +1591,7 @@ static void stackchan_motion_task(void *arg)
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
         }
-        bool muse = !low_battery && !still &&
+        bool muse = !low_battery && !still && !quiet_hours &&
                     muse_head(now, torque_was_on, sent_yaw, sent_pitch, target_yaw, target_pitch, &muse_yaw,
                               &muse_pitch, &gen);
         if (muse && muse_stale(gen)) {
@@ -1557,7 +1630,10 @@ static void stackchan_motion_task(void *arg)
             }
             sent_yaw = target_yaw;
             sent_pitch = target_pitch;
-        } else if (torque_active && !low_battery && (tick % 2 == 0)) {
+        } else if (!quiet_hours && torque_active && !low_battery && (tick % 2 == 0)) {
+            /* Quiet hours write no servo goals at all: torque state is left
+             * as it was (holding if already on, released if already off),
+             * and the head does not recenter, nod, tilt or celebrate. */
             /* Update servo positions smoothly only when torque is active and not low battery */
             if (!still && muse_cancel_if_still()) {
                 target_yaw = sent_yaw;   /* a talk began during Muse's servo reads this loop: the head holds */

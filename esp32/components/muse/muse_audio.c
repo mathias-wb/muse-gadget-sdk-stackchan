@@ -17,6 +17,7 @@
 #include "muse_audio.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +42,12 @@
 #include "muse_spk_dsp.h"   /* the speech chain, on a board with muse_board_t.speaker_speech_chain */
 
 static const char *TAG = "muse_audio";
+/* Depth, not a bool: a voice write through the speech chain reaches
+ * muse_audio_write_chained in pieces, and a nested voice write must not
+ * clear the outer one's mute. Speaker writes are serialised by their
+ * owners (voice task / client player claim), so this never spans two
+ * unrelated sounds. */
+static atomic_int s_voice_write_depth;
 
 #define CHANNELS 2
 #define HPF_HZ 80.0f
@@ -660,12 +667,35 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
     return err;
 }
 
+esp_err_t muse_audio_write_voice(const int16_t *mono, size_t frames)
+{
+    atomic_fetch_add(&s_voice_write_depth, 1);
+    esp_err_t err = muse_audio_write(mono, frames);
+    atomic_fetch_sub(&s_voice_write_depth, 1);
+    return err;
+}
+
+esp_err_t muse_audio_write_voice_chained(const int16_t *mono, size_t frames)
+{
+    atomic_fetch_add(&s_voice_write_depth, 1);
+    esp_err_t err = muse_audio_write_chained(mono, frames);
+    atomic_fetch_sub(&s_voice_write_depth, 1);
+    return err;
+}
+
 void muse_audio_write_end(void)
 {
     if (s_chain) {
         static const int16_t zeros[MUSE_SPK_DSP_LOOKAHEAD];
         muse_audio_write(zeros, MUSE_SPK_DSP_LOOKAHEAD);   /* the look-ahead's last 2 ms out */
     }
+}
+
+void muse_audio_write_voice_end(void)
+{
+    atomic_fetch_add(&s_voice_write_depth, 1);
+    muse_audio_write_end();
+    atomic_fetch_sub(&s_voice_write_depth, 1);
 }
 
 void muse_audio_write_drop(void)
@@ -686,10 +716,16 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
     if (!ensure_open()) {
         return closed_wait(frames);
     }
-    /* Speaker off still plays silence at the same pace, so captions timed to
-     * the audio scroll as if it were heard. */
+    /* Speaker off, quiet hours and Voice replies off still play silence at
+     * the same pace, so captions/Latest Reply timed to the audio scroll as
+     * if it were heard. Quiet hours mute every generic sound even with
+     * their speak override (speech only); Voice replies off mutes only
+     * writes marked voice above. */
     while (frames) {
-        bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
+        bool voice = atomic_load(&s_voice_write_depth) > 0;
+        bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet() ||
+                    (voice ? muse_settings_voice_replies_muted()
+                           : muse_settings_quiet_hours_active());
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */
         size_t n = muse_audio_tx_note_begin(frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames);
         for (size_t i = 0; i < n; i++) {
@@ -730,7 +766,9 @@ void muse_audio_chirp(int rising)
 {
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     (void)rising;
-    wg1200_buzzer_beep(60);
+    if (!muse_settings_quiet_hours_active()) {
+        wg1200_buzzer_beep(60);
+    }
     return;
 #endif
     enum { MS = 90, N = MUSE_AUDIO_RATE * MS / 1000, PIECE = 160 };

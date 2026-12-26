@@ -389,7 +389,8 @@ static void top_tick(void)
                : w.state == MUSE_WIFI_OFF || w.state == MUSE_WIFI_NO_NETWORK ? TOP_OFF
                                                                              : TOP_FLASH;
     }
-    bool muted = s_top_mute && muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
+    bool muted = s_top_mute && (muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()) ||
+                                muse_settings_quiet_speech_muted());   /* quiet hours: text only (Voice replies off keeps generic sounds) */
     bool sound = s_top_sound && !muted && muse_voice_sound_playing();   /* muted says it alone */
     bool relayout = (bt == TOP_OFF) != (s_bt_state == TOP_OFF) || (wifi == TOP_OFF) != (s_wifi_state == TOP_OFF) ||
                     muted != s_muted || sound != s_sound;

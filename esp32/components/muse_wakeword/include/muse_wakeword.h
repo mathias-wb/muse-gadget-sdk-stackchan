@@ -82,6 +82,7 @@ typedef struct muse_wakeword_quiet_hours {
     bool enabled;
     uint16_t start_min;   /* 0..1439 */
     uint16_t end_min;     /* 0..1439, != start_min while enabled */
+    bool speak_override;  /* speech may play in quiet hours; dim/minimal output still applies */
 } muse_wakeword_quiet_hours_t;
 
 static inline bool muse_wakeword_quiet_hours_valid(muse_wakeword_quiet_hours_t q)
@@ -104,13 +105,14 @@ static inline bool muse_wakeword_quiet_minute(int minute, muse_wakeword_quiet_ho
 static inline uint32_t muse_wakeword_quiet_pack(muse_wakeword_quiet_hours_t q)
 {
     return (MUSE_WAKEWORD_QUIET_PACKED_MARKER << 24) | ((uint32_t)q.enabled << 23) |
-           ((uint32_t)q.start_min << 11) | q.end_min;
+           ((uint32_t)q.speak_override << 22) | ((uint32_t)q.start_min << 11) | q.end_min;
 }
 static inline bool muse_wakeword_quiet_unpack(uint32_t packed, muse_wakeword_quiet_hours_t *out)
 {
     if (!out || (packed >> 24) != MUSE_WAKEWORD_QUIET_PACKED_MARKER) return false;
     muse_wakeword_quiet_hours_t q = {
         .enabled = (packed >> 23) & 1u,
+        .speak_override = (packed >> 22) & 1u,
         .start_min = (uint16_t)((packed >> 11) & 0x7ffu),
         .end_min = (uint16_t)(packed & 0x7ffu),
     };

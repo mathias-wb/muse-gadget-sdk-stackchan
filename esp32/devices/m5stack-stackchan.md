@@ -99,10 +99,11 @@ MUSE_WAKEWORD=1 ./tools/muse/board.sh build stackchan
 Flashing that build never starts listening. Turn it on at the device:
 **Settings > Sound > Wake word**, the quick menu, or serial `>wake.on`
 (`>wake.off` turns it off, `>wake` prints status including `quiet`,
-`quiet_enabled`, `quiet_start`, `quiet_end` and `armed`). The opt-in persists in NVS. Muse can only turn listening off
+`quiet_enabled`, `quiet_speak_override`, `quiet_speech_muted`,
+`voice_replies`, `quiet_start`, `quiet_end` and `armed`). The opt-in persists in NVS. Muse can only turn listening off
 remotely (`wakeword.disable`); nothing remote turns it on. The screen
 shows a mic icon while listening is on (lit while actively listening,
-dim while paused by playback, push-to-talk, resting or quiet hours).
+dim while paused by playback, push-to-talk or resting; quiet hours do not pause it).
 
 Stack-Chan's overlay
 (`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
@@ -115,23 +116,33 @@ for Link DMA headroom. Quiet hours are programmable on the device at
 starts** / **Quiet ends** in quarter-hour steps (windows may wrap
 midnight; equal start/end is rejected, use the switch to disable).
 The choice persists in NVS and applies at once; the Sound page note
-says when quiet is active now. Quiet hours pause new wakes only: the
-saved opt-in stays
-on, a capture already under way finishes, push-to-talk still works,
-and on battery asleep the codecs may rest again. Until the phone sets
-the gadget clock, quiet hours do not pause listening.
+says when quiet is active now. Quiet hours never pause Hey Muse: it
+still arms and captures, and push-to-talk follows the same rule.
+Replies are silent and text-only on Latest Reply, other speaker
+sounds are muted, LEDs are capped dim, and the head stays still (no
+curious tilt, nod, thinking/speaking sway or celebration; a wake gets
+only the screen caption and a dim steady cyan LED). **Speak in quiet
+hours** is an explicit override for speech only; generic sounds and
+chirps stay muted, and dim/minimal output remains. **Settings > Sound > Voice replies** is independent and
+persisted: off means no spoken voice at any time, text only always,
+and the quiet override never overrides it. Other sounds still play
+when Voice replies is off, unless quiet hours or Speaker off mutes
+them. Until the phone sets the gadget clock, quiet hours are
+inactive.
 
 Detection is on-device (`hey_muse.pte`, ExecuTorch ESP-NN). Audio leaves
 only after a wake plus speech, as the same voice note push-to-talk
 sends, including at most 1 s pre-roll (so it includes "Hey Muse"). A
 false wake with no speech sends nothing; a false wake followed by
 conversation can upload one note, which Low sensitivity and the 5 s
-cancel reduce but do not eliminate. While listening is on and not
-quiet, mic/codecs stay powered, so battery life is much shorter.
+cancel reduce but do not eliminate. While listening is on, including
+quiet hours, mic/codecs stay powered, so battery life is much shorter.
 
-On a wake, the screen wakes with `HEY MUSE HEARD - SPEAK NOW`, the LEDs
-pulse cyan and the head takes a curious tilt; once speech starts the
-mode becomes Listening (cyan pulse, head still). Speak the request
+On a wake outside quiet hours, the screen wakes with
+`HEY MUSE HEARD - SPEAK NOW`, the LEDs pulse cyan and the head takes
+a curious tilt; in quiet hours only the caption and a dim steady cyan
+LED acknowledge it. Once speech starts the mode becomes Listening
+(cyan pulse, or dim in quiet; head still). Speak the request
 after the wake word; trailing silence submits it and Muse replies as
 for a voice note. This profile deliberately does not add
 `MUSE_CALLS=1`: a wake-started live call would stream the mic from the

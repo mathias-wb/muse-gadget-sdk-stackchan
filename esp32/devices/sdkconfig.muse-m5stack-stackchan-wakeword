@@ -28,10 +28,11 @@ CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y
 CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000
 CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=1200
 CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000
-# Pause new wakes 22:00-07:00 local time by default. Settings > Sound >
-# Quiet hours can change start/end or turn this off (persisted in NVS).
-# The opt-in stays saved, the listening indicator dims, and push-to-talk
-# still works.
+# Quiet hours 22:00-07:00 local time by default. Hey Muse still listens;
+# output is silent/text-only, LEDs dim and the head stays still.
+# Settings > Sound > Quiet hours can change start/end, turn this off, or
+# explicitly allow speech in quiet hours (persisted in NVS). Push-to-talk
+# follows the same rule.
 CONFIG_MUSE_WAKEWORD_QUIET_HOURS=y
 CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR=22
 CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR=7

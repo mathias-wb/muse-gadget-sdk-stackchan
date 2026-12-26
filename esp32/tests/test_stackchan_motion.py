@@ -125,6 +125,8 @@ static bool g_ring;   /* the mic ring: on from a talk press */
 static bool muse_mic_ring_on(void) { return g_ring; }
 static bool g_wake_armed;
 static bool muse_wakeword_armed(void) { return g_wake_armed; }
+static bool g_quiet_hours;
+static bool muse_settings_quiet_hours_active(void) { return g_quiet_hours; }
 static const char *esp_err_to_name(esp_err_t err) { (void)err; return "error"; }
 /* Muse's plans, under the board's lock (a mutex here). */
 typedef pthread_mutex_t portMUX_TYPE;
@@ -1577,6 +1579,41 @@ static void muse_listening_seen_late(void) {
     g_fb_yaw = -1;
 }
 
+/* Quiet hours: a wake arms with only a dim LED, no torque or goals; Muse
+ * head moves are refused, Muse colour is accepted but capped dim, and
+ * normal motion returns when quiet ends. */
+static void quiet_hours_minimal(void) {
+    g_quiet_hours = true;
+    g_wake_armed = true;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(6);
+    assert(count(0, TORQUE) == 0 && count(0, GOAL) == 0);
+    assert(count(0, LED) >= 1);
+    for (int i = 0; i < g_nwrites; i++) {
+        if (g_writes[i].kind != LED) continue;
+        int v = g_writes[i].value;
+        assert((v >> 11) <= 1 && ((v >> 5) & 0x3f) <= 3 && (v & 0x1f) <= 1);
+    }
+    const char *why = NULL;
+    assert(stackchan_move(STACKCHAN_NOD, 0, 0, 0, 0, 1, NULL, &why) == ESP_ERR_INVALID_STATE &&
+           why && strstr(why, "quiet hours"));
+    assert(stackchan_lights(255, 0, 0, 2000, &why) == ESP_OK);
+    int at = g_nwrites;
+    loops(4);
+    assert(count(at, TORQUE) == 0 && count(at, GOAL) == 0);
+    /* Quiet ending mid-mode restores torque without a mode change. */
+    g_quiet_hours = false;
+    at = g_nwrites;
+    loops(4);
+    assert(count(at, TORQUE) == 2 && count(at, GOAL) >= 1);
+    g_wake_armed = false;
+    g_mode = MUSE_MODE_SPEAKING;
+    at = g_nwrites;
+    loops(4);
+    assert(count(at, GOAL) >= 1);   /* torque already restored at quiet end */
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "limits")) writer_limits();
@@ -1629,6 +1666,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "muse_lights_goodbye")) muse_lights_at_the_goodbye();
     else if (!strcmp(argv[1], "muse_idle_dark_look")) muse_idle_dark_during_a_look();
     else if (!strcmp(argv[1], "muse_listening_late")) muse_listening_seen_late();
+    else if (!strcmp(argv[1], "quiet_hours")) quiet_hours_minimal();
     else return 2;
     return 0;
 }
@@ -1650,7 +1688,7 @@ class StackChanMotionTest(unittest.TestCase):
         names = ("clamp_int", "scs_write_pos", "scs_set_torque", "scs_read_feedback", "pitch_stall_reset",
                  "pitch_stall_found", "pitch_check_stall", "py32_write_reg", "py32_write_reg8",
                  "stackchan_set_leds_rgb", "motion_park", "muse_cancel_locked", "muse_log_cancel", "muse_cancel",
-                 "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black",
+                 "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move", "muse_light_level",
                  "stackchan_lights", "stackchan_motion_task",
@@ -1720,6 +1758,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_muse_is_refused_when_busy_listening_on_a_low_battery_powering_off_or_without_a_base(self):
         self.run_case("muse_refusals")
+
+    def test_quiet_hours_are_dim_and_still_but_wake_still_acknowledges(self):
+        self.run_case("quiet_hours")
 
     def test_a_command_that_wakes_the_screen_as_it_goes_dark_keeps_its_move(self):
         self.run_case("muse_dark_race")
