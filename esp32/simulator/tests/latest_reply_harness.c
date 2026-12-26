@@ -66,6 +66,17 @@ static void advance_reply(unsigned ms)
     }
 }
 
+static void finish_reveal(void)
+{
+    muse_state_set_mode(MUSE_MODE_SPEAKING);
+    muse_state_set_progress(1.0f);
+    muse_latest_reply_tick();
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    muse_state_set_progress(0);
+    muse_latest_reply_tick();
+    lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
+}
+
 static void open_latest(void)
 {
     lv_tileview_set_tile(s_tv, muse_latest_reply_tile(), LV_ANIM_OFF);
@@ -125,6 +136,9 @@ int main(int argc, char **argv)
     /* The first reply arriving while the empty page is open replaces it directly. */
     muse_review_store(muse_review_turn(), "First reply");
     muse_latest_reply_tick();
+    assert(lv_label_get_text(s_label)[0] == '\0');   /* timed reveal has not spoken it yet */
+    advance_reply(1000);
+    muse_latest_reply_tick();
     assert(!strcmp(lv_label_get_text(s_label), "First reply"));
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     muse_review_forget();
@@ -138,6 +152,7 @@ int main(int argc, char **argv)
     uint32_t turn = muse_review_turn();
     muse_review_store(turn, answer);
     open_latest();
+    finish_reveal();
     assert(!strcmp(lv_label_get_text(s_label), answer));
     lv_area_t area;
     lv_obj_get_coords(s_scroll, &area);
@@ -199,36 +214,14 @@ int main(int argc, char **argv)
     assert(scroll > 0);
     muse_review_store(muse_review_turn(), "A new answer\n\nSecond paragraph.");
     muse_latest_reply_tick();
-    assert(!lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
-    assert(!strcmp(lv_label_get_text(s_label), answer));
-    assert(lv_obj_get_scroll_y(s_scroll) == scroll);
-    lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
-    open_latest();
-    muse_latest_reply_tick();
-    assert(!strcmp(lv_label_get_text(s_label), answer));
-    assert(lv_obj_get_scroll_y(s_scroll) == scroll);
-    assert(!lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
-    if (argc > 1) screenshot(argv[1]);
-    fail_display_alloc = true;
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    assert(!s_transition && !strcmp(lv_label_get_text(s_label), answer));
-    assert(lv_obj_get_scroll_y(s_scroll) == scroll);
-    fail_display_alloc = false;
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    assert(s_transition && s_previous_label && s_previous_display);
-    assert(!strcmp(lv_label_get_text(s_previous_label), answer));
-    int start_y = lv_obj_get_scroll_y(s_scroll);
-    assert(start_y > scroll);
-    advance_reply(160);
-    assert(lv_obj_get_scroll_y(s_scroll) > 0 && lv_obj_get_scroll_y(s_scroll) < start_y);
-    advance_reply(260);
-    assert(!s_transition && !s_previous_label && !s_previous_display);
+    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));   /* auto-replaced, no button */
+    assert(strcmp(lv_label_get_text(s_label), answer));
+    finish_reveal();
     assert(!strcmp(lv_label_get_text(s_label), "A new answer\n\nSecond paragraph."));
     assert(lv_obj_get_scroll_y(s_scroll) == 0);
-    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     muse_review_store(muse_review_turn(), "“café” — a reply");
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    advance_reply(420);
+    muse_latest_reply_tick();
+    finish_reveal();
     assert(!strcmp(lv_label_get_text(s_label), "\"cafe\" -- a reply"));
     char original[64];
     muse_review_snapshot_t original_info;
@@ -238,24 +231,21 @@ int main(int argc, char **argv)
     muse_review_store(turn, "First part");
     muse_review_store(turn, "Second part");
     muse_latest_reply_tick();
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    advance_reply(420);
+    finish_reveal();
     assert(!strcmp(lv_label_get_text(s_label), "First part\n\nSecond part"));
     muse_review_store(muse_review_turn(), "");
     muse_latest_reply_tick();
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     muse_review_store_complete(muse_review_turn(), "A shortened reply", true);
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    advance_reply(420);
+    muse_latest_reply_tick();
+    finish_reveal();
     assert(!strcmp(lv_label_get_text(s_label), "A shortened reply..."));
     muse_review_snapshot(original, sizeof(original), &original_info);
     assert(!strcmp(original, "A shortened reply"));
-    /* Navigating away during the animation safely completes the selection. */
     muse_review_store(muse_review_turn(), "Selected before leaving");
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    assert(s_transition);
+    muse_latest_reply_tick();
+    finish_reveal();
     lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
-    assert(!s_transition && !s_previous_label && !s_previous_display);
     open_latest();
     assert(!strcmp(lv_label_get_text(s_label), "Selected before leaving"));
     assert(lv_obj_get_scroll_y(s_scroll) == 0);
@@ -264,8 +254,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < 39999; i++) full[i] = i % 32 == 31 ? '\n' : 'a';
     full[39999] = 0;
     muse_review_store(muse_review_turn(), full);
-    lv_obj_send_event(s_new, LV_EVENT_CLICKED, NULL);
-    advance_reply(420);
+    muse_latest_reply_tick();
+    finish_reveal();
     lv_obj_update_layout(s_scroll);
     assert(strlen(lv_label_get_text(s_label)) == MUSE_REVIEW_CAP - 1);
     assert(!strcmp(lv_label_get_text(s_label) + MUSE_REVIEW_CAP - 4, "..."));
@@ -303,7 +293,7 @@ int main(int argc, char **argv)
     /* The hardware bench fixture must truncate and keep the end reachable. */
     assert(muse_latest_reply_bench("ui.reply=test-long"));
     muse_latest_reply_tick();
-    advance_reply(420);
+    finish_reveal();
     assert(strlen(lv_label_get_text(s_label)) == MUSE_REVIEW_CAP - 1);
     assert(!strcmp(lv_label_get_text(s_label) + MUSE_REVIEW_CAP - 4, "..."));
     assert(muse_latest_reply_bench("ui.reply=end"));
@@ -326,61 +316,69 @@ int main(int argc, char **argv)
         for (size_t j = 0; j < strlen(copy); j++) assert(copy[j] == copy[0]);
     }
     assert(!pthread_join(thread, NULL));
-    /* Read-along: speaking from the face auto-navigates to Latest Reply with
-     * the newest text; speaking from Settings does not steal the screen. */
-    muse_review_store(muse_review_turn(), "Read along with me");
+    /* Read-along: an idle/app reply auto-shows and reveals at timed pace;
+     * speaking from Settings does not steal the screen. */
     muse_ui_show_face();
     lv_obj_update_layout(lv_screen_active());
     muse_state_set_asleep(false);
     muse_state_set_mode(MUSE_MODE_IDLE);
     frame_tick(NULL);
-    assert(lv_tileview_get_tile_active(s_tv) == s_face);
-    muse_state_set_mode(MUSE_MODE_SPEAKING);
+    muse_review_store(muse_review_turn(), "Read along with me now please");
     frame_tick(NULL);
     advance_reply(420);
     assert(lv_tileview_get_tile_active(s_tv) == s_tile);
-    assert(!strcmp(lv_label_get_text(s_label), "Read along with me"));
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
-    muse_state_set_mode(MUSE_MODE_IDLE);
-    frame_tick(NULL);
+    assert(strlen(lv_label_get_text(s_label)) < strlen("Read along with me now please"));
+    advance_reply(3000);
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "Read along with me now please"));
     lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
+    muse_review_store(muse_review_turn(), "Settings reply");
     muse_state_set_mode(MUSE_MODE_SPEAKING);
     frame_tick(NULL);
     assert(lv_tileview_get_tile_active(s_tv) == s_settings);
     muse_state_set_mode(MUSE_MODE_IDLE);
     frame_tick(NULL);
-    /* Streaming: first partial auto-navigates from the face while thinking,
-     * later partials update the page live, the final replaces them with no
-     * New Reply button, and swiping back to the face is not fought. */
+    /* Streaming/thinking: no text and no auto-nav before talking. Speaking
+     * auto-navigates and reveals by playback progress, whole words only;
+     * the final replaces the partial with no button; swipe-back is kept. */
     muse_ui_show_face();
     lv_obj_update_layout(lv_screen_active());
     uint32_t stream_turn = muse_review_turn();
-    muse_review_store_partial(stream_turn, "msg-stream", "Streaming first part", false);
+    muse_review_store_partial(stream_turn, "msg-stream", "Streaming first part now", false);
     muse_review_snapshot_t stream_info;
     muse_review_snapshot(NULL, 0, &stream_info);
     assert(stream_info.streaming && stream_info.turn == stream_turn);
     muse_state_set_mode(MUSE_MODE_THINKING);
     frame_tick(NULL);
     advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);
+    muse_state_set_progress(0.25f);
+    muse_state_set_mode(MUSE_MODE_SPEAKING);
+    frame_tick(NULL);
+    advance_reply(420);
     assert(lv_tileview_get_tile_active(s_tv) == s_tile);
-    assert(!strcmp(lv_label_get_text(s_label), "Streaming first part"));
-    muse_review_store_partial(stream_turn, "msg-stream", "Streaming first part, now longer", false);
+    assert(strlen(lv_label_get_text(s_label)) > 0);
+    assert(strlen(lv_label_get_text(s_label)) < strlen("Streaming first part now"));
+    muse_review_store_partial(stream_turn, "msg-stream", "Streaming first part, now longer still", false);
+    muse_state_set_progress(0.5f);
     muse_latest_reply_tick();
-    assert(!strcmp(lv_label_get_text(s_label), "Streaming first part, now longer"));
+    assert(strlen(lv_label_get_text(s_label)) < strlen("Streaming first part, now longer still"));
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     muse_review_store_reply(stream_turn, "msg-stream", "Streaming final answer", false);
     muse_review_snapshot(NULL, 0, &stream_info);
     assert(!stream_info.streaming);
+    muse_state_set_progress(1.0f);
     muse_latest_reply_tick();
     assert(!strcmp(lv_label_get_text(s_label), "Streaming final answer"));
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     muse_ui_show_face();
     lv_obj_update_layout(lv_screen_active());
-    muse_state_set_mode(MUSE_MODE_SPEAKING);
     frame_tick(NULL);
     advance_reply(420);
     assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* once per turn */
     muse_state_set_mode(MUSE_MODE_IDLE);
+    muse_state_set_progress(0);
     frame_tick(NULL);
     /* A long partial follows the tail only when the reader is at the end. */
     static char long_partial[6000];
@@ -389,7 +387,8 @@ int main(int argc, char **argv)
     uint32_t long_turn = muse_review_turn();
     muse_review_store_partial(long_turn, "msg-long", long_partial, false);
     open_latest();
-    muse_latest_reply_show_newest();   /* reader accepts the streaming reply */
+    muse_latest_reply_show_newest();
+    finish_reveal();
     lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
     assert(lv_obj_get_scroll_bottom(s_scroll) == 0);
     strcat(long_partial, "Tail line.\n\n");

@@ -26,18 +26,21 @@
 #include "esp_log.h"
 #include "muse_lang.h"
 #include "muse_review.h"
+#include "muse_state.h"
 #include "muse_text.h"
 #include "muse_ui.h"
 
 static lv_obj_t *s_tile, *s_scroll, *s_label, *s_new, *s_previous_label;
-static char *s_display, *s_previous_display;
+static char *s_display, *s_previous_display, *s_reveal;
 static bool s_transition;
 static bool s_visible;
 static bool s_shown_available;   /* the copy on screen is a reply, not "No reply yet" */
 static uint32_t s_revision;
 static uint32_t s_shown_turn;
 static bool s_shown_streaming;
-static uint32_t s_last_stream_load;   /* lv_tick of the last live update (throttled) */
+static size_t s_reveal_len, s_full_len;
+static uint32_t s_reveal_started;   /* lv_tick speech/timed reveal began; 0 = not started */
+static bool s_reveal_complete, s_was_speaking, s_reveal_timing;
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
 static muse_latest_reply_font_t s_font_for;
@@ -77,6 +80,71 @@ static void layout_reply(void)
     lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
 }
 
+
+static size_t word_boundary(size_t at)
+{
+    if (!at) return 0;
+    if (at >= s_full_len) return s_full_len;
+    while (at < s_full_len && s_display[at] && s_display[at] != ' ' && s_display[at] != '\n' && s_display[at] != '\t') at++;
+    return at;
+}
+
+static void show_reveal(bool follow_bottom)
+{
+    if (!s_reveal) {
+        s_reveal = heap_caps_malloc(MUSE_REVIEW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_reveal) return;
+    }
+    size_t at = s_reveal_complete ? s_full_len : word_boundary(s_reveal_len);
+    memcpy(s_reveal, s_display, at);
+    s_reveal[at] = '\0';
+    lv_label_set_text_static(s_label, s_reveal);
+    lv_obj_update_layout(s_label);
+    lv_obj_update_layout(s_scroll);
+    if (follow_bottom) lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+}
+
+/* Reveal only as speech progresses. muse_state_progress() is the PCM-cursor
+ * caption progress (approximate, no word timestamps); if it has not moved,
+ * fall back to about 14 chars/s. Idle/app replies use that timed pace. */
+static void update_reveal(void)
+{
+    if (!s_shown_available || s_reveal_complete) return;
+    muse_mode_t mode = muse_state_mode(NULL);
+    bool speaking = mode == MUSE_MODE_SPEAKING;
+    if (s_was_speaking && !speaking && mode == MUSE_MODE_IDLE) {
+        s_reveal_complete = true;
+        s_reveal_len = s_full_len;
+        show_reveal(lv_obj_get_scroll_bottom(s_scroll) <= 24);
+        return;
+    }
+    s_was_speaking = speaking;
+    if (!speaking && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_LISTENING || s_shown_streaming)) {
+        if (s_reveal_len) { s_reveal_len = 0; show_reveal(false); }
+        return;   /* nothing before talking */
+    }
+    uint32_t now = lv_tick_get();
+    if (!s_reveal_timing) { s_reveal_timing = true; s_reveal_started = now; }
+    uint32_t elapsed = lv_tick_diff(now, s_reveal_started);
+    size_t timed = (size_t)((uint64_t)elapsed * 14 / 1000);
+    size_t target = timed;
+    if (speaking) {
+        float progress = muse_state_progress();
+        if (progress > 0.001f) {
+            target = (size_t)(progress * (float)s_full_len);
+            if (progress >= 0.999f) target = s_full_len;
+        }
+    }
+    if (target > s_full_len) target = s_full_len;
+    if (target <= s_reveal_len) return;
+    bool follow = lv_obj_get_scroll_bottom(s_scroll) <= 24;
+    int y = lv_obj_get_scroll_y(s_scroll);
+    s_reveal_len = target;
+    if (target >= s_full_len && !s_shown_streaming) s_reveal_complete = true;
+    show_reveal(follow);
+    if (!follow) lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
+}
+
 static void load_reply_at(int scroll_y, bool follow_bottom)
 {
     if (!s_display) {
@@ -91,17 +159,28 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
     }
     muse_review_snapshot_t snapshot;
     memset(s_display, 0, MUSE_REVIEW_CAP);   /* nothing of an earlier copy stays past the new one */
+    uint32_t old_turn = s_shown_turn;
+    bool was_available = s_shown_available;
     muse_review_snapshot(s_display, MUSE_REVIEW_CAP, &snapshot);
     s_revision = snapshot.revision;
     s_shown_turn = snapshot.turn;
     s_shown_streaming = snapshot.streaming;
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
+    bool same_turn = was_available && snapshot.available && snapshot.turn == old_turn;
     s_shown_available = snapshot.available;
     if (snapshot.available) {
         prepare_display(s_display, snapshot.shortened);
+        s_full_len = strlen(s_display);
+        if (!same_turn) {
+            s_reveal_len = 0;
+            s_reveal_started = 0; s_reveal_timing = false;
+            s_reveal_complete = false;
+            s_was_speaking = false;
+        }
         lv_obj_set_style_text_font(s_label, s_font_for(s_display), 0);
-        lv_label_set_text_static(s_label, s_display);
+        show_reveal(follow_bottom);
+        update_reveal();
     } else {
         const char *none = muse_lang_menu(snapshot.failed ? "Latest reply unavailable" : "No reply yet");
         lv_obj_set_style_text_font(s_label, s_font_for(none), 0);
@@ -270,8 +349,7 @@ lv_obj_t *muse_latest_reply_tile(void) { return s_tile; }
 
 void muse_latest_reply_set_visible(bool visible)
 {
-    /* Returning is a reread: retain this answer and its scroll position.
-     * A newer stored answer is offered by the button instead of replacing it. */
+    /* Returning shows the newest answer; no New Reply button step. */
     if (!visible && s_transition) {
         lv_anim_delete(s_scroll, scroll_reply);
         finish_transition(NULL);
@@ -282,7 +360,7 @@ void muse_latest_reply_set_visible(bool visible)
         /* The kept answer forgotten (another account, muse_review_forget()): the copy shown goes with it, whatever
          * the new account has stored since. */
         if (!s_display || !s_revision || snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn ||
-            (!s_shown_available && snapshot.available)) load_reply();
+            snapshot.revision != s_revision) load_reply();
     }
     s_visible = visible;
 }
@@ -307,26 +385,17 @@ void muse_latest_reply_tick(void)
         if (action == 5) lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
     }
 #endif
-    if (!s_visible || s_transition) return;
+    if (s_transition) return;
     muse_review_snapshot_t snapshot;
     muse_review_snapshot(NULL, 0, &snapshot);
     if (snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn ||
-        (!s_shown_available && snapshot.available)) {
-        load_reply();   /* forgotten while shown, a reply in it taken back, or the first reply arrived */
+        (snapshot.available && snapshot.revision != s_revision)) {
+        /* Newest reply replaces the old automatically, visible or not. */
+        if (s_visible && snapshot.turn == s_shown_turn) load_streaming(); else load_reply();
         return;
     }
-    if (snapshot.available && snapshot.revision != s_revision &&
-        snapshot.turn == s_shown_turn && (snapshot.streaming || s_shown_streaming)) {
-        /* The reply on show is still arriving (or just finished): update it
-         * live, throttled so token deltas don't relayout the page constantly. */
-        if (!snapshot.streaming || lv_tick_diff(lv_tick_get(), s_last_stream_load) >= 200) {
-            s_last_stream_load = lv_tick_get();
-            load_streaming();
-        }
-        return;
-    }
-    lv_obj_set_flag(s_new, LV_OBJ_FLAG_HIDDEN,
-                    !snapshot.available || snapshot.revision == s_revision);
+    if (s_visible) update_reveal();
+    lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);   /* no button in normal flow */
 }
 
 void muse_latest_reply_show_newest(void)
@@ -338,5 +407,7 @@ void muse_latest_reply_show_newest(void)
     if (!s_display || !s_shown_available || snapshot.revision != s_revision ||
         snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn) {
         load_reply();
+    } else {
+        update_reveal();
     }
 }

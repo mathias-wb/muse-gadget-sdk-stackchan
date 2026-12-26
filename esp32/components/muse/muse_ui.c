@@ -5140,26 +5140,35 @@ static void frame_tick_body(void)
         s_last_mode = mode;
     }
 #if CONFIG_MUSE_LATEST_REPLY
-    /* Read along: as soon as reply text starts streaming (thinking), or at
-     * playback if that was missed, move from the face to Latest Reply, once
-     * per turn so swiping back to the face is not fought. Never steal from
-     * Settings/status/reading, options, menu/passcode, a dashboard image, a
-     * call, sleep, or an active touch/volume swipe. */
+    /* Read along: retry every frame while speaking (final text may land
+     * before speech, guards may clear late) until this revision has been
+     * shown once; then swiping back is not fought. An idle/app final whose
+     * revision changes also auto-shows. Never steal Settings/status,
+     * options, menu/passcode, dashboard image, call, sleep or touch. */
     {
-        static uint32_t read_along_turn;
-        if ((mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING) && s_tv &&
-            lv_tileview_get_tile_active(s_tv) == s_face &&
+        static uint32_t handled_turn, seen_revision;
+        static bool seen_init;
+        muse_review_snapshot_t snapshot;
+        muse_review_snapshot(NULL, 0, &snapshot);
+        if (!seen_init) { seen_init = true; seen_revision = snapshot.revision; handled_turn = snapshot.turn; }
+        bool idle_new = mode == MUSE_MODE_IDLE && snapshot.available && !snapshot.streaming &&
+                        snapshot.revision != seen_revision;
+        if (snapshot.revision != seen_revision && mode != MUSE_MODE_IDLE) seen_revision = snapshot.revision;
+        bool want = snapshot.available &&
+                    ((mode == MUSE_MODE_SPEAKING && snapshot.turn != handled_turn) || idle_new);
+        lv_obj_t *active = s_tv ? lv_tileview_get_tile_active(s_tv) : NULL;
+        if (want && s_tv && (active == s_face || active == muse_latest_reply_tile()) &&
             !muse_options_ui_open() && !muse_menu_is_open() && !muse_passcode_ui_covering() &&
             !muse_passcode_ui_locked_face() && !s_image_dsc.data && !muse_voice_in_call() &&
             !muse_state_asleep() && !s_touch_talk_down && !s_volume_swiping) {
-            muse_review_snapshot_t snapshot;
-            muse_review_snapshot(NULL, 0, &snapshot);
-            if (snapshot.available && snapshot.turn && snapshot.turn != read_along_turn &&
-                (snapshot.streaming || mode == MUSE_MODE_SPEAKING)) {
-                read_along_turn = snapshot.turn;
-                muse_latest_reply_show_newest();
+            handled_turn = snapshot.turn;
+            seen_revision = snapshot.revision;
+            muse_latest_reply_show_newest();
+            if (active != muse_latest_reply_tile())
                 lv_tileview_set_tile(s_tv, muse_latest_reply_tile(), LV_ANIM_ON);
-            }
+        } else if (idle_new && active != s_face && active != muse_latest_reply_tile()) {
+            seen_revision = snapshot.revision;   /* in Settings etc: replace behind, do not steal later */
+            handled_turn = snapshot.turn;
         }
     }
 #endif
