@@ -108,7 +108,7 @@ menu "Muse"
 
     config MUSE_LATEST_REPLY
         bool "Latest reply screen"
-        depends on MUSE_BOARD_WAVESHARE_S3_175C && SPIRAM && MUSE_VOICE_SESSION
+        depends on (MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_M5STACK_STACKCHAN) && SPIRAM && MUSE_VOICE_SESSION
         default y
         help
             Swipe right from Main to reread the latest received answer.

@@ -133,18 +133,28 @@ int main(int argc, char **argv)
     assert(!strcmp(lv_label_get_text(s_label), answer));
     lv_area_t area;
     lv_obj_get_coords(s_scroll, &area);
-    assert(area.x1 >= 70 && area.x2 <= 396 && area.y1 >= 100 && area.y2 <= 390);
+    if (muse_board->width == 320 && muse_board->height == 240) {
+        assert(area.x1 == 0 && area.x2 == 319 && area.y1 == 42 && area.y2 == 177);
+        lv_area_t button;
+        lv_obj_get_coords(s_new, &button);
+        assert(button.y1 == 186 && button.y2 == 227);
+    } else {
+        assert(area.x1 >= 70 && area.x2 <= 396 && area.y1 >= 100 && area.y2 <= 390);
+    }
     assert(lv_obj_get_scroll_bottom(s_scroll) > 0);
     assert(lv_obj_get_style_text_font(s_label, 0) == caption_font());
     assert(lv_obj_get_style_transform_scale_x(s_label, 0) == 256);
-    /* The simulator's board has the v1.0 home: the latest reply, Status, the
-     * home and Settings, four dots, the page on show's lit. */
-    assert(s_home && s_status && s_ndots == 4);
-    s_next_settings_tick = 0;
-    update_chrome(1.0f);
-    assert(lv_obj_get_style_bg_color(s_dots[0], 0).red == lv_color_hex(COLOR_DOT_ON).red);
-    assert(lv_obj_get_style_bg_color(s_dots[2], 0).red == lv_color_hex(COLOR_DOT_OFF).red);
-    assert(!lv_obj_has_flag(s_dots[0], LV_OBJ_FLAG_HIDDEN));
+    const bool stackchan = muse_board->width == 320 && muse_board->height == 240;
+    if (!stackchan) {
+        /* The simulator's board has the v1.0 home: the latest reply, Status, the
+         * home and Settings, four dots, the page on show's lit. */
+        assert(s_home && s_status && s_ndots == 4);
+        s_next_settings_tick = 0;
+        update_chrome(1.0f);
+        assert(lv_obj_get_style_bg_color(s_dots[0], 0).red == lv_color_hex(COLOR_DOT_ON).red);
+        assert(lv_obj_get_style_bg_color(s_dots[2], 0).red == lv_color_hex(COLOR_DOT_OFF).red);
+        assert(!lv_obj_has_flag(s_dots[0], LV_OBJ_FLAG_HIDDEN));
+    }
     assert(!muse_latest_reply_bench("invalid"));
     assert(muse_latest_reply_bench("ui.reply=down"));
     muse_latest_reply_tick();
@@ -154,15 +164,27 @@ int main(int argc, char **argv)
     advance_reply(420);
     assert(lv_obj_get_scroll_y(s_scroll) == 0);
     lv_indev_set_read_cb(s_indev, read_pointer);
-    swipe(230, 320, 230, 150);
-    assert(lv_obj_get_scroll_y(s_scroll) > 0);
-    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
-    int reread_y = lv_obj_get_scroll_y(s_scroll);
-    swipe(350, 220, 100, 220);
-    assert(lv_tileview_get_tile_active(s_tv) == s_status);   /* the next page right: Status */
-    swipe(100, 220, 350, 220);
-    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
-    assert(lv_obj_get_scroll_y(s_scroll) == reread_y);
+    if (stackchan) {
+        swipe(160, 160, 160, 60);
+        assert(lv_obj_get_scroll_y(s_scroll) > 0);
+        assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+        int reread_y = lv_obj_get_scroll_y(s_scroll);
+        swipe(280, 120, 40, 120);
+        assert(lv_tileview_get_tile_active(s_tv) == s_face);
+        swipe(40, 120, 280, 120);
+        assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+        assert(lv_obj_get_scroll_y(s_scroll) == reread_y);
+    } else {
+        swipe(230, 320, 230, 150);
+        assert(lv_obj_get_scroll_y(s_scroll) > 0);
+        assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+        int reread_y = lv_obj_get_scroll_y(s_scroll);
+        swipe(350, 220, 100, 220);
+        assert(lv_tileview_get_tile_active(s_tv) == s_status);   /* the next page right: Status */
+        swipe(100, 220, 350, 220);
+        assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+        assert(lv_obj_get_scroll_y(s_scroll) == reread_y);
+    }
 
     lv_obj_scroll_to_y(s_scroll, 240, LV_ANIM_OFF);
     int scroll = lv_obj_get_scroll_y(s_scroll);
@@ -251,19 +273,21 @@ int main(int argc, char **argv)
     assert(strlen(lv_label_get_text(s_label)) == MUSE_REVIEW_CAP - 1);
     assert(!strcmp(lv_label_get_text(s_label) + MUSE_REVIEW_CAP - 4, "..."));
     muse_ui_show_face();
-    s_next_settings_tick = 0;
-    update_chrome(2.0f);
-    assert(lv_obj_get_style_bg_color(s_dots[2], 0).red == lv_color_hex(COLOR_DOT_ON).red);
-    assert(lv_obj_get_style_bg_color(s_dots[0], 0).red == lv_color_hex(COLOR_DOT_OFF).red);
-    lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
-    s_next_settings_tick = 0;
-    update_chrome(2.5f);
-    assert(lv_obj_get_style_bg_color(s_dots[1], 0).red == lv_color_hex(COLOR_DOT_ON).red);
-    lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
-    s_next_settings_tick = 0;
-    update_chrome(3.0f);
-    /* None on the home's Settings list (the cards run to the bottom). */
-    for (int i = 0; i < s_ndots; i++) assert(lv_obj_has_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN));
+    if (!stackchan) {
+        s_next_settings_tick = 0;
+        update_chrome(2.0f);
+        assert(lv_obj_get_style_bg_color(s_dots[2], 0).red == lv_color_hex(COLOR_DOT_ON).red);
+        assert(lv_obj_get_style_bg_color(s_dots[0], 0).red == lv_color_hex(COLOR_DOT_OFF).red);
+        lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
+        s_next_settings_tick = 0;
+        update_chrome(2.5f);
+        assert(lv_obj_get_style_bg_color(s_dots[1], 0).red == lv_color_hex(COLOR_DOT_ON).red);
+        lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
+        s_next_settings_tick = 0;
+        update_chrome(3.0f);
+        /* None on the home's Settings list (the cards run to the bottom). */
+        for (int i = 0; i < s_ndots; i++) assert(lv_obj_has_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN));
+    }
     assert(!muse_ui_face_active());
     muse_ui_show_face();
     lv_obj_update_layout(lv_screen_active());

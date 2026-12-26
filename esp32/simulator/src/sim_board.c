@@ -115,7 +115,8 @@ static const muse_board_t s_sim_board = {
 /*
  * MUSE_SIM_BOARD picks the panel: watcher (default, 412 round), stopwatch
  * (466 round, rim keys), w175 (the Waveshare S3 1.75C: 466 round, side
- * keys), mosaico (480 square, 70 px corners), c6 (368x448
+ * keys), stackchan (320x240 rectangle), mosaico (480 square, 70 px
+ * corners), c6 (368x448
  * rectangle) or wg1200 (the WeatherXM WG1200: 480 square, square corners),
  * so the UI screens render at each board's size.
  */
@@ -202,6 +203,17 @@ const muse_board_t *sim_board_get(void)
         s_board.aux_button = "bottom";
         s_board.talk_hint = (muse_button_hint_t){ LV_ALIGN_CENTER, 153, -129 };
         s_board.aux_hint = (muse_button_hint_t){ LV_ALIGN_CENTER, 153, 129 };
+    } else if (which && !strcmp(which, "stackchan")) {
+        s_board.name = "M5Stack Stack-Chan Simulator";
+        s_board.width = 320;
+        s_board.height = 240;
+        s_board.round = false;
+        s_board.corner_px = 0;
+        s_board.diagonal_in = 2.0f;
+        s_board.panel_w_mm = 0;
+        s_board.talk_button = "pwr";
+        s_board.aux_button = NULL;
+        s_board.talk_hint = (muse_button_hint_t){ 0 };
     } else if (which && !strcmp(which, "mosaico")) {
         s_board.name = "ESP-Mosaico Simulator";
         s_board.oled = true;
