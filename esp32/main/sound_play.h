@@ -34,7 +34,7 @@ cJSON *sound_play_command(cJSON *params, const char *request_id,
                           noise_ctrl_session_generation_t session_generation);
 
 /* media.stream_file (CONFIG_MUSE_MEDIA_STREAM_FILE): {"path", "text"?,
- * "kind"?} for a growing MP3 on the VM plus its <path>.json sidecar
+ * "kind"?, "append"?} for a growing MP3 on the VM plus its <path>.json sidecar
  * ({"state":"streaming"|"done"|"error","bytes":N,"final_size":N}).
  * Playback starts before synthesis finishes; the result follows once the
  * first segment is queued (or an error), not once it has played. Text, when

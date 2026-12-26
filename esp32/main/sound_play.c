@@ -66,13 +66,16 @@
 #endif
 #define SOUND_DECODE_WORKSPACE (64 * 1024)   /* its task, decoder and frame buffers */
 
-typedef struct {
+typedef struct job {
     noise_ctrl_session_generation_t generation;
     uint32_t session;   /* noise_ctrl_session_live() when it was asked */
     unsigned owner;     /* muse_voice_owner() then */
     uint32_t drops;     /* muse_voice_clip_drops() then */
     int64_t asked_us;
     bool stream;        /* media.stream_file, not sound.play */
+    bool append;        /* stream only: append text to previous segment's reply */
+    uint32_t turn;      /* stream only: Latest Reply turn shared by append segments */
+    struct job *next;   /* queued stream segment behind this one */
     char *text;         /* stream only: Latest Reply text, or NULL */
     char kind[8];       /* stream only: "page" or "caption" */
     char path[SOUND_PATH_MAX + 1];
@@ -101,9 +104,31 @@ typedef struct {
     char etag[FACE_ETAG_MAX];   /* strong only */
 } reply_t;
 
-static atomic_bool s_busy;   /* a job is s_job's or the worker's */
+static atomic_bool s_busy;   /* legacy single-job gate for sound.play */
 static TaskHandle_t s_worker;
-static job_t *volatile s_job;
+static SemaphoreHandle_t s_queue_lock;
+static job_t *s_queue_head, *s_queue_tail;
+static int s_queue_count;    /* waiting jobs, not the one the worker runs */
+static int s_reserved;       /* commands allocating a job, not yet queued */
+static bool s_worker_active;
+#define STREAM_QUEUE_MAX 8
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+static uint32_t s_stream_turn;
+#endif
+static void queue_lock(void) { if (s_queue_lock) xSemaphoreTake(s_queue_lock, portMAX_DELAY); }
+static void queue_unlock(void) { if (s_queue_lock) xSemaphoreGive(s_queue_lock); }
+static void worker_finishing(void) {
+    /* Busy clears before the answer when nothing is queued behind this job:
+     * Muse may ask again the moment it has the result. */
+    queue_lock();
+    if (!s_queue_count && !s_reserved) { s_worker_active = false; atomic_store(&s_busy, false); }
+    queue_unlock();
+}
+static bool queue_has_stream(void) {
+    queue_lock(); bool has = false;
+    for (job_t *j = s_queue_head; j; j = j->next) if (j->stream) has = true;
+    queue_unlock(); return has;
+}
 
 #define MSG_MUTED "the gadget's speaker is off, at volume 0 or quiet face down: ask the user to turn it up"
 #define MSG_UNSUPPORTED "this gadget's speaker isn't available"
@@ -506,7 +531,7 @@ static void run(job_t *job)
     }
     /* Free before the answer: Muse may ask again as soon as it has it. */
     avatar_back(aside);
-    atomic_store(&s_busy, false);
+    worker_finishing();
     noise_ctrl_send_command_result(job->generation, job->request_id, result);
     free(job->text);
     free(job);
@@ -517,13 +542,16 @@ static void run(job_t *job)
 #define STREAM_MAX_BYTES (8 * 1024 * 1024)
 #define STREAM_OVERALL_US (10 * 60 * 1000000LL)
 #define STREAM_NO_GROWTH_US (45 * 1000000LL)
-/* Anti-chop sweet spot: accumulate a full 2 s segment before the first
- * queue (prebuffer; short replies flush at final), then 2 s segments queued
- * into the voice task's next slot while the current one plays, with a third
- * accumulating. Start delay is about 2 s of synthesis; boundaries then have
- * a segment already waiting instead of a download/decode/queue gap every
- * second. */
+/* First-speech latency: sentence-level segments start after a 0.4 s first
+ * phrase when TTS arrival proves at least 1.25x realtime headroom, else
+ * 0.8 s. Later segments are 0.75 s, growing back to 2 s after any underrun.
+ * Segments queue into the voice task's next slot while the current one
+ * plays, and whole sentence jobs queue behind the running stream, so the
+ * first sentence can speak while later sentences are still synthesizing. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
+#define STREAM_FIRST_FAST_FRAMES (2 * SOUND_RATE / 5)   /* 0.4 s */
+#define STREAM_FIRST_SLOW_FRAMES (4 * SOUND_RATE / 5)   /* 0.8 s */
+#define STREAM_LATER_FRAMES (3 * SOUND_RATE / 4)        /* 0.75 s */
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed
@@ -532,7 +560,9 @@ static void run(job_t *job)
  * skipped or garbled. Excess frames are carried into the next segment. */
 #define STREAM_PENDING_CAP (STREAM_SEGMENT_FRAMES + 8192)
 #define STREAM_POLL_MS 25
+#define STREAM_FIRST_POLL_MS 5
 #define STREAM_SIDE_POLL_US (1000 * 1000LL)
+#define STREAM_SIDE_FIRST_POLL_US (250 * 1000LL)
 #define STREAM_TEXT_MAX 8192
 #define STREAM_QUEUED_MAX 4
 
@@ -555,12 +585,31 @@ typedef struct {
     size_t estimate_frames; /* total duration estimate for reveal progress */
     uint32_t segment_seen;  /* muse_voice_clip_segment() last synced */
     bool started;           /* first segment queued */
+    bool text_stored;
     bool finishing;         /* final bytes fed: silence after is the end, not underrun */
     int64_t underrun_since;
     int underruns;
+    int64_t first_byte_us;
+    int64_t first_queued_us;
+    int64_t audible_us;
     int kbps;
     bool truncated;
 } stream_t;
+
+static size_t stream_segment_target(stream_t *st)
+{
+    if (st->next_seq == 0) {
+        if (!st->first_byte_us) return STREAM_FIRST_FAST_FRAMES;
+        int64_t elapsed = esp_timer_get_time() - st->first_byte_us;
+        size_t decoded = st->decoded_frames;   /* includes pending */
+        /* Headroom proven: decoded audio duration at least 1.25x elapsed. */
+        if (elapsed > 0 && (int64_t)decoded * 1000000LL >= elapsed * 5 * SOUND_RATE / 4)
+            return STREAM_FIRST_FAST_FRAMES;
+        if (st->pending_frames >= STREAM_FIRST_FAST_FRAMES) return STREAM_FIRST_SLOW_FRAMES;
+        return STREAM_FIRST_FAST_FRAMES;
+    }
+    return st->underruns ? STREAM_SEGMENT_FRAMES : STREAM_LATER_FRAMES;
+}
 
 static void stream_sync_segments(stream_t *st)
 {
@@ -579,6 +628,12 @@ static void stream_sync_segments(stream_t *st)
             st->current_seq = st->queued_seq[st->queued_head];
             st->queued_head = (st->queued_head + 1) % STREAM_QUEUED_MAX;
             st->queued_count--;
+            if (!st->audible_us) {
+                st->audible_us = esp_timer_get_time();
+                ESP_LOGI(TAG, "media.stream_file audible +%d ms after command, +%d ms after first byte",
+                         (int)((st->audible_us - st->job->asked_us) / 1000),
+                         st->first_byte_us ? (int)((st->audible_us - st->first_byte_us) / 1000) : -1);
+            }
             ESP_LOGI(TAG, "media.stream_file segment %u started (%u frames)",
                      (unsigned)st->current_seq, (unsigned)st->current_frames);
         } else {
@@ -686,6 +741,18 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
     }
     ESP_LOGI(TAG, "media.stream_file segment %u queued (%u frames, %d waiting)",
              (unsigned)seq, (unsigned)frames, st->queued_count);
+    if (!st->started) {
+        st->first_queued_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "media.stream_file first segment queued +%d ms after command (%u frames)",
+                 (int)((st->first_queued_us - job->asked_us) / 1000), (unsigned)frames);
+    }
+    if (!st->started && job->append && job->text && !st->text_stored) {
+        /* Append only once this sentence is queued behind the previous one:
+         * storing earlier would stretch the previous segment's reveal over
+         * text it is not speaking yet. Same turn appends in muse_review. */
+        muse_review_store(job->turn, job->text);
+        st->text_stored = true;
+    }
     st->started = true;
     stream_progress(st, false);   /* 0 until audible: no auto-nav yet */
     stream_check_underrun(st);
@@ -695,13 +762,14 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
 static bool stream_flush_pending(stream_t *st, bool final)
 {
     if (!st->pending_frames) return true;
-    if (!final && st->pending_frames < STREAM_SEGMENT_FRAMES) return true;
+    size_t target = stream_segment_target(st);
+    if (!final && st->pending_frames < target) return true;
     /* Queue exactly one segment; decoder overshoot past it is the next
      * segment's start, carried over, never dropped and never played from
      * beyond the allocation. */
     int16_t *pcm = st->pending;
-    size_t frames = st->pending_frames > STREAM_SEGMENT_FRAMES ? STREAM_SEGMENT_FRAMES
-                                                                : st->pending_frames;
+    size_t frames = st->pending_frames > target ? target : st->pending_frames;
+    if (final && st->pending_frames > STREAM_SEGMENT_FRAMES) frames = STREAM_SEGMENT_FRAMES;
     size_t excess = st->pending_frames - frames;
     st->pending = heap_caps_malloc(STREAM_PENDING_CAP * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!st->pending && excess) {
@@ -721,7 +789,8 @@ static bool stream_feed(stream_t *st, muse_mp3_stream_t *dec, const uint8_t *dat
         int16_t *pcm = NULL;
         size_t consumed = 0;
         bool truncated = false;
-        size_t want = STREAM_SEGMENT_FRAMES - st->pending_frames;
+        size_t target = stream_segment_target(st);
+        size_t want = target > st->pending_frames ? target - st->pending_frames : 1;
         size_t frames = muse_mp3_stream_feed(dec, data ? data + at : NULL, len - at, final, want,
                                              &pcm, &consumed, &truncated, &st->kbps);
         at += consumed;
@@ -785,8 +854,13 @@ static void run_stream(job_t *job)
     stream_t st = { .job = job, .o = &o };
     if (job->text) {
         st.estimate_frames = strlen(job->text) * SOUND_RATE / 14;   /* speech pace until audio says otherwise */
-        muse_review_store(muse_review_turn(), job->text);
+        if (!job->append) {
+            muse_review_store(job->turn, job->text);
+            st.text_stored = true;
+        }
     }
+    ESP_LOGI(TAG, "media.stream_file command received +%d ms after ask (append=%d)",
+             (int)((esp_timer_get_time() - job->asked_us) / 1000), job->append);
     /* No progress/session yet: text is stored blank under Latest Reply's
      * audio grace, and auto-nav waits for audible playback, not this command
      * landing or the 2 s prebuffer filling. */
@@ -805,7 +879,7 @@ static void run_stream(job_t *job)
 
     int64_t deadline = job->asked_us + STREAM_OVERALL_US;
     int64_t last_growth = esp_timer_get_time();
-    int64_t last_side = 0;
+    int64_t last_side = esp_timer_get_time();   /* MP3 first: sidecar must not delay first byte */
     uint32_t final_size = 0, current_total = 0;
     bool side_seen = false, side_done = false, final = false;
     while (ok && !final) {
@@ -817,7 +891,7 @@ static void run_stream(job_t *job)
         }
         int64_t now = esp_timer_get_time();
         if (now >= deadline) { ok = fail(&o, "timed_out", "the stream took too long"); break; }
-        if (now - last_side >= STREAM_SIDE_POLL_US) {
+        if (now - last_side >= (st.started ? STREAM_SIDE_POLL_US : STREAM_SIDE_FIRST_POLL_US)) {
             last_side = now;
             int side = stream_sidecar(job, side_url, &final_size, &side_seen);
             if (side < 0) { ok = fail(&o, "stream_error", "TTS streaming failed on the VM"); break; }
@@ -831,7 +905,7 @@ static void run_stream(job_t *job)
         get_range(job, url, st.offset, chunk, want, now + 10 * 1000000LL, &r);
         if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
         if (r.timed_out || r.not_sent) {
-            vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
             continue;
         }
         if (r.status == 404 || r.status == 416) {
@@ -839,7 +913,7 @@ static void run_stream(job_t *job)
             if (!side_seen && st.offset && now - last_growth > 5 * 1000000LL) final = true;
             else if (now - last_growth > STREAM_NO_GROWTH_US)
                 ok = fail(&o, "timed_out", "the MP3 stopped growing and never finished");
-            else vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            else vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
             continue;
         }
         if (!r.complete || r.too_large || (r.status != 206 && !(r.status == 200 && st.offset == 0))) {
@@ -855,8 +929,13 @@ static void run_stream(job_t *job)
         }
         if (!r.len) {
             if (side_done) final = true;
-            else vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            else vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
             continue;
+        }
+        if (!st.first_byte_us) {
+            st.first_byte_us = esp_timer_get_time();
+            ESP_LOGI(TAG, "media.stream_file first byte +%d ms after command",
+                     (int)((st.first_byte_us - job->asked_us) / 1000));
         }
         st.offset += r.len;
         last_growth = esp_timer_get_time();
@@ -882,8 +961,12 @@ static void run_stream(job_t *job)
     }
     if (ok && !st.decoded_frames)
         ok = fail(&o, "not_mp3", "the stream produced no MP3 audio");
-    if (ok) {
-        /* Wait out the last segment, following progress to the end. */
+    bool chained = ok && queue_has_stream();
+    if (ok && !chained) {
+        /* Wait out the last segment, following progress to the end. With a
+         * sentence queued behind us, return at once instead: the worker then
+         * prefetches/decodes it and queues it into the voice next slot while
+         * this segment still plays, so sentence boundaries have no gap. */
         while (muse_voice_clip_pending()) {
             stream_progress(&st, false);
             if (muse_voice_clip_drops() != job->drops || !session_current(job)) break;
@@ -891,6 +974,8 @@ static void run_stream(job_t *job)
         }
         stream_progress(&st, true);
         vTaskDelay(pdMS_TO_TICKS(300));   /* Latest Reply completes its reveal */
+    }
+    if (ok) {
         ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s), %u segments, %d underrun%s, %d skipped%s",
                  (unsigned)st.offset, (unsigned)st.decoded_frames, job->kind,
                  (unsigned)st.next_seq, st.underruns, st.underruns == 1 ? "" : "s", st.skipped,
@@ -898,18 +983,19 @@ static void run_stream(job_t *job)
     } else {
         ESP_LOGW(TAG, "media.stream_file not played: %s (%u bytes)", o.code ? o.code : "?", (unsigned)st.offset);
     }
-    muse_voice_set_stream_progress(-1.0f);
+    if (!chained && !queue_has_stream()) muse_voice_set_stream_progress(-1.0f);
     free(st.pending);
     muse_mp3_stream_destroy(dec);
     free(chunk);
     free(url);
     free(side_url);
-    atomic_store(&s_busy, false);
-    if (!st.result_sent)
+    if (!st.result_sent) {
+        worker_finishing();
         noise_ctrl_send_command_result(job->generation, job->request_id,
                                        ok ? queued_json(st.offset, (int)(st.decoded_frames * 1000 / SOUND_RATE),
                                                         st.truncated)
                                           : failure_json(&o));
+    }
     free(job->text);
     free(job);
 }
@@ -922,9 +1008,21 @@ static void worker(void *arg)
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        job_t *job = s_job;
-        s_job = NULL;
-        if (job) {
+        for (;;) {
+            queue_lock();
+            job_t *job = s_queue_head;
+            if (job) {
+                s_queue_head = job->next;
+                if (!s_queue_head) s_queue_tail = NULL;
+                s_queue_count--;
+                job->next = NULL;
+                s_worker_active = true;
+            } else {
+                s_worker_active = false;
+                atomic_store(&s_busy, false);
+            }
+            queue_unlock();
+            if (!job) break;
 #if CONFIG_MUSE_MEDIA_STREAM_FILE
             if (job->stream) run_stream(job);
             else
@@ -936,7 +1034,7 @@ static void worker(void *arg)
 
 static cJSON *start_command(cJSON *params, const char *request_id,
                             noise_ctrl_session_generation_t session_generation,
-                            bool stream, const char *text, const char *kind)
+                            bool stream, const char *text, const char *kind, bool append)
 {
     const char *path = cJSON_GetStringValue(cJSON_GetObjectItem(params, "path"));
     const char *problem = path_problem(path);
@@ -953,28 +1051,42 @@ static cJSON *start_command(cJSON *params, const char *request_id,
     if (!session) {
         return error_result("session_changed", MSG_STALE);
     }
-    bool idle = false;
-    if (!atomic_compare_exchange_strong(&s_busy, &idle, true)) {
-        return error_result("busy", "a sound is still downloading: try again in a moment");
+    if (!s_queue_lock) s_queue_lock = xSemaphoreCreateMutex();
+    if (!s_queue_lock) {
+        return error_result("out_of_memory", "the gadget couldn't start the download");
     }
-    /* Under the reservation: a download that queues its sound and frees the worker can't slip in between, and
-     * none starts while a sound waits or plays (its download would hold a second sound's PSRAM). */
-    if (muse_voice_clip_pending()) {
-        atomic_store(&s_busy, false);
+    /* Sentence segments queue: media.stream_file accepts up to
+     * STREAM_QUEUE_MAX waiting jobs behind the running stream, so Muse can
+     * start sentence one speaking and queue the rest while they synthesize.
+     * sound.play keeps the old single-job gate. A reservation holds the slot
+     * while the job allocates, so racing commands cannot overfill the queue. */
+    queue_lock();
+    bool active = s_worker_active || s_queue_count || s_reserved;
+    bool full = s_queue_count + s_reserved >= STREAM_QUEUE_MAX + (s_worker_active ? 0 : 1);
+    if ((!stream && active) || (stream && full)) {
+        queue_unlock();
+        return error_result("busy", stream ? "too many spoken segments are queued: try again in a moment"
+                                           : "a sound is still downloading: try again in a moment");
+    }
+    s_reserved++;
+    atomic_store(&s_busy, true);
+    queue_unlock();
+    if (!stream && muse_voice_clip_pending()) {
+        queue_lock(); s_reserved--; if (!s_worker_active && !s_queue_count && !s_reserved) atomic_store(&s_busy, false); queue_unlock();
         return error_result("busy", MSG_BUSY);
     }
     /* Its stack in PSRAM: the task writes no flash, and internal RAM is the Noise session's. */
     if (!s_worker && xTaskCreateWithCaps(worker, "sound_play", SOUND_TASK_STACK, NULL, 4, &s_worker,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_worker = NULL;
-        atomic_store(&s_busy, false);
+        queue_lock(); s_reserved--; if (!s_worker_active && !s_queue_count && !s_reserved) atomic_store(&s_busy, false); queue_unlock();
         return error_result("out_of_memory", "the gadget couldn't start the download");
     }
     if (!request_id) request_id = "";
     if (!s_rx.lock) s_rx.lock = xSemaphoreCreateMutex();
     job_t *job = s_rx.lock ? calloc(1, sizeof(*job) + strlen(request_id) + 1) : NULL;
     if (!job) {
-        atomic_store(&s_busy, false);
+        queue_lock(); s_reserved--; if (!s_worker_active && !s_queue_count && !s_reserved) atomic_store(&s_busy, false); queue_unlock();
         return error_result("out_of_memory", "the gadget couldn't allocate the download");
     }
     job->generation = session_generation;
@@ -983,12 +1095,19 @@ static cJSON *start_command(cJSON *params, const char *request_id,
     job->drops = muse_voice_clip_drops();   /* a press, a call or a mute from here on refuses it */
     job->asked_us = esp_timer_get_time();
     job->stream = stream;
+    job->append = stream && append;
+#if CONFIG_MUSE_MEDIA_STREAM_FILE
+    if (stream && text) {
+        if (!job->append || !s_stream_turn) s_stream_turn = muse_review_turn();
+        job->turn = s_stream_turn;
+    }
+#endif
     if (text) {
         job->text = malloc(strlen(text) + 1);
         if (job->text) memcpy(job->text, text, strlen(text) + 1);
         if (!job->text) {
             free(job);
-            atomic_store(&s_busy, false);
+            queue_lock(); s_reserved--; if (!s_worker_active && !s_queue_count && !s_reserved) atomic_store(&s_busy, false); queue_unlock();
             return error_result("out_of_memory", "the gadget couldn't allocate the download");
         }
     }
@@ -1001,20 +1120,26 @@ static cJSON *start_command(cJSON *params, const char *request_id,
         cJSON_Delete(async);
         free(job->text);
         free(job);
-        atomic_store(&s_busy, false);
+        queue_lock(); s_reserved--; if (!s_worker_active && !s_queue_count && !s_reserved) atomic_store(&s_busy, false); queue_unlock();
         return error_result("out_of_memory", "the gadget couldn't start the download");
     }
-    s_job = job;
+    queue_lock();
+    s_reserved--;
+    if (s_queue_tail) s_queue_tail->next = job; else s_queue_head = job;
+    s_queue_tail = job;
+    int waiting = ++s_queue_count;
+    queue_unlock();
     xTaskNotifyGive(s_worker);
-    ESP_LOGI(TAG, "%s: %u-character path", stream ? "media.stream_file" : "sound.play",
-             (unsigned)strlen(path));
+    ESP_LOGI(TAG, "%s queued: %u-character path, %d waiting, append=%d",
+             stream ? "media.stream_file" : "sound.play",
+             (unsigned)strlen(path), waiting, job->append);
     return async;
 }
 
 cJSON *sound_play_command(cJSON *params, const char *request_id,
                           noise_ctrl_session_generation_t session_generation)
 {
-    return start_command(params, request_id, session_generation, false, NULL, NULL);
+    return start_command(params, request_id, session_generation, false, NULL, NULL, false);
 }
 
 #if CONFIG_MUSE_MEDIA_STREAM_FILE
@@ -1031,7 +1156,11 @@ cJSON *media_stream_file_command(cJSON *params, const char *request_id,
     const char *kind = cJSON_GetStringValue(kind_item);
     if (kind_item && (!kind || (strcmp(kind, "page") && strcmp(kind, "caption"))))
         return error_result("bad_params", "kind must be \"page\" or \"caption\"");
-    return start_command(params, request_id, session_generation, true, text, kind);
+    cJSON *append_item = cJSON_GetObjectItem(params, "append");
+    if (append_item && !cJSON_IsBool(append_item))
+        return error_result("bad_params", "append must be a boolean");
+    return start_command(params, request_id, session_generation, true, text, kind,
+                         cJSON_IsTrue(append_item));
 }
 #endif
 

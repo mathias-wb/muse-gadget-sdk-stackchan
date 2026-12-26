@@ -125,8 +125,10 @@ work.
 A spoken reply doesn't have to wait for synthesis to finish. The VM-side tool
 [`tools/muse/speak_stream.py`](../tools/muse/speak_stream.py) streams `tts` output into a growing MP3 in the
 workspace, and the gadget's `media.stream_file` command Range-polls that file and starts playing the prefix
-while the rest is still being synthesized. Playback prebuffers about 2 seconds, then queues 2-second segments
-ahead of the speaker so boundaries don't chop. Latest Reply scrolls left only once audio is actually playing,
+while the rest is still being synthesized. Playback prebuffers adaptively: a 0.4-second first phrase when TTS arrival
+proves at least 1.25x realtime headroom, else 0.8 seconds, then 0.75-second segments queued ahead of the
+speaker, growing back to 2 seconds after any underrun so boundaries don't chop. Serial logs timestamp
+command received, first byte, first segment queued and audible start relative to the command. Latest Reply scrolls left only once audio is actually playing,
 and its text is revealed in step with playback progress, so the words appear as they are spoken rather than
 all at once up front.
 
@@ -145,15 +147,25 @@ printf '%s' "$reply" | esp32/tools/muse/speak_stream.py \
 
 **Muse usage rule for StackChan Voice replies:** every spoken reply in the
 StackChan Voice chat must use this `speak_stream.py` + `media.stream_file`
-flow, with `text` set to the full plain reply. Do not use `sound.play` with a
-pre-generated MP3 for these replies: `sound.play` carries no text, so Latest
-Reply depends on the native chat text landing first and its reveal can run
-ahead of, or detach from, the clip. `media.stream_file` binds text, auto-nav
-and reveal to one audio session. One invocation per spoken segment, even
-within one chat turn; a fresh output path per segment.
+flow. Split the reply into sentences (or short first phrase plus rest):
+start `speak_stream.py` for the first sentence as soon as its text is known
+and issue its `media.stream_file` immediately on the `started` line, then
+start and queue each following sentence the same way with `"append": true`
+and its own fresh output path. Up to eight stream segments queue behind the
+running one without a `busy` refusal; append text joins the same Latest
+Reply turn and is stored only when that sentence queues, so reveal stays
+bound to the sentence being spoken. Do not wait for the full reply text or
+full synthesis before starting sentence one: that wait is the largest
+cuttable delay between Muse sending its text answer and first speech.
+Do not use `sound.play` with a pre-generated MP3 for these replies:
+`sound.play` carries no text, so Latest Reply depends on the native chat
+text landing first and its reveal can run ahead of, or detach from, the
+clip. One invocation per spoken segment, even within one chat turn.
 
-`text` is the reply text to reveal. The optional `kind` (`"page"` or `"caption"`) picks how that text is
-shown, as for other replies; omit it for the default. Never issue
+`text` is the segment text to reveal. The optional `append` boolean joins it
+to the previous segment's Latest Reply instead of replacing it. The optional
+`kind` (`"page"` or `"caption"`) picks how that text is shown, as for other
+replies; omit it for the default. Never issue
 `media.stream_file` before the `started` line, or the gadget may poll a file that doesn't exist yet (or, with
 `--force`, the previous reply).
 
@@ -176,11 +188,11 @@ On `"error"` the MP3 holds only a partial prefix of `bytes` bytes and must not b
 reply. The sidecar is replaced atomically (temp file, fsync, rename) and the MP3 only ever grows by appends
 within a run, so a poller never reads a torn sidecar and a Range offset it has already fetched never changes
 under it. The first synthesized chunk is reflected in the sidecar immediately; later updates are throttled
-(`--update-interval-ms`, 100 ms by default). A sidecar stuck at `"streaming"` means the tool died without
+(`--update-interval-ms`, 25 ms by default). A sidecar stuck at `"streaming"` means the tool died without
 writing its final state — the caller should time out rather than poll forever.
 
-The tool itself is background-friendly: stdout carries one JSON object per line (`started`, then `done` or
-`error`, plus `progress` lines with `--progress`) and nothing else. Exit codes are 0 for done, 1 for a
+The tool itself is background-friendly: stdout carries one JSON object per line (`started`, `first_byte` with
+`first_byte_ms`, then `done` or `error`, plus `progress` lines with `--progress`) and nothing else. Exit codes are 0 for done, 1 for a
 synthesis or I/O failure (sidecar left at `"error"`), 2 for a usage error or refused overwrite (nothing
 written), and 130/143 when interrupted by SIGINT/SIGTERM (sidecar left at `"error"`). It refuses to overwrite
 an existing MP3/sidecar pair without `--force`, and refuses to write through a symlink even with it. `--voice`,

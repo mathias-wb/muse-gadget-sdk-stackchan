@@ -48,6 +48,7 @@ safe to run in the background with stdout redirected to a log or pipe:
 
   {"event": "started", "path": ..., "sidecar": ..., "state": "streaming",
    "bytes": 0, "final_size": null}
+  {"event": "first_byte", ..., "first_byte_ms": 607}
   {"event": "done", ...}    or    {"event": "error", ..., "error": "..."}
 
 The "started" line is printed (and flushed) only after the empty MP3 and
@@ -82,8 +83,8 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 
-DEFAULT_UPDATE_INTERVAL_MS = 100
-DEFAULT_CHUNK_SIZE = 8192
+DEFAULT_UPDATE_INTERVAL_MS = 25
+DEFAULT_CHUNK_SIZE = 1024   # smaller reads flush first bytes sooner
 STDERR_TAIL_BYTES = 4096
 
 
@@ -292,6 +293,8 @@ def stream_speech(args: argparse.Namespace, text: str, output: Path) -> int:
             writer.start()
             interval = args.update_interval_ms / 1000.0
             last_update = time.monotonic()
+            started_at = last_update
+            first_byte_at = None
             try:
                 while True:
                     chunk = os.read(proc.stdout.fileno(), args.chunk_size)
@@ -300,6 +303,10 @@ def stream_speech(args: argparse.Namespace, text: str, output: Path) -> int:
                     _write_all(fd, chunk)
                     byte_count += len(chunk)
                     now = time.monotonic()
+                    if first_byte_at is None:
+                        first_byte_at = now
+                        emit("first_byte", args.output, output, "streaming", byte_count,
+                             first_byte_ms=round((now - started_at) * 1000))
                     # First bytes go in the sidecar at once so the gadget
                     # can start; after that, throttle the rewrites.
                     if byte_count == len(chunk) or now - last_update >= interval:

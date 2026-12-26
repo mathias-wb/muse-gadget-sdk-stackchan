@@ -440,12 +440,14 @@ static noise_ctrl_session_generation_t g_result_gen;
 static char g_result_id[64];
 static int g_results;
 static bool g_null_result_ok;   // a result's JSON couldn't be allocated
+static bool g_allow_multiple_results;   // queued sentence segments each answer
 static bool g_probe_busy;       // as the answer goes, ask again: busy, or free (its job can't be allocated)
 static int g_busy_at_answer = -1;
 
 void noise_ctrl_send_command_result(noise_ctrl_session_generation_t session_generation, const char *request_id,
                                     cJSON *result) {
     CHECK(result || g_null_result_ok, "a NULL result is dropped, and Muse waits out timeout_ms");
+    if (g_allow_multiple_results && g_result) { cJSON_Delete(g_result); g_result = NULL; }
     CHECK(!g_result, "a second result for one request");
     g_results++;
     if (g_probe_busy) {
@@ -526,7 +528,8 @@ size_t muse_mp3_stream_feed(muse_mp3_stream_t *stream, const uint8_t *mp3, size_
 uint32_t muse_review_turn(void) { return 7; }
 void muse_review_store(uint32_t turn, const char *text) {
     CHECK(turn == 7 && text, "stream text stored for the current turn");
-    snprintf(g_review_text, sizeof(g_review_text), "%s", text);
+    if (g_review_text[0]) strncat(g_review_text, "\n\n", sizeof(g_review_text) - strlen(g_review_text) - 1);
+    strncat(g_review_text, text, sizeof(g_review_text) - strlen(g_review_text) - 1);
 }
 float muse_voice_clip_progress(void) { return 0.5f; }   // mid-segment, whenever asked
 static uint32_t g_clip_segment;
@@ -680,7 +683,7 @@ static void reset(size_t file_len) {
     g_etag[0] = g_resize_etag[0] = '\0';
     g_quiet = g_clip_playing = false;
     g_decode_buf_size = 0;
-    g_null_result_ok = g_json_fails_after_busy = g_json_fail_next = g_probe_busy = false;
+    g_null_result_ok = g_json_fails_after_busy = g_json_fail_next = g_probe_busy = g_allow_multiple_results = false;
     g_json_fail_in = 0;
     g_busy_at_answer = -1;
     g_change_session_at_us = 0;
@@ -1431,7 +1434,7 @@ static void test_media_stream_file_polls_and_queues_segments(void) {
     cJSON_AddStringToObject(params, "kind", "banner");
     cJSON *answer = media_stream_file_command(params, "req-42", GEN);
     cJSON_Delete(params);
-    expect_error(answer, "invalid_params", "kind must be \"page\" or \"caption\"");
+    expect_error(answer, "bad_params", "kind must be \"page\" or \"caption\"");
     cJSON_Delete(answer);
     CHECK(!g_requests && !g_stream_creates, "a refused stream starts nothing");
 
@@ -1454,19 +1457,53 @@ static void test_media_stream_file_polls_and_queues_segments(void) {
           cJSON_PrintUnformatted(g_result));
     CHECK(!strcmp(g_review_text, "hello from the stream"), "text stored: %s", g_review_text);
     CHECK(g_stream_creates == 1 && g_stream_segments >= 2, "segments %d", g_stream_segments);
-    CHECK(g_clip_requests == 2, "queued %d segments (2 s prebuffer + tail)", g_clip_requests);
-    // Decoder overshoot regression: two 16384-byte chunks return 32768
-    // frames for a 32000-frame segment. Exactly one segment queues, the 768
-    // excess frames carry into the tail, and no sample is lost or reordered:
-    // segments are [0..31999] then [32000..39999] (sequence modulo 32768).
-    CHECK(g_queued_count == 2 && g_queued_frames[0] == 32000 && g_queued_frames[1] == 8000,
-          "segment frames %u + %u", (unsigned)g_queued_frames[0], (unsigned)g_queued_frames[1]);
-    CHECK(g_queued_first[0] == 0 && g_queued_last[0] == 31999 &&
-          g_queued_first[1] == 32000 % 32768 && g_queued_last[1] == 39999 % 32768,
+    CHECK(g_clip_requests == 4, "queued %d segments (0.4 s first + 0.75 s + tail)", g_clip_requests);
+    // Decoder overshoot regression: whole chunks return more frames than the
+    // segment target. Excess carries into the next segment, and no sample is
+    // lost or reordered across boundaries (sequence modulo 32768).
+    CHECK(g_queued_count == 4 && g_queued_frames[0] == 6400 && g_queued_frames[1] == 12000 &&
+          g_queued_frames[2] == 12000 && g_queued_frames[3] == 9600,
+          "segment frames %u + %u + %u + %u", (unsigned)g_queued_frames[0],
+          (unsigned)g_queued_frames[1], (unsigned)g_queued_frames[2], (unsigned)g_queued_frames[3]);
+    CHECK(g_queued_first[0] == 0 && g_queued_last[0] == 6399 &&
+          g_queued_first[1] == 6400 && g_queued_last[3] == 39999 % 32768,
           "segment samples %d..%d then %d..%d", g_queued_first[0], g_queued_last[0],
-          g_queued_first[1], g_queued_last[1]);
+          g_queued_first[1], g_queued_last[3]);
     CHECK(g_stream_progress_max == 1.0f && g_stream_progress == -1, "progress %f then %f",
           g_stream_progress_max, g_stream_progress);
+    CHECK(!live_allocs(), "%d buffers leaked", live_allocs());
+}
+
+static void test_media_stream_file_queues_append_sentences(void) {
+    // Sentence one starts at once; sentence two queues behind it with
+    // append=true instead of a busy refusal, and its text joins the same
+    // Latest Reply turn. sound.play still refuses while segments queue.
+    reset(20000);
+    g_hold_task = true;
+    g_stream_auto_finish = true;
+    g_allow_multiple_results = true;
+    cJSON *params = params_with_path("workspace/one.mp3");
+    cJSON_AddStringToObject(params, "text", "Sentence one.");
+    cJSON *answer = media_stream_file_command(params, "req-one", GEN);
+    cJSON_Delete(params);
+    CHECK(is_async(answer), "first sentence refused");
+    cJSON_Delete(answer);
+    params = params_with_path("workspace/two.mp3");
+    cJSON_AddStringToObject(params, "text", "Sentence two.");
+    cJSON_AddBoolToObject(params, "append", true);
+    answer = media_stream_file_command(params, "req-two", GEN);
+    cJSON_Delete(params);
+    CHECK(is_async(answer), "append sentence refused instead of queued");
+    cJSON_Delete(answer);
+    answer = command(params_with_path("chime.mp3"));
+    expect_error(answer, "busy", "a sound is still downloading: try again in a moment");
+    cJSON_Delete(answer);
+    g_hold_task = false;
+    run_worker();
+    CHECK(g_results == 2, "each sentence answered once: %d", g_results);
+    CHECK(!strcmp(g_review_text, "Sentence one.\n\nSentence two."), "append text: %s", g_review_text);
+    CHECK(g_stream_creates == 2, "both streams ran: %d", g_stream_creates);
+    CHECK(g_stream_progress == -1, "progress clears after last sentence");
     CHECK(!live_allocs(), "%d buffers leaked", live_allocs());
 }
 
@@ -1504,6 +1541,7 @@ int main(void) {
     test_an_error_answer_is_whole_or_none();
     test_an_avatar_clip_steps_aside_only_when_its_memory_helps();
     test_media_stream_file_polls_and_queues_segments();
+    test_media_stream_file_queues_append_sentences();
     reset(0);
     puts("sound_play harness: ok");
     return 0;

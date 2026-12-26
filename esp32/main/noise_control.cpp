@@ -2503,8 +2503,15 @@ static char *build_register_json(void) {
             "Reply text (plain, max 8192 bytes): shown on Latest Reply, revealed as the audio plays."));
         cJSON_AddItemToObject(stream_optional, "kind", string_param(
             "\"page\" (default) or \"caption\": both use the Latest Reply page on this gadget."));
+        cJSON *append_param = cJSON_CreateObject();
+        cJSON_AddStringToObject(append_param, "type", "boolean");
+        cJSON_AddStringToObject(append_param, "description",
+                                "Queue this sentence behind the running stream and append its text "
+                                "to the same Latest Reply. Start sentence one at once; queue the rest.");
+        cJSON_AddItemToObject(stream_optional, "append", append_param);
         add_command(commands, "media.stream_file",
                     "Streams a growing MP3 from this VM and starts speaking before synthesis finishes. "
+                    "Sentence segments queue behind the running stream (append=true for later sentences). "
                     "Success means the first segment is queued; playback continues in the background.",
                     stream_required, stream_optional);
         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "media.stream_file"), "timeout_ms", 120000);

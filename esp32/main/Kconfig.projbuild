@@ -1187,7 +1187,7 @@ menu "ESP32 Device SDK"
         depends on MUSE_SOUND_PLAY && MUSE_LATEST_REPLY
         default n
         help
-            Registers media.stream_file {path, text?, kind?}: Muse starts
+            Registers media.stream_file {path, text?, kind?, append?}: Muse starts
             TTS writing a growing MP3 on its VM (tools/muse/speak_stream.py),
             then passes its path at once; the gadget Range-polls the file and
             its <path>.json sidecar, decodes MP3 frames as they arrive and
