@@ -11,8 +11,8 @@ class StackChanWakeWordTest(unittest.TestCase):
         cfg = read("devices", "sdkconfig.muse-m5stack-stackchan-wakeword")
         for line in [
             "CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y",
-            "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=2500",
-            "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=700",
+            "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000",
+            "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=1200",
             "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000",
             "CONFIG_MUSE_WAKEWORD_QUIET_HOURS=y",
             "CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR=22",

@@ -106,8 +106,9 @@ dim while paused by playback, push-to-talk, resting or quiet hours).
 
 Stack-Chan's overlay
 (`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
-sensitivity (fewest false wakes), a 2.5 s no-speech cancel that uploads
-nothing, 700 ms trailing silence, the 15 s capture cap, quiet hours
+sensitivity (fewest false wakes), a 5 s no-speech cancel that uploads
+nothing, 1.2 s trailing silence (a natural pause mid-request does not
+cut it short), the 15 s capture cap, quiet hours
 22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
 for Link DMA headroom. Quiet hours are programmable on the device at
 **Settings > Sound > Quiet hours**: turn them off, or set **Quiet
@@ -124,7 +125,7 @@ Detection is on-device (`hey_muse.pte`, ExecuTorch ESP-NN). Audio leaves
 only after a wake plus speech, as the same voice note push-to-talk
 sends, including at most 1 s pre-roll (so it includes "Hey Muse"). A
 false wake with no speech sends nothing; a false wake followed by
-conversation can upload one note, which Low sensitivity and the 2.5 s
+conversation can upload one note, which Low sensitivity and the 5 s
 cancel reduce but do not eliminate. While listening is on and not
 quiet, mic/codecs stay powered, so battery life is much shorter.
 
