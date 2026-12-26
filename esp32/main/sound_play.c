@@ -517,13 +517,16 @@ static void run(job_t *job)
 #define STREAM_MAX_BYTES (8 * 1024 * 1024)
 #define STREAM_OVERALL_US (10 * 60 * 1000000LL)
 #define STREAM_NO_GROWTH_US (45 * 1000000LL)
-/* Anti-chop sweet spot: accumulate a full 2 s segment before the first
- * queue (prebuffer; short replies flush at final), then 2 s segments queued
- * into the voice task's next slot while the current one plays, with a third
- * accumulating. Start delay is about 2 s of synthesis; boundaries then have
- * a segment already waiting instead of a download/decode/queue gap every
- * second. */
+/* Adaptive anti-chop: the first segment is only 0.75 s when TTS arrival
+ * proves at least 1.5x realtime headroom, else 1.5 s. Later segments are
+ * 1 s, growing back to 2 s after any underrun. Segments queue into the
+ * voice task's next slot while the current one plays, so boundaries have
+ * audio waiting instead of a download/decode/queue gap. This cuts the old
+ * fixed 2 s prebuffer without reintroducing chop when synthesis is slow. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
+#define STREAM_FIRST_FAST_FRAMES (3 * SOUND_RATE / 4)
+#define STREAM_FIRST_SLOW_FRAMES (3 * SOUND_RATE / 2)
+#define STREAM_LATER_FRAMES SOUND_RATE
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed
@@ -532,7 +535,9 @@ static void run(job_t *job)
  * skipped or garbled. Excess frames are carried into the next segment. */
 #define STREAM_PENDING_CAP (STREAM_SEGMENT_FRAMES + 8192)
 #define STREAM_POLL_MS 25
+#define STREAM_FIRST_POLL_MS 5
 #define STREAM_SIDE_POLL_US (1000 * 1000LL)
+#define STREAM_SIDE_FIRST_POLL_US (250 * 1000LL)
 #define STREAM_TEXT_MAX 8192
 #define STREAM_QUEUED_MAX 4
 
@@ -558,9 +563,27 @@ typedef struct {
     bool finishing;         /* final bytes fed: silence after is the end, not underrun */
     int64_t underrun_since;
     int underruns;
+    int64_t first_byte_us;
+    int64_t first_queued_us;
+    int64_t audible_us;
     int kbps;
     bool truncated;
 } stream_t;
+
+static size_t stream_segment_target(stream_t *st)
+{
+    if (st->next_seq == 0) {
+        if (!st->first_byte_us) return STREAM_FIRST_FAST_FRAMES;
+        int64_t elapsed = esp_timer_get_time() - st->first_byte_us;
+        size_t decoded = st->decoded_frames;   /* includes pending */
+        /* Headroom proven: decoded audio duration at least 1.5x elapsed. */
+        if (elapsed > 0 && (int64_t)decoded * 1000000LL >= elapsed * 3 * SOUND_RATE / 2)
+            return STREAM_FIRST_FAST_FRAMES;
+        if (st->pending_frames >= STREAM_FIRST_FAST_FRAMES) return STREAM_FIRST_SLOW_FRAMES;
+        return STREAM_FIRST_FAST_FRAMES;
+    }
+    return st->underruns ? STREAM_SEGMENT_FRAMES : STREAM_LATER_FRAMES;
+}
 
 static void stream_sync_segments(stream_t *st)
 {
@@ -579,6 +602,12 @@ static void stream_sync_segments(stream_t *st)
             st->current_seq = st->queued_seq[st->queued_head];
             st->queued_head = (st->queued_head + 1) % STREAM_QUEUED_MAX;
             st->queued_count--;
+            if (!st->audible_us) {
+                st->audible_us = esp_timer_get_time();
+                ESP_LOGI(TAG, "media.stream_file audible +%d ms after command, +%d ms after first byte",
+                         (int)((st->audible_us - st->job->asked_us) / 1000),
+                         st->first_byte_us ? (int)((st->audible_us - st->first_byte_us) / 1000) : -1);
+            }
             ESP_LOGI(TAG, "media.stream_file segment %u started (%u frames)",
                      (unsigned)st->current_seq, (unsigned)st->current_frames);
         } else {
@@ -686,6 +715,11 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
     }
     ESP_LOGI(TAG, "media.stream_file segment %u queued (%u frames, %d waiting)",
              (unsigned)seq, (unsigned)frames, st->queued_count);
+    if (!st->started) {
+        st->first_queued_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "media.stream_file first segment queued +%d ms after command (%u frames)",
+                 (int)((st->first_queued_us - job->asked_us) / 1000), (unsigned)frames);
+    }
     st->started = true;
     stream_progress(st, false);   /* 0 until audible: no auto-nav yet */
     stream_check_underrun(st);
@@ -695,13 +729,14 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
 static bool stream_flush_pending(stream_t *st, bool final)
 {
     if (!st->pending_frames) return true;
-    if (!final && st->pending_frames < STREAM_SEGMENT_FRAMES) return true;
+    size_t target = stream_segment_target(st);
+    if (!final && st->pending_frames < target) return true;
     /* Queue exactly one segment; decoder overshoot past it is the next
      * segment's start, carried over, never dropped and never played from
      * beyond the allocation. */
     int16_t *pcm = st->pending;
-    size_t frames = st->pending_frames > STREAM_SEGMENT_FRAMES ? STREAM_SEGMENT_FRAMES
-                                                                : st->pending_frames;
+    size_t frames = st->pending_frames > target ? target : st->pending_frames;
+    if (final && st->pending_frames > STREAM_SEGMENT_FRAMES) frames = STREAM_SEGMENT_FRAMES;
     size_t excess = st->pending_frames - frames;
     st->pending = heap_caps_malloc(STREAM_PENDING_CAP * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!st->pending && excess) {
@@ -721,7 +756,8 @@ static bool stream_feed(stream_t *st, muse_mp3_stream_t *dec, const uint8_t *dat
         int16_t *pcm = NULL;
         size_t consumed = 0;
         bool truncated = false;
-        size_t want = STREAM_SEGMENT_FRAMES - st->pending_frames;
+        size_t target = stream_segment_target(st);
+        size_t want = target > st->pending_frames ? target - st->pending_frames : 1;
         size_t frames = muse_mp3_stream_feed(dec, data ? data + at : NULL, len - at, final, want,
                                              &pcm, &consumed, &truncated, &st->kbps);
         at += consumed;
@@ -817,7 +853,7 @@ static void run_stream(job_t *job)
         }
         int64_t now = esp_timer_get_time();
         if (now >= deadline) { ok = fail(&o, "timed_out", "the stream took too long"); break; }
-        if (now - last_side >= STREAM_SIDE_POLL_US) {
+        if (now - last_side >= (st.started ? STREAM_SIDE_POLL_US : STREAM_SIDE_FIRST_POLL_US)) {
             last_side = now;
             int side = stream_sidecar(job, side_url, &final_size, &side_seen);
             if (side < 0) { ok = fail(&o, "stream_error", "TTS streaming failed on the VM"); break; }
@@ -831,7 +867,7 @@ static void run_stream(job_t *job)
         get_range(job, url, st.offset, chunk, want, now + 10 * 1000000LL, &r);
         if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
         if (r.timed_out || r.not_sent) {
-            vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
             continue;
         }
         if (r.status == 404 || r.status == 416) {
@@ -839,7 +875,7 @@ static void run_stream(job_t *job)
             if (!side_seen && st.offset && now - last_growth > 5 * 1000000LL) final = true;
             else if (now - last_growth > STREAM_NO_GROWTH_US)
                 ok = fail(&o, "timed_out", "the MP3 stopped growing and never finished");
-            else vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            else vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
             continue;
         }
         if (!r.complete || r.too_large || (r.status != 206 && !(r.status == 200 && st.offset == 0))) {
@@ -855,8 +891,13 @@ static void run_stream(job_t *job)
         }
         if (!r.len) {
             if (side_done) final = true;
-            else vTaskDelay(pdMS_TO_TICKS(STREAM_POLL_MS));
+            else vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
             continue;
+        }
+        if (!st.first_byte_us) {
+            st.first_byte_us = esp_timer_get_time();
+            ESP_LOGI(TAG, "media.stream_file first byte +%d ms after command",
+                     (int)((st.first_byte_us - job->asked_us) / 1000));
         }
         st.offset += r.len;
         last_growth = esp_timer_get_time();
