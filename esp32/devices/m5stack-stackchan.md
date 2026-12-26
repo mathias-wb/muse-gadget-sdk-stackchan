@@ -139,9 +139,13 @@ cancel reduce but do not eliminate. While listening is on, including
 quiet hours, mic/codecs stay powered, so battery life is much shorter.
 
 On a wake outside quiet hours, the screen wakes with
-`HEY MUSE HEARD - SPEAK NOW`, the LEDs pulse cyan and the head takes
-a curious tilt; in quiet hours only the caption and a dim steady cyan
-LED acknowledge it. Once speech starts the mode becomes Listening
+`HEY MUSE HEARD - SPEAK NOW` and the head moves up and to its left:
+one wake in four gets the fast ack snap (about yaw -18, pitch +8)
+with a bright blue pulse, the other three the slower curious tilt
+(yaw -25, pitch +10, easing in over about 0.7 s) with a peaceful
+blue wave. The variant is drawn once per wake. In quiet hours
+neither happens: only the caption and a dim steady cyan LED
+acknowledge it, with no head movement. Once speech starts the mode becomes Listening
 (cyan pulse, or dim in quiet; head still). Speak the request
 after the wake word; trailing silence submits it and Muse replies as
 for a voice note. This profile deliberately does not add

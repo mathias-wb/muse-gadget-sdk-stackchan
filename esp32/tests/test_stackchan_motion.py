@@ -125,6 +125,8 @@ static bool g_ring;   /* the mic ring: on from a talk press */
 static bool muse_mic_ring_on(void) { return g_ring; }
 static bool g_wake_armed;
 static bool muse_wakeword_armed(void) { return g_wake_armed; }
+static uint32_t g_wake_draw = 1;   /* variant draw: 0 ack, else curious */
+static uint32_t esp_random(void) { return g_wake_draw; }
 static bool g_quiet_hours;
 static bool muse_settings_quiet_hours_active(void) { return g_quiet_hours; }
 static const char *esp_err_to_name(esp_err_t err) { (void)err; return "error"; }
@@ -135,6 +137,7 @@ typedef pthread_mutex_t portMUX_TYPE;
 #define taskEXIT_CRITICAL(m) pthread_mutex_unlock(m)
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
+#include "stackchan_wake_ack.h"
 
 /* The bus: every servo frame and LED write, and whether the motion task sent it. */
 enum { TORQUE, GOAL, READ, LED };
@@ -1602,16 +1605,72 @@ static void quiet_hours_minimal(void) {
     int at = g_nwrites;
     loops(4);
     assert(count(at, TORQUE) == 0 && count(at, GOAL) == 0);
-    /* Quiet ending mid-mode restores torque without a mode change. */
+    /* Quiet ending mid-wake: torque restores, but a wake armed in
+     * quiet stays suppressed, so no ack goals for that wake. */
     g_quiet_hours = false;
     at = g_nwrites;
     loops(4);
-    assert(count(at, TORQUE) == 2 && count(at, GOAL) >= 1);
+    assert(count(at, TORQUE) == 2 && count(at, GOAL) == 0);
     g_wake_armed = false;
     g_mode = MUSE_MODE_SPEAKING;
     at = g_nwrites;
     loops(4);
     assert(count(at, GOAL) >= 1);   /* torque already restored at quiet end */
+}
+
+/* Wake variants outside quiet: draw 0 snaps to the ack pose up-left;
+ * draw 1 eases to the further curious pose. Quiet writes no goals. */
+static void wake_ack_variants(void) {
+    g_fake = true;   /* loops advance the clock 40 ms each */
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(2);
+    g_wake_draw = 0;
+    g_wake_armed = true;
+    int at = g_nwrites;
+    loops(4);
+    assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 58);
+    assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER + 26);
+    g_wake_draw = 1;   /* flipping the draw mid-wake must not redraw */
+    loops(4);
+    assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 58);
+    g_wake_armed = false;
+    loops(2);   /* a disarmed loop resets the latch */
+    g_wake_draw = 1;
+    g_wake_armed = true;
+    at = g_nwrites;
+    loops(4);   /* curious is still easing, not snapped to its pose */
+    int mid_yaw = muse_last_goal(at, SERVO_ID_YAW);
+    assert(mid_yaw < YAW_CENTER && mid_yaw > YAW_CENTER - 80);
+    loops(30);   /* curious eases in over ~0.7 s of loops */
+    assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 80);
+    assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER + 32);
+    /* Quiet interrupting curious mid-ease: resume eases, never snaps. */
+    g_wake_armed = false;
+    loops(2);
+    g_wake_armed = true;
+    loops(4);
+    g_quiet_hours = true;
+    loops(30);
+    g_quiet_hours = false;
+    at = g_nwrites;
+    loops(3);
+    assert(muse_last_goal(at, SERVO_ID_YAW) > YAW_CENTER - 80);
+    loops(30);
+    assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 80);
+    /* A wake armed in quiet stays suppressed if quiet ends mid-wake. */
+    g_wake_armed = false;
+    loops(2);
+    g_quiet_hours = true;
+    g_wake_draw = 0;
+    g_wake_armed = true;
+    at = g_nwrites;
+    loops(6);
+    assert(count(at, GOAL) == 0);
+    g_quiet_hours = false;
+    at = g_nwrites;
+    loops(6);
+    assert(count(at, GOAL) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -1667,6 +1726,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "muse_idle_dark_look")) muse_idle_dark_during_a_look();
     else if (!strcmp(argv[1], "muse_listening_late")) muse_listening_seen_late();
     else if (!strcmp(argv[1], "quiet_hours")) quiet_hours_minimal();
+    else if (!strcmp(argv[1], "wake_variants")) wake_ack_variants();
     else return 2;
     return 0;
 }
@@ -1761,6 +1821,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_quiet_hours_are_dim_and_still_but_wake_still_acknowledges(self):
         self.run_case("quiet_hours")
+
+    def test_wake_ack_variants_snap_or_ease_up_left(self):
+        self.run_case("wake_variants")
 
     def test_a_command_that_wakes_the_screen_as_it_goes_dark_keeps_its_move(self):
         self.run_case("muse_dark_race")

@@ -37,6 +37,7 @@
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_random.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -59,6 +60,7 @@
 #include "muse_wakeword_glue.h"
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
+#include "stackchan_wake_ack.h"
 
 #define TAG "stackchan"
 
@@ -1318,6 +1320,14 @@ static void stackchan_motion_task(void *arg)
     bool quiet_hours_was = quiet_start;   /* programmable quiet hours, output only */
     bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
     int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
+    /* Wake acknowledgement variant, chosen once when a wake arms:
+     * 1 in 4 fast ack, 3 in 4 curious. Quiet hours use neither. */
+    bool wake_armed_was = false;
+    bool wake_suppressed = false;   /* armed under quiet/low/unread: no ack this wake */
+    bool wake_eligible_was = false;
+    sc_wake_variant_t wake_variant = SC_WAKE_CURIOUS;
+    int64_t wake_armed_since_us = 0;
+    int wake_start_yaw = YAW_CENTER, wake_start_pitch = PITCH_CENTER;
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
@@ -1368,6 +1378,20 @@ static void stackchan_motion_task(void *arg)
             prev_mode = (muse_mode_t)-1;   /* restore torque/patterns now, not at the next mode change */
         }
         quiet_hours_was = quiet_hours;
+        if (!muse_wakeword_armed()) {
+            wake_armed_was = false;   /* next wake draws its variant afresh */
+            wake_suppressed = false;
+            wake_eligible_was = false;
+        } else if (!wake_armed_was && (quiet_hours || low_battery || unread)) {
+            /* A wake that arms under quiet/low rules stays suppressed
+             * for that wake, even if quiet ends while it waits. */
+            wake_armed_was = true;
+            wake_suppressed = true;
+        }
+        if (!(muse_wakeword_armed() && mode == MUSE_MODE_IDLE && !quiet_hours &&
+              !low_battery && !unread && !wake_suppressed)) {
+            wake_eligible_was = false;
+        }
 
         /* Asleep (the screen dark) or powered off: torque and LEDs off once,
          * then no servo or LED writes until it wakes (but a black that didn't go). */
@@ -1463,12 +1487,40 @@ static void stackchan_motion_task(void *arg)
                 }
                 break;
             }
-            if (muse_wakeword_armed() && !low_battery && !unread) {
-                /* "Hey Muse" heard, waiting for speech: curious tilt and
-                 * cyan pulse at once, before capture opens. The screen
-                 * already says HEY MUSE HEARD - SPEAK NOW. */
-                target_yaw = YAW_CENTER - 58;      /* about -18 degrees */
-                target_pitch = PITCH_CENTER + 26;  /* about +8 degrees */
+            if (muse_wakeword_armed() && !low_battery && !unread && !wake_suppressed) {
+                /* "Hey Muse" heard, waiting for speech. One wake in
+                 * four: the fast ack snap up-left with a bright blue
+                 * pulse. The rest: the slower curious tilt, same
+                 * direction, with a peaceful blue wave. Chosen once
+                 * when the wake arms, before capture opens. The screen
+                 * already says HEY MUSE HEARD - SPEAK NOW. Quiet hours
+                 * never reach here: the branch above holds the head. */
+                if (!wake_armed_was) {
+                    wake_armed_was = true;
+                    wake_variant = sc_wake_variant_choose(esp_random());
+                    wake_armed_since_us = now;
+                    wake_start_yaw = sent_yaw;
+                    wake_start_pitch = sent_pitch;
+                    ESP_LOGI(TAG, "wake acknowledgement: %s",
+                             wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)");
+                } else if (!wake_eligible_was && wake_variant == SC_WAKE_CURIOUS) {
+                    /* Quiet/low interrupted curious mid-ease: resume the
+                     * ease from here, never snap to the final pose. */
+                    wake_armed_since_us = now;
+                    wake_start_yaw = sent_yaw;
+                    wake_start_pitch = sent_pitch;
+                }
+                wake_eligible_was = true;
+                if (wake_variant == SC_WAKE_ACK) {
+                    target_yaw = YAW_CENTER + SC_WAKE_ACK_YAW_STEPS;
+                    target_pitch = PITCH_CENTER + SC_WAKE_ACK_PITCH_STEPS;
+                } else {
+                    float ease = sc_wake_curious_ease((now - wake_armed_since_us) / 1000);
+                    target_yaw = sc_wake_lerp(wake_start_yaw,
+                                              YAW_CENTER + SC_WAKE_CURIOUS_YAW_STEPS, ease);
+                    target_pitch = sc_wake_lerp(wake_start_pitch,
+                                                PITCH_CENTER + SC_WAKE_CURIOUS_PITCH_STEPS, ease);
+                }
                 if (!torque_active) {
                     scs_set_torque(SERVO_ID_YAW, true);
                     scs_set_torque(SERVO_ID_PITCH, true);
@@ -1477,14 +1529,26 @@ static void stackchan_motion_task(void *arg)
                 }
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
-                float pulse = 0.6f + 0.4f * sinf(t * 3.5f);
                 if (!lit) {
-                    leds_pattern(0, (uint8_t)(25 * pulse), (uint8_t)(90 * pulse));
+                    uint8_t r, g, b;
+                    if (wake_variant == SC_WAKE_ACK) {
+                        /* Bright pulse: fast, full blue at the peak. */
+                        float pulse = 0.5f + 0.5f * sinf(t * 10.0f);
+                        sc_wake_ack_rgb(pulse, &r, &g, &b);
+                    } else {
+                        /* Peaceful wave: slow swell, dimmer blue. */
+                        float wave = 0.5f + 0.5f * sinf(t * 2.2f);
+                        sc_wake_curious_rgb(wave, &r, &g, &b);
+                    }
+                    leds_pattern(r, g, b);
                 }
                 break;
             }
-            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER;
-            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER;
+            /* A suppressed wake holds its pose even if quiet ends
+             * while it waits: no late ack, no recentring move. */
+            bool hold_pose = quiet_hours || (muse_wakeword_armed() && wake_suppressed);
+            target_pitch = hold_pose ? sent_pitch : PITCH_CENTER;
+            target_yaw = hold_pose ? sent_yaw : YAW_CENTER;
             if (idle_settle_ticks <= IDLE_SETTLE_LOOPS) {
                 idle_settle_ticks++;   /* it stops one past the settle: no wrap */
             }
@@ -1630,7 +1694,8 @@ static void stackchan_motion_task(void *arg)
             }
             sent_yaw = target_yaw;
             sent_pitch = target_pitch;
-        } else if (!quiet_hours && torque_active && !low_battery && (tick % 2 == 0)) {
+        } else if (!quiet_hours && !(muse_wakeword_armed() && wake_suppressed) &&
+                   torque_active && !low_battery && (tick % 2 == 0)) {
             /* Quiet hours write no servo goals at all: torque state is left
              * as it was (holding if already on, released if already off),
              * and the head does not recenter, nod, tilt or celebrate. */

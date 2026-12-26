@@ -104,6 +104,73 @@ int main(void) {
         self.assertIn("quiet hours: head moves are paused", board)
         self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
 
+    def test_wake_ack_variants_one_in_four(self):
+        header = read("components", "muse", "boards", "stackchan_wake_ack.h")
+        harness = header.replace("#pragma once", "") + r"""
+#include <assert.h>
+int main(void) {
+    /* Exactly one draw in four is ack, for any aligned block of four. */
+    for (uint32_t base = 0; base < 4096; base += 4) {
+        int acks = 0;
+        for (uint32_t d = base; d < base + 4; d++) {
+            acks += sc_wake_variant_choose(d) == SC_WAKE_ACK;
+        }
+        assert(acks == 1);
+    }
+    assert(sc_wake_variant_choose(0) == SC_WAKE_ACK);
+    assert(sc_wake_variant_choose(1) == SC_WAKE_CURIOUS);
+    assert(sc_wake_variant_choose(2) == SC_WAKE_CURIOUS);
+    assert(sc_wake_variant_choose(3) == SC_WAKE_CURIOUS);
+    assert(sc_wake_variant_choose(0xffffffffu) == SC_WAKE_CURIOUS);
+    /* Both up-left; curious further, yaw -25/pitch +10 in raw steps. */
+    assert(SC_WAKE_ACK_YAW_STEPS == -58 && SC_WAKE_ACK_PITCH_STEPS == 26);
+    assert(SC_WAKE_CURIOUS_YAW_STEPS == -80 && SC_WAKE_CURIOUS_PITCH_STEPS == 32);
+    /* Curious eases: still at start, done at 700 ms, monotonic. */
+    assert(sc_wake_curious_ease(0) == 0.0f);
+    assert(sc_wake_curious_ease(-5) == 0.0f);
+    assert(sc_wake_curious_ease(SC_WAKE_CURIOUS_MS) == 1.0f);
+    assert(sc_wake_curious_ease(100000) == 1.0f);
+    float prev = 0.0f;
+    for (int ms = 0; ms <= SC_WAKE_CURIOUS_MS; ms += 35) {
+        float e = sc_wake_curious_ease(ms);
+        assert(e >= prev && e <= 1.0f);
+        prev = e;
+    }
+    assert(sc_wake_lerp(460, 380, 0.0f) == 460);
+    assert(sc_wake_lerp(460, 380, 1.0f) == 380);
+    assert(sc_wake_lerp(690, 722, 1.0f) == 722);
+    /* Ack bright blue pulse beats curious peaceful wave at peak. */
+    uint8_t r, g, b;
+    sc_wake_ack_rgb(1.0f, &r, &g, &b);
+    assert(r == 0 && b == 255 && g < b);
+    sc_wake_ack_rgb(0.0f, &r, &g, &b);
+    assert(b == 140);
+    sc_wake_curious_rgb(1.0f, &r, &g, &b);
+    assert(r == 0 && b == 130 && g < b);
+    sc_wake_curious_rgb(0.0f, &r, &g, &b);
+    assert(b == 60);
+    /* Out-of-range phases clamp, never wrap. */
+    sc_wake_ack_rgb(9.0f, &r, &g, &b); assert(b == 255);
+    sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(b == 60);
+    return 0;
+}
+"""
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"w.c", Path(tmp)/"w"
+            src.write_text(harness)
+            built = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                    "-Wformat-truncation=2", str(src), "-o", str(exe)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+        board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
+        for phrase in ["sc_wake_variant_choose(esp_random())", "wake_armed_was",
+                       "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
+                       "sc_wake_ack_rgb", "sc_wake_curious_rgb",
+                       "muse_wakeword_armed() && quiet_hours"]:
+            self.assertIn(phrase, board)
+
     def test_quiet_hours_programmable_in_settings(self):
         settings = read("components", "muse", "muse_settings.c")
         for phrase in ["MUSE_SETTINGS_KEY_WAKEWORD_QUIET", "nvs_get_u32", "nvs_set_u32",
