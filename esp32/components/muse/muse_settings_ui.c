@@ -2169,6 +2169,8 @@ static void on_wake_sw(lv_event_t *e)
  * bedtime, coarse enough to set accurately on a 320x240 touch slider. */
 static void quiet_time_text(char *buf, size_t n, int minutes)
 {
+    if (minutes < 0) minutes = 0;
+    if (minutes > 1439) minutes = 1439;
     snprintf(buf, n, "%02d:%02d", minutes / 60, minutes % 60);
 }
 static void quiet_note_refresh(void)
@@ -2179,7 +2181,7 @@ static void quiet_note_refresh(void)
         return;
     }
     muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
-    char start[6], end[6], buf[128];
+    char start[16], end[16], buf[128];
     quiet_time_text(start, sizeof(start), q.start_min);
     quiet_time_text(end, sizeof(end), q.end_min);
     if (!q.enabled) {
@@ -2194,7 +2196,7 @@ static void quiet_note_refresh(void)
 static void quiet_controls_refresh(void)
 {
     muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
-    char buf[6];
+    char buf[16];
     if (s_quiet_sw && q.enabled != lv_obj_has_state(s_quiet_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_quiet_sw, LV_STATE_CHECKED, q.enabled);
     }
@@ -2234,7 +2236,7 @@ static void on_quiet_time(lv_event_t *e)
         return;
     }
     int minutes = lv_slider_get_value(sl) * 15;
-    char buf[6];
+    char buf[16];
     quiet_time_text(buf, sizeof(buf), minutes);
     set_text(val, buf);
     if (lv_event_get_code(e) != LV_EVENT_RELEASED) return;
