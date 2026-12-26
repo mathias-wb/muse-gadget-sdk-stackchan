@@ -2298,7 +2298,14 @@ static void on_quiet_time(lv_event_t *e)
     if (!muse_settings_set_wakeword_quiet_hours(q)) {
         /* Enabled equal start/end would be ambiguous: keep the saved window. */
         s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
-        quiet_controls_refresh();
+        /* Restore explicitly: refresh skips a slider still marked pressed
+         * during RELEASED, which left the rejected value (or a reset
+         * midpoint) on screen instead of the saved time. */
+        int saved_min = start ? saved.start_min : saved.end_min;
+        lv_slider_set_value(sl, saved_min / 15, LV_ANIM_OFF);
+        quiet_time_text(buf, sizeof(buf), saved_min);
+        set_text(val, buf);
+        quiet_note_refresh();
         return;
     }
     quiet_controls_refresh();
@@ -2457,6 +2464,15 @@ static void build_sound_page(lv_obj_t *tile)
         s_quiet_sw = switch_row(list, "Quiet hours", q.enabled, on_quiet_sw);
         s_quiet_start_sl = slider(list, "Quiet starts", 0, 95, q.start_min / 15, &s_quiet_start_val, on_quiet_time);
         s_quiet_end_sl = slider(list, "Quiet ends", 0, 95, q.end_min / 15, &s_quiet_end_val, on_quiet_time);
+        /* Finicky at 320x240: taller track/knob and wider touch area.
+         * Integer steps already snap to quarter hours; value label shows
+         * HH:MM live, equal start/end restores the saved time. */
+        lv_obj_t *quiet_sliders[] = {s_quiet_start_sl, s_quiet_end_sl};
+        for (int i = 0; i < 2; i++) {
+            lv_obj_set_height(quiet_sliders[i], 24);
+            lv_obj_set_style_pad_all(quiet_sliders[i], 12, LV_PART_KNOB);
+            lv_obj_set_ext_click_area(quiet_sliders[i], 24);
+        }
         s_quiet_speak_sw = switch_row(list, "Speak in quiet hours", q.speak_override, on_quiet_speak_sw);
         s_quiet_note = note(list, "");
         quiet_controls_refresh();
