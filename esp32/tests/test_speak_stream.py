@@ -106,7 +106,10 @@ class SpeakStreamTest(unittest.TestCase):
             "state": "done", "bytes": len(FULL_AUDIO),
             "final_size": len(FULL_AUDIO),
         })
-        started, done = self.events(result)
+        started, first_byte, done = self.events(result)
+        self.assertEqual(first_byte["event"], "first_byte")
+        self.assertGreater(first_byte["bytes"], 0)
+        self.assertGreaterEqual(first_byte["first_byte_ms"], 0)
         self.assertEqual(started["event"], "started")
         self.assertEqual((started["state"], started["bytes"]), ("streaming", 0))
         self.assertEqual(started["path"], str(self.output))
