@@ -2144,6 +2144,17 @@ static void on_notes_sw(lv_event_t *e)
 }
 #endif
 
+/* A drag the slider lost before its release (a card came up, or the list took the touch: PRESS_LOST) saves nothing:
+ * the slider goes back to the saved value, and so does what the drag changed live. */
+static bool drag_lost(lv_event_t *e, lv_obj_t *s, int saved)
+{
+    if (lv_event_get_code(e) != LV_EVENT_PRESS_LOST) {
+        return false;
+    }
+    lv_slider_set_value(s, saved, LV_ANIM_OFF);
+    return true;
+}
+
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 /* The listening opt-in, shared with wake.on and the quick menu, and persisted
  * by muse_wakeword_set_enabled. */
@@ -2245,17 +2256,6 @@ static void on_photo_sw(lv_event_t *e)
     muse_settings_set_photo_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 #endif
-
-/* A drag the slider lost before its release (a card came up, or the list took the touch: PRESS_LOST) saves nothing:
- * the slider goes back to the saved value, and so does what the drag changed live. */
-static bool drag_lost(lv_event_t *e, lv_obj_t *s, int saved)
-{
-    if (lv_event_get_code(e) != LV_EVENT_PRESS_LOST) {
-        return false;
-    }
-    lv_slider_set_value(s, saved, LV_ANIM_OFF);
-    return true;
-}
 
 static void on_volume(lv_event_t *e)
 {
