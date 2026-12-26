@@ -5839,8 +5839,13 @@ extern "C" size_t muse_mp3_stream_feed(muse_mp3_stream_t *st, const uint8_t *mp3
         st->in_len -= off;
     }
     /* A buffer full of undecodable bytes must not wedge the stream: keep only
-     * a tail a split frame could still complete from. */
-    if (!final && st->in_len >= MP3_STREAM_IN - MP3_HOLD) {
+     * a tail a split frame could still complete from. Only when nothing
+     * decoded, though: this call also stops at max_frames with a buffer full
+     * of perfectly good frames (it greedily buffers a whole 32 KB Range chunk
+     * first), and discarding their tail then skipped whole spoken lines at
+     * moving segment boundaries. With frames decoded the caller calls again
+     * and drains the buffer before feeding more. */
+    if (!final && !n && st->in_len >= MP3_STREAM_IN - MP3_HOLD) {
         size_t keep = MP3_DECODE_BACKUP;
         memmove(st->in, st->in + st->in_len - keep, keep);
         st->junk += st->in_len - keep;

@@ -746,7 +746,15 @@ static bool stream_feed(stream_t *st, muse_mp3_stream_t *dec, const uint8_t *dat
         }
         if (at >= len && !final) return true;
         if (final) return true;   /* decoder drained */
-        if (!consumed) return true;   /* decoder buffer full of a split frame: wait for more */
+        if (!consumed) {
+            /* The decoder took nothing and produced nothing, but bytes of
+             * this chunk remain: returning would drop them silently (the
+             * Range offset has already advanced past them), skipping spoken
+             * words. Fail loudly instead; the segment log shows where. */
+            ESP_LOGE(TAG, "media.stream_file decoder wedged: %u of %u chunk bytes unconsumed at offset %u",
+                     (unsigned)(len - at), (unsigned)len, (unsigned)st->offset);
+            return fail(st->o, "stream_error", "the stream decoder stopped taking bytes");
+        }
     }
 }
 
