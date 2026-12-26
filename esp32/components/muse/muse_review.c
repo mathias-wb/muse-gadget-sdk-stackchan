@@ -32,7 +32,7 @@ static SemaphoreHandle_t s_lock;
 static char *s_text;
 static uint32_t s_turn, s_next_turn, s_version;
 static uint32_t s_first_turn;   /* the first turn whose reply may still be stored (muse_review_forget()) */
-static bool s_have_turn, s_active, s_shortened, s_failed;
+static bool s_have_turn, s_active, s_shortened, s_failed, s_streaming;
 static uint32_t s_content_version;
 static uint32_t s_withdrawn;   /* muse_review_drop()s so far */
 /* Where each reply stored under s_turn sits in s_text, its break before it included, by its message's id
@@ -79,7 +79,7 @@ void muse_review_store_complete(uint32_t turn, const char *text, bool shortened)
     muse_review_store_reply(turn, NULL, text, shortened);
 }
 
-void muse_review_store_reply(uint32_t turn, const char *message, const char *text, bool shortened)
+static void store_reply(uint32_t turn, const char *message, const char *text, bool shortened, bool partial)
 {
     if (!s_lock || !text || !text[0]) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -106,6 +106,45 @@ void muse_review_store_reply(uint32_t turn, const char *message, const char *tex
             for (int i = 0; i < s_nparts; i++) strlcpy(s_replaced[i], s_parts[i].message, sizeof(s_replaced[i]));
             s_nreplaced = s_nparts;
             s_nparts = 0;
+            s_streaming = false;
+        }
+        /* A streaming partial (or its final) replaces the same message's earlier partial in place. */
+        int existing = -1;
+        if (!fresh && message && message[0]) {
+            for (int i = 0; i < s_nparts; i++) if (!strcmp(s_parts[i].message, message)) existing = i;
+        }
+        if (existing >= 0) {
+            part_t *part = &s_parts[existing];
+            size_t len = strlen(s_text);
+            size_t prefix = part->from && part->to - part->from >= 2 &&
+                            !strncmp(s_text + part->from, "\n\n", 2) ? 2 : 0;
+            size_t room = REVIEW_CAP - 1 - (len - (part->to - part->from - prefix));
+            size_t take = strlen(text) < room ? strlen(text) : room;
+            if (take < strlen(text)) shortened = true;
+            size_t new_to = part->from + prefix + take;
+            memmove(s_text + new_to, s_text + part->to, len - part->to + 1);
+            memcpy(s_text + part->from + prefix, text, take);
+            int64_t shift = (int64_t)new_to - (int64_t)part->to;
+            part->to = new_to;
+            part->shortened = shortened;
+            for (int j = existing + 1; j < s_nparts; j++) {
+                s_parts[j].from = (size_t)((int64_t)s_parts[j].from + shift);
+                s_parts[j].to = (size_t)((int64_t)s_parts[j].to + shift);
+            }
+            s_shortened = false;
+            for (int j = 0; j < s_nparts; j++) s_shortened |= s_parts[j].shortened;
+            s_streaming = partial;
+            s_pages = 0;
+            size_t end = strlen(s_text);
+            if (end) {
+                size_t at = end - 1;
+                while (at && ((unsigned char)s_text[at] & 0xc0) == 0x80) at--;
+                unsigned char lead = (unsigned char)s_text[at];
+                size_t need = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+                if (end - at < need) s_text[at] = '\0';
+            }
+            xSemaphoreGive(s_lock);
+            return;
         }
         size_t from = strlen(s_text);
         bool cut = !s_shortened;   /* whether this store can be the one cut short */
@@ -135,8 +174,19 @@ void muse_review_store_reply(uint32_t turn, const char *message, const char *tex
             part->to = strlen(s_text);
             part->shortened = cut && s_shortened;
         }
+        s_streaming = partial;
     }
     xSemaphoreGive(s_lock);
+}
+
+void muse_review_store_reply(uint32_t turn, const char *message, const char *text, bool shortened)
+{
+    store_reply(turn, message, text, shortened, false);
+}
+
+void muse_review_store_partial(uint32_t turn, const char *message, const char *text, bool shortened)
+{
+    store_reply(turn, message, text, shortened, true);
 }
 
 void muse_review_drop(const char *message)
@@ -157,6 +207,7 @@ void muse_review_drop(const char *message)
         }
     }
     if (held) s_withdrawn++;
+    s_streaming = false;
     for (int i = 0; s_text && s_have_turn && i < s_nparts; i++) {
         if (strcmp(s_parts[i].message, message)) continue;
         bool shortened = s_parts[i].shortened;
@@ -191,7 +242,7 @@ void muse_review_forget(void)
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_text) memset(s_text, 0, REVIEW_CAP);
-    s_have_turn = s_active = s_shortened = s_failed = false;
+    s_have_turn = s_active = s_shortened = s_failed = s_streaming = false;
     s_page = s_pages = s_ncopied = 0;
     s_content_version++;
     s_version++;
@@ -216,7 +267,9 @@ void muse_review_snapshot(char *out, size_t cap, muse_review_snapshot_t *snapsho
     snapshot->revision = s_content_version;
     snapshot->epoch = s_first_turn;
     snapshot->withdrawn = s_withdrawn;
+    snapshot->turn = s_have_turn ? s_turn : 0;
     snapshot->available = s_text && s_text[0];
+    snapshot->streaming = s_streaming && snapshot->available;
     snapshot->failed = s_failed;
     snapshot->shortened = s_shortened;
     if (out && cap && snapshot->available) {

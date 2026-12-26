@@ -25,6 +25,8 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
 lv_obj_t *muse_latest_reply_tile(void);
 void muse_latest_reply_set_visible(bool visible);
 void muse_latest_reply_tick(void);
+/* Load the newest stored reply now (read-along auto-navigation). */
+void muse_latest_reply_show_newest(void);
 
 #if LV_USE_SNAPSHOT
 /* Serial bench requests, queued for the LVGL task; false for unknown keys. */

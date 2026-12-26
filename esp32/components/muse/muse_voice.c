@@ -1478,9 +1478,15 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
                  * has room for the page's start; the page itself comes below.
                  * An empty one is the reply taken back (emptied on purpose):
                  * its page goes, speaking or not. */
+#if CONFIG_MUSE_LATEST_REPLY
+                /* The reply text lives on the Latest Reply page, not as a
+                 * tiny subtitle under the avatar. Clear the waiting caption. */
+                muse_state_set_caption("%s", "");
+#else
                 if (!text[0] || (!speaking && !muse_chat_turn_caption(played, page, sizeof(page)))) {
                     muse_state_set_caption("%s", text);
                 }
+#endif
                 break;
             case MUSE_CHAT_EV_DONE:
                 done = *delivered = true;
@@ -1566,10 +1572,12 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
                          message, percent, (double)played / MUSE_AUDIO_RATE);
             }
         }
+#if !CONFIG_MUSE_LATEST_REPLY
         /* The page being said, or before the speech the reply's opening page. */
         if ((speaking || replied) && muse_chat_turn_caption(played, page, sizeof(page))) {
             muse_state_set_caption("%s", page);
         }
+#endif
     }
     if (played) {
         muse_audio_write_end();   /* the speech chain's last 2 ms (a board with one; muse_audio.h) */

@@ -326,5 +326,84 @@ int main(int argc, char **argv)
         for (size_t j = 0; j < strlen(copy); j++) assert(copy[j] == copy[0]);
     }
     assert(!pthread_join(thread, NULL));
+    /* Read-along: speaking from the face auto-navigates to Latest Reply with
+     * the newest text; speaking from Settings does not steal the screen. */
+    muse_review_store(muse_review_turn(), "Read along with me");
+    muse_ui_show_face();
+    lv_obj_update_layout(lv_screen_active());
+    muse_state_set_asleep(false);
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    frame_tick(NULL);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);
+    muse_state_set_mode(MUSE_MODE_SPEAKING);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+    assert(!strcmp(lv_label_get_text(s_label), "Read along with me"));
+    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    frame_tick(NULL);
+    lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
+    muse_state_set_mode(MUSE_MODE_SPEAKING);
+    frame_tick(NULL);
+    assert(lv_tileview_get_tile_active(s_tv) == s_settings);
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    frame_tick(NULL);
+    /* Streaming: first partial auto-navigates from the face while thinking,
+     * later partials update the page live, the final replaces them with no
+     * New Reply button, and swiping back to the face is not fought. */
+    muse_ui_show_face();
+    lv_obj_update_layout(lv_screen_active());
+    uint32_t stream_turn = muse_review_turn();
+    muse_review_store_partial(stream_turn, "msg-stream", "Streaming first part", false);
+    muse_review_snapshot_t stream_info;
+    muse_review_snapshot(NULL, 0, &stream_info);
+    assert(stream_info.streaming && stream_info.turn == stream_turn);
+    muse_state_set_mode(MUSE_MODE_THINKING);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+    assert(!strcmp(lv_label_get_text(s_label), "Streaming first part"));
+    muse_review_store_partial(stream_turn, "msg-stream", "Streaming first part, now longer", false);
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "Streaming first part, now longer"));
+    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    muse_review_store_reply(stream_turn, "msg-stream", "Streaming final answer", false);
+    muse_review_snapshot(NULL, 0, &stream_info);
+    assert(!stream_info.streaming);
+    muse_latest_reply_tick();
+    assert(!strcmp(lv_label_get_text(s_label), "Streaming final answer"));
+    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
+    muse_ui_show_face();
+    lv_obj_update_layout(lv_screen_active());
+    muse_state_set_mode(MUSE_MODE_SPEAKING);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* once per turn */
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    frame_tick(NULL);
+    /* A long partial follows the tail only when the reader is at the end. */
+    static char long_partial[6000];
+    long_partial[0] = '\0';
+    for (int i = 0; i < 30; i++) strcat(long_partial, "Partial line that keeps arriving while Muse formulates the reply.\n\n");
+    uint32_t long_turn = muse_review_turn();
+    muse_review_store_partial(long_turn, "msg-long", long_partial, false);
+    open_latest();
+    muse_latest_reply_show_newest();   /* reader accepts the streaming reply */
+    lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    assert(lv_obj_get_scroll_bottom(s_scroll) == 0);
+    strcat(long_partial, "Tail line.\n\n");
+    muse_review_store_partial(long_turn, "msg-long", long_partial, false);
+    muse_latest_reply_tick();
+    assert(lv_obj_get_scroll_bottom(s_scroll) == 0);   /* followed */
+    lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
+    strcat(long_partial, "Another tail line.\n\n");
+    muse_review_store_partial(long_turn, "msg-long", long_partial, false);
+    muse_latest_reply_tick();
+    assert(lv_obj_get_scroll_y(s_scroll) == 0);   /* reader's place kept */
+    muse_review_store_reply(long_turn, "msg-long", long_partial, false);
+    muse_latest_reply_tick();
+    assert(lv_obj_get_scroll_y(s_scroll) == 0);
+    assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     return 0;
 }

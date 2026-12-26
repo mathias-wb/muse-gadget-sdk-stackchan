@@ -121,7 +121,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
 #endif
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #include "muse_review.h"
 #endif
 #if CONFIG_MUSE_APP_VIEW
@@ -5139,6 +5139,30 @@ static void frame_tick_body(void)
 #endif
         s_last_mode = mode;
     }
+#if CONFIG_MUSE_LATEST_REPLY
+    /* Read along: as soon as reply text starts streaming (thinking), or at
+     * playback if that was missed, move from the face to Latest Reply, once
+     * per turn so swiping back to the face is not fought. Never steal from
+     * Settings/status/reading, options, menu/passcode, a dashboard image, a
+     * call, sleep, or an active touch/volume swipe. */
+    {
+        static uint32_t read_along_turn;
+        if ((mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING) && s_tv &&
+            lv_tileview_get_tile_active(s_tv) == s_face &&
+            !muse_options_ui_open() && !muse_menu_is_open() && !muse_passcode_ui_covering() &&
+            !muse_passcode_ui_locked_face() && !s_image_dsc.data && !muse_voice_in_call() &&
+            !muse_state_asleep() && !s_touch_talk_down && !s_volume_swiping) {
+            muse_review_snapshot_t snapshot;
+            muse_review_snapshot(NULL, 0, &snapshot);
+            if (snapshot.available && snapshot.turn && snapshot.turn != read_along_turn &&
+                (snapshot.streaming || mode == MUSE_MODE_SPEAKING)) {
+                read_along_turn = snapshot.turn;
+                muse_latest_reply_show_newest();
+                lv_tileview_set_tile(s_tv, muse_latest_reply_tile(), LV_ANIM_ON);
+            }
+        }
+    }
+#endif
     passcode_rules_tick();
     update_card_wake();
     if (update_sleep()) {

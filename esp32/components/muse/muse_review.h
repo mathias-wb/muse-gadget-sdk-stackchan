@@ -39,6 +39,9 @@ void muse_review_unavailable(void);
 void muse_review_store_complete(uint32_t turn, const char *text, bool shortened);
 /* As store_complete, naming the reply's message (its id) so muse_review_drop() can take it back. */
 void muse_review_store_reply(uint32_t turn, const char *message, const char *text, bool shortened);
+/* As store_reply for a reply still streaming: the same message's partial copy is replaced in place, and the
+ * snapshot says streaming until a final store_reply/drop/forget. */
+void muse_review_store_partial(uint32_t turn, const char *message, const char *text, bool shortened);
 /* Takes back the reply kept for message (emptied after it was stored, during its turn or after), leaving the others as
  * they were. */
 void muse_review_drop(const char *message);
@@ -46,7 +49,8 @@ typedef struct {
     uint32_t revision; /* content only: Watcher paging never changes it */
     uint32_t epoch;    /* changes when the kept reply is forgotten (muse_review_forget()): a copy from before is gone */
     uint32_t withdrawn; /* changes when a reply stored is taken back (muse_review_drop()): a copy from before may hold it */
-    bool available, failed, shortened;
+    uint32_t turn;      /* the turn the kept reply belongs to */
+    bool available, failed, shortened, streaming;
 } muse_review_snapshot_t;
 /* Copy a stable snapshot without opening or changing Watcher review.
  * out may be NULL to poll metadata. Call from tasks, never interrupt handlers. */

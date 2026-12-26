@@ -35,6 +35,9 @@ static bool s_transition;
 static bool s_visible;
 static bool s_shown_available;   /* the copy on screen is a reply, not "No reply yet" */
 static uint32_t s_revision;
+static uint32_t s_shown_turn;
+static bool s_shown_streaming;
+static uint32_t s_last_stream_load;   /* lv_tick of the last live update (throttled) */
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
 static muse_latest_reply_font_t s_font_for;
@@ -74,7 +77,7 @@ static void layout_reply(void)
     lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
 }
 
-static void load_reply(void)
+static void load_reply_at(int scroll_y, bool follow_bottom)
 {
     if (!s_display) {
         s_display = heap_caps_malloc(MUSE_REVIEW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -90,6 +93,8 @@ static void load_reply(void)
     memset(s_display, 0, MUSE_REVIEW_CAP);   /* nothing of an earlier copy stays past the new one */
     muse_review_snapshot(s_display, MUSE_REVIEW_CAP, &snapshot);
     s_revision = snapshot.revision;
+    s_shown_turn = snapshot.turn;
+    s_shown_streaming = snapshot.streaming;
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
     s_shown_available = snapshot.available;
@@ -103,7 +108,23 @@ static void load_reply(void)
         lv_label_set_text(s_label, none);
     }
     lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
-    layout_reply();
+    lv_obj_update_layout(s_label);
+    lv_obj_update_layout(s_scroll);
+    if (follow_bottom) {
+        lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    } else {
+        lv_obj_scroll_to_y(s_scroll, scroll_y, LV_ANIM_OFF);
+    }
+}
+
+static void load_reply(void) { load_reply_at(0, false); }
+
+/* A streaming update of the reply on show: replace the text in place, keeping
+ * the reader's place; follow the tail only if they were already at the end. */
+static void load_streaming(void)
+{
+    bool follow = !s_shown_available || lv_obj_get_scroll_bottom(s_scroll) <= 24;
+    load_reply_at(lv_obj_get_scroll_y(s_scroll), follow);
 }
 
 static void scroll_reply(void *object, int32_t value)
@@ -142,6 +163,8 @@ static void new_reply_cb(lv_event_t *event)
     s_previous_display = s_display;
     s_display = incoming;
     s_revision = snapshot.revision;
+    s_shown_turn = snapshot.turn;
+    s_shown_streaming = snapshot.streaming;
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
     s_shown_available = true;
@@ -292,6 +315,28 @@ void muse_latest_reply_tick(void)
         load_reply();   /* forgotten while shown, a reply in it taken back, or the first reply arrived */
         return;
     }
+    if (snapshot.available && snapshot.revision != s_revision &&
+        snapshot.turn == s_shown_turn && (snapshot.streaming || s_shown_streaming)) {
+        /* The reply on show is still arriving (or just finished): update it
+         * live, throttled so token deltas don't relayout the page constantly. */
+        if (!snapshot.streaming || lv_tick_diff(lv_tick_get(), s_last_stream_load) >= 200) {
+            s_last_stream_load = lv_tick_get();
+            load_streaming();
+        }
+        return;
+    }
     lv_obj_set_flag(s_new, LV_OBJ_FLAG_HIDDEN,
                     !snapshot.available || snapshot.revision == s_revision);
+}
+
+void muse_latest_reply_show_newest(void)
+{
+    if (!s_tile) return;
+    muse_review_snapshot_t snapshot;
+    muse_review_snapshot(NULL, 0, &snapshot);
+    if (!snapshot.available) return;
+    if (!s_display || !s_shown_available || snapshot.revision != s_revision ||
+        snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn) {
+        load_reply();
+    }
 }

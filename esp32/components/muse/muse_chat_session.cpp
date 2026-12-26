@@ -2739,6 +2739,9 @@ static void message_done(int i, const char *final_text, bool row = false)
     if (emptied) {
         if (m.len || m.marker_prefix || m.inside_marker) {
             ESP_LOGI(TAG, "message %s emptied by its final: dropping %u streamed chars", m.id, (unsigned)m.len);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+            muse_review_drop(m.id);
+#endif
             forget_reply_text(i);
         }
         m.emptied = true;
@@ -2811,12 +2814,28 @@ static void message_done(int i, const char *final_text, bool row = false)
     ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)m.len);
 }
 
+#if CONFIG_MUSE_LATEST_REPLY
+/* Keep the streaming reply in the review copy, so Latest Reply fills live
+ * instead of the tiny caption under the avatar. Final text replaces it. */
+static void store_partial_reply(int i)
+{
+    msg_t &m = s_turn.msgs[i];
+    const char *text = s_turn.texts ? s_turn.texts + i * TEXT_MAX : m.tail;
+    if (text && text[0] && strcmp(m.id, "local-notice")) {
+        muse_review_store_partial(s_turn.review, m.id, text, m.len > strlen(text));
+    }
+}
+#endif
+
 /* A piece of message i's text, shown. */
 static void add_reply_text(int i, const char *text)
 {
     msg_t &m = s_turn.msgs[i];
     mark(M_TEXT);
     append_text(m, text);
+#if CONFIG_MUSE_LATEST_REPLY
+    store_partial_reply(i);
+#endif
     show_reply_start(m);   /* ignored once the speech starts */
 }
 
@@ -3186,6 +3205,7 @@ static void store_unowned_reply(cJSON *payload, cJSON *line)
     }
     char *owned = nullptr;
     const char *text = reply_text(payload, id, &owned);
+    if (!text) text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "text"));
     if (!text || !text[0]) {
         free(owned);
         return;
@@ -3220,6 +3240,7 @@ static void store_unowned_reply(cJSON *payload, cJSON *line)
     if (kept) muse_review_snapshot(kept, MUSE_REVIEW_CAP, &snapshot);
     if (!kept || !snapshot.available || strcmp(kept, text)) {
         muse_review_store_reply(muse_review_turn(), id, text, false);
+        ESP_LOGI(TAG, "latest reply kept from unowned chat reply %s (%u chars)", id, (unsigned)strlen(text));
     }
     free(kept);
     free(visible);
@@ -3254,6 +3275,21 @@ static void on_event(cJSON *line)
         int64_t &last = strcmp(event, "message.assistant") ? s_last_seq : s_last_row_seq;
         int64_t v = (int64_t)seq->valuedouble;
         if (v > 0 && v <= last) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+            /* Rows are upserts: a repeat at the same seq can be the first copy
+             * with display_text_ready/text, or an emptying. Keep review current
+             * even though the rest of the event is a replay. */
+            if (!strcmp(event, "message.assistant")) {
+                cJSON *dup = cJSON_GetObjectItem(line, "payload");
+                const char *dup_id = msg_id(dup, line);
+                char *dup_owned = nullptr;
+                const char *dup_text = dup_id && !cJSON_IsFalse(cJSON_GetObjectItem(dup, "display_text_ready"))
+                                           ? reply_text(dup, dup_id, &dup_owned) : nullptr;
+                if (dup_text && !dup_text[0]) muse_review_drop(dup_id);
+                free(dup_owned);
+                if (s_turn.phase != P_WAIT_REPLY) store_unowned_reply(dup, line);
+            }
+#endif
             return;
         }
         last = v > last ? v : last;
@@ -3321,7 +3357,12 @@ static void on_event(cJSON *line)
     }
     pending_retract(event, payload, line);
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
-    if (s_turn.phase != P_WAIT_REPLY && !strcmp(event, "message.assistant")) {
+    if (s_turn.phase != P_WAIT_REPLY &&
+        (!strcmp(event, "message.assistant") || !strcmp(event, "delta.message_done"))) {
+        /* App replies can finish as a done event whose transcript/text is the
+         * only final copy the subscription sends; the row may be not-ready,
+         * replayed at the same seq, or absent. Dedupe in store_unowned_reply
+         * makes storing both safe. */
         store_unowned_reply(payload, line);
     }
 #endif
@@ -3411,6 +3452,9 @@ static void on_message(const char *event, cJSON *payload, cJSON *line)
             mark(M_TEXT);
             /* Retain typed text too: a later widget may need its question. */
             append_text(m, text);
+#if CONFIG_MUSE_LATEST_REPLY
+            store_partial_reply(i);
+#endif
             m.console_bytes += strlen(text);
             muse_chat_console("text", text, "\"msg\":%d", i);
 #if CONFIG_MUSE_BOARD_WXM_WG1200
@@ -4992,7 +5036,9 @@ static void chat_task(void *arg)
         int64_t t = now_us();
         if (t - s_conn.last_rx_us > DEAD_US) {
             drop_connection("server went quiet");
-        } else if (s_turn.phase == P_IDLE && !call_busy() && !s_pending.active && !muse_options_waiting() && t - s_conn.last_use_us > IDLE_CLOSE_US) {
+        } else if (!CONFIG_MUSE_LATEST_REPLY && s_turn.phase == P_IDLE && !call_busy() && !s_pending.active && !muse_options_waiting() && t - s_conn.last_use_us > IDLE_CLOSE_US) {
+            /* Latest Reply boards keep the subscription: an app reply while
+             * idle is exactly what the page exists to show. */
             disconnect("idle");
             muse_chat_report(MUSE_CHAT_UNTESTED, "");
             s_auto_next_us = INT64_MAX;   /* the next turn connects */
