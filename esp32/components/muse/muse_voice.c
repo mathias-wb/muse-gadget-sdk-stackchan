@@ -437,12 +437,20 @@ static volatile bool s_app_playing;   /* the voice task plays an app's tone or s
 #endif
 #if CONFIG_MUSE_SOUND_PLAY
 static portMUX_TYPE s_clip_mux = portMUX_INITIALIZER_UNLOCKED;
-static int16_t *volatile s_clip;
-static size_t s_clip_n, s_clip_at;   /* its frames, and where it plays from (on after a reply stopped it) */
-static unsigned s_clip_owner;
-static muse_voice_clip_fence_t s_clip_fence;
-static uint32_t s_clip_token;
+/* Two waiting slots beside the clip playing: next (media.stream_file queues
+ * its following segment before the current one ends, so segment boundaries
+ * have no silence) and resume (a segment a reply stopped, which must play
+ * before next). Regular sound.play still queues only into an idle speaker. */
+typedef struct {
+    int16_t *pcm;
+    size_t n, at;   /* frames, and where it plays from (resume) */
+    unsigned owner;
+    muse_voice_clip_fence_t fence;
+    uint32_t token;
+} clip_slot_t;
+static clip_slot_t s_clip_next, s_clip_resume;
 static volatile bool s_clip_playing;
+static volatile uint32_t s_clip_segment;   /* increments as each clip/segment starts playing */
 static volatile float s_clip_progress = -1.0f;
 static volatile float s_stream_progress = -1.0f;   /* media.stream_file cumulative progress, -1 inactive */
 static volatile uint32_t s_sound_session;
@@ -452,21 +460,22 @@ static volatile uint32_t s_clip_mutes;   /* under s_clip_mux: mutes alone, so a 
 static const char CLIP_FOR_CLIENT_REPLY[] = "client reply";
 static const char CLIP_FOR_CALL[] = "a call asked for";   /* waits: one that starts drops it (run_call, muse_voice_clip_call_started) */
 static const char CLIP_FOR_MUSE_REPLY[] = "reply from Muse";
-#define clip_queued() (s_clip != NULL)
+#define clip_queued() (s_clip_next.pcm != NULL || s_clip_resume.pcm != NULL)
 /* A talk press, a mute or a call starting stops a sound for good: one waiting to go on after a reply too, not
  * only one playing. */
 static void clip_drop_muted(const char *why, bool mute)
 {
     taskENTER_CRITICAL(&s_clip_mux);
-    int16_t *clip = s_clip;
-    s_clip = NULL;
+    int16_t *next = s_clip_next.pcm, *resume = s_clip_resume.pcm;
+    s_clip_next.pcm = s_clip_resume.pcm = NULL;
     s_clip_drops++;   /* and one playing now doesn't go on after a reply */
     s_clip_mutes += mute;
     taskEXIT_CRITICAL(&s_clip_mux);
-    if (clip) {
+    if (next || resume) {
         ESP_LOGI(TAG, "sound.play: dropped for %s", why);
     }
-    free(clip);
+    free(next);
+    free(resume);
 }
 #define clip_drop(why) clip_drop_muted(why, false)
 #define clip_drop_for_press() clip_drop("a talk press")
@@ -508,6 +517,38 @@ bool muse_voice_sound_playing(void)
 #endif
 }
 
+bool muse_voice_sound_audible(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    /* Actual speaker output has begun: a queued clip or an open stream at
+     * progress 0 is not audible yet, so Latest Reply must not scroll to it. */
+    return s_clip_playing && s_clip_progress > 0.0f;
+#else
+    return false;
+#endif
+}
+
+uint32_t muse_voice_clip_segment(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    return s_clip_segment;
+#else
+    return 0;
+#endif
+}
+
+bool muse_voice_clip_queued(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    taskENTER_CRITICAL(&s_clip_mux);
+    bool queued = s_clip_next.pcm != NULL;
+    taskEXIT_CRITICAL(&s_clip_mux);
+    return queued;
+#else
+    return false;
+#endif
+}
+
 float muse_voice_sound_progress(void)
 {
 #if CONFIG_MUSE_SOUND_PLAY
@@ -539,7 +580,9 @@ float muse_voice_clip_progress(void)
 void muse_voice_set_stream_progress(float progress)
 {
 #if CONFIG_MUSE_SOUND_PLAY
-    if (progress >= 0.0f && s_stream_progress < 0.0f) s_sound_session++;
+    /* Session starts when audio is actually moving, not when the stream
+     * command lands or its first segment queues: auto-nav keys on it. */
+    if (progress > 0.0f && s_stream_progress <= 0.0f) s_sound_session++;
     s_stream_progress = progress;
 #else
     (void)progress;
@@ -3470,70 +3513,81 @@ static const char *clip_stop(unsigned owner, muse_voice_clip_fence_t fence, uint
 
 static void play_clip(void)
 {
-    taskENTER_CRITICAL(&s_clip_mux);
-    int16_t *pcm = s_clip;
-    size_t n = s_clip_n, from = s_clip_at;
-    unsigned owner = s_clip_owner;
-    muse_voice_clip_fence_t fence = s_clip_fence;
-    uint32_t token = s_clip_token;
-    s_clip = NULL;
-    if (pcm && !from && s_stream_progress < 0.0f) s_sound_session++;
-    s_clip_playing = pcm != NULL;
-    s_clip_progress = pcm && n ? (float)from / (float)n : -1.0f;
-    uint32_t drops = s_clip_drops;
-    taskEXIT_CRITICAL(&s_clip_mux);
-    if (!pcm) {
-        return;
-    }
-    bool woke = false;
-    const char *stop = NULL;
-    size_t played = from;
-    muse_wakeword_set_playback(true);
-    while (played < n && !(stop = clip_stop(owner, fence, token))) {
-        if (s_clip_drops != drops) {
-            stop = "stopped";   /* a press or mute while the last chunk played, even one undone since */
-            break;
+    for (;;) {
+        taskENTER_CRITICAL(&s_clip_mux);
+        clip_slot_t slot = s_clip_resume.pcm ? s_clip_resume : s_clip_next;
+        if (s_clip_resume.pcm) s_clip_resume.pcm = NULL;
+        else s_clip_next.pcm = NULL;
+        int16_t *pcm = slot.pcm;
+        size_t n = slot.n, from = slot.at;
+        unsigned owner = slot.owner;
+        muse_voice_clip_fence_t fence = slot.fence;
+        uint32_t token = slot.token;
+        if (pcm && !from && s_stream_progress < 0.0f) s_sound_session++;
+        if (pcm && !from) s_clip_segment++;   /* a resume is the same segment */
+        s_clip_playing = pcm != NULL;
+        s_clip_progress = pcm && n ? (float)from / (float)n : -1.0f;
+        uint32_t drops = s_clip_drops;
+        taskEXIT_CRITICAL(&s_clip_mux);
+        if (!pcm) {
+            return;
         }
-        if (!woke) {
-            /* A sound never plays unseen: it wakes a dark screen as a phone's volume change does, to whatever
-             * view is up (Muse's own, if it put one up), and the home shows a speaker in its top row while it
-             * plays (muse_voice_sound_playing; muse_voice_reply_holds_panel holds the screen lit meanwhile). */
-            muse_input_wake("a sound from Muse");
-            woke = true;
+        bool woke = false;
+        const char *stop = NULL;
+        size_t played = from;
+        muse_wakeword_set_playback(true);
+        while (played < n && !(stop = clip_stop(owner, fence, token))) {
+            if (s_clip_drops != drops) {
+                stop = "stopped";   /* a press or mute while the last chunk played, even one undone since */
+                break;
+            }
+            if (!woke) {
+                /* A sound never plays unseen: it wakes a dark screen as a phone's volume change does, to whatever
+                 * view is up (Muse's own, if it put one up), and the home shows a speaker in its top row while it
+                 * plays (muse_voice_sound_playing; muse_voice_reply_holds_panel holds the screen lit meanwhile). */
+                muse_input_wake("a sound from Muse");
+                woke = true;
+            }
+            size_t chunk = n - played < MUSE_AUDIO_CHUNK ? n - played : MUSE_AUDIO_CHUNK;
+            if (muse_audio_write(pcm + played, chunk) != ESP_OK) {
+                stop = "write failed";
+                break;
+            }
+            played += chunk;
+            s_clip_progress = n ? (float)played / (float)n : 1.0f;
         }
-        size_t chunk = n - played < MUSE_AUDIO_CHUNK ? n - played : MUSE_AUDIO_CHUNK;
-        if (muse_audio_write(pcm + played, chunk) != ESP_OK) {
-            stop = "write failed";
-            break;
+        if (played == n) {
+            muse_audio_write_end();
+        } else {
+            muse_audio_write_drop();   /* stopped: not even the chain's last 2 ms of it */
         }
-        played += chunk;
-        s_clip_progress = n ? (float)played / (float)n : 1.0f;
+        muse_wakeword_set_playback(false);
+        /* A reply goes first, and the sound goes on from here once it has played, unless it was stopped for good
+         * meanwhile. The remainder takes the resume slot, ahead of a stream's next segment. */
+        bool resume = played < n && (stop == CLIP_FOR_CLIENT_REPLY || stop == CLIP_FOR_MUSE_REPLY || stop == CLIP_FOR_CALL);
+        if (played) {
+            s_clip_settle = SETTLE_CHUNKS;   /* a press now, or in its last chunk: its pre-roll waits for this */
+        }
+        taskENTER_CRITICAL(&s_clip_mux);
+        if (resume && !s_clip_resume.pcm && s_clip_drops == drops && atomic_load(&s_notes_owner) == owner) {
+            s_clip_resume = slot;
+            s_clip_resume.at = played;
+            pcm = NULL;
+        }
+        s_clip_playing = false;
+        s_clip_progress = -1.0f;
+        /* A stream's next segment is already queued: play it in this same pass,
+         * with no voice-loop silence at the boundary. A reply or call waiting
+         * still goes first (the resume slot then holds this segment's tail). */
+        bool again = played == n && s_stream_progress >= 0.0f && s_clip_next.pcm &&
+                     !muse_chat_reply_waiting() && !clip_call_waits();
+        taskEXIT_CRITICAL(&s_clip_mux);
+        ESP_LOGI(TAG, "sound.play: played %.2f to %.2f of %.2f s%s%s%s", from / (double)MUSE_AUDIO_RATE,
+                 played / (double)MUSE_AUDIO_RATE, n / (double)MUSE_AUDIO_RATE, stop ? ", stopped: " : "",
+                 stop ? stop : "", pcm ? "" : " (goes on after it)");
+        free(pcm);
+        if (!again) return;
     }
-    if (played == n) {
-        muse_audio_write_end();
-    } else {
-        muse_audio_write_drop();   /* stopped: not even the chain's last 2 ms of it */
-    }
-    muse_wakeword_set_playback(false);
-    /* A reply goes first, and the sound goes on from here once it has played, unless it was stopped for good
-     * meanwhile. */
-    bool resume = played < n && (stop == CLIP_FOR_CLIENT_REPLY || stop == CLIP_FOR_MUSE_REPLY || stop == CLIP_FOR_CALL);
-    if (played) {
-        s_clip_settle = SETTLE_CHUNKS;   /* a press now, or in its last chunk: its pre-roll waits for this */
-    }
-    taskENTER_CRITICAL(&s_clip_mux);
-    if (resume && !s_clip && s_clip_drops == drops && atomic_load(&s_notes_owner) == owner) {
-        s_clip = pcm;
-        s_clip_at = played;
-        pcm = NULL;
-    }
-    s_clip_playing = false;
-    s_clip_progress = -1.0f;
-    taskEXIT_CRITICAL(&s_clip_mux);
-    ESP_LOGI(TAG, "sound.play: played %.2f to %.2f of %.2f s%s%s%s", from / (double)MUSE_AUDIO_RATE,
-             played / (double)MUSE_AUDIO_RATE, n / (double)MUSE_AUDIO_RATE, stop ? ", stopped: " : "",
-             stop ? stop : "", pcm ? "" : " (goes on after it)");
-    free(pcm);
 }
 #endif
 
@@ -4225,24 +4279,26 @@ void muse_voice_clip_mute_changed(void)
 bool muse_voice_clip_pending(void)
 {
     /* A clip waiting for a session that has ended never plays: it frees the slot now, not once the speaker is
-     * free (a client's reply may hold it long), so the next session's sound isn't refused meanwhile. */
-    taskENTER_CRITICAL(&s_clip_mux);
-    int16_t *waiting = s_clip_playing ? NULL : s_clip;
-    muse_voice_clip_fence_t fence = s_clip_fence;
-    uint32_t token = s_clip_token;
-    taskEXIT_CRITICAL(&s_clip_mux);
-    int16_t *stale = NULL;
-    if (waiting && !fence(token)) {   /* outside the lock: the fence may take its own */
+     * free (a client's reply may hold it long), so the next session's sound isn't refused meanwhile. Both
+     * waiting slots are checked while nothing plays. */
+    for (int i = 0; i < 2; i++) {
         taskENTER_CRITICAL(&s_clip_mux);
-        if (s_clip == waiting && !s_clip_playing && s_clip_fence == fence && s_clip_token == token) {
-            stale = s_clip;
-            s_clip = NULL;
+        clip_slot_t slot = i ? s_clip_next : s_clip_resume;
+        bool playing = s_clip_playing;
+        taskEXIT_CRITICAL(&s_clip_mux);
+        if (playing || !slot.pcm || slot.fence(slot.token)) continue;
+        int16_t *stale = NULL;
+        taskENTER_CRITICAL(&s_clip_mux);
+        clip_slot_t *held = i ? &s_clip_next : &s_clip_resume;
+        if (held->pcm == slot.pcm && !s_clip_playing && held->fence == slot.fence && held->token == slot.token) {
+            stale = held->pcm;
+            held->pcm = NULL;
         }
         taskEXIT_CRITICAL(&s_clip_mux);
+        free(stale);
     }
-    free(stale);
     taskENTER_CRITICAL(&s_clip_mux);
-    bool pending = s_clip || s_clip_playing;
+    bool pending = s_clip_next.pcm || s_clip_resume.pcm || s_clip_playing;
     taskEXIT_CRITICAL(&s_clip_mux);
     return pending;
 }
@@ -4255,8 +4311,8 @@ uint32_t muse_voice_clip_drops(void)
     return drops;
 }
 
-muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
-                                          muse_voice_clip_fence_t fence, uint32_t token)
+static muse_voice_clip_t request_clip(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
+                                      muse_voice_clip_fence_t fence, uint32_t token, bool allow_next)
 {
     if (!pcm || !frames || !fence || !muse_voice_clip_supported()) {
         return MUSE_VOICE_CLIP_UNSUPPORTED;
@@ -4279,13 +4335,11 @@ muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned 
         r = MUSE_VOICE_CLIP_STALE;
     } else if (s_clip_drops != drops) {
         r = MUSE_VOICE_CLIP_DROPPED;   /* stopped for good while it got ready: queued, it would play after that */
-    } else if (!s_clip && !s_clip_playing) {
-        s_clip_n = frames;
-        s_clip_at = 0;
-        s_clip_owner = owner;
-        s_clip_fence = fence;
-        s_clip_token = token;
-        s_clip = pcm;
+    } else if (!s_clip_next.pcm && (allow_next || (!s_clip_playing && !s_clip_resume.pcm))) {
+        /* allow_next (a stream segment) queues behind the clip playing, so the
+         * boundary has no silence; a regular sound still needs an idle speaker. */
+        s_clip_next = (clip_slot_t){ .pcm = pcm, .n = frames, .at = 0, .owner = owner,
+                                     .fence = fence, .token = token };
         r = MUSE_VOICE_CLIP_QUEUED;
     }
     taskEXIT_CRITICAL(&s_clip_mux);
@@ -4293,6 +4347,18 @@ muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned 
         muse_state_nudge();
     }
     return r;
+}
+
+muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
+                                          muse_voice_clip_fence_t fence, uint32_t token)
+{
+    return request_clip(pcm, frames, owner, drops, fence, token, false);
+}
+
+muse_voice_clip_t muse_voice_request_clip_next(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
+                                               muse_voice_clip_fence_t fence, uint32_t token)
+{
+    return request_clip(pcm, frames, owner, drops, fence, token, true);
 }
 #endif
 
@@ -4316,10 +4382,11 @@ void muse_voice_notes_forget(void)
     atomic_fetch_add(&s_notes_owner, 1);
 #if CONFIG_MUSE_SOUND_PLAY
     taskENTER_CRITICAL(&s_clip_mux);
-    int16_t *clip = s_clip;
-    s_clip = NULL;
+    int16_t *next = s_clip_next.pcm, *resume = s_clip_resume.pcm;
+    s_clip_next.pcm = s_clip_resume.pcm = NULL;
     taskEXIT_CRITICAL(&s_clip_mux);
-    free(clip);
+    free(next);
+    free(resume);
 #endif
     muse_state_nudge();   /* a resting voice task drops them now (held_due), not at its next look */
 }

@@ -5140,11 +5140,12 @@ static void frame_tick_body(void)
         s_last_mode = mode;
     }
 #if CONFIG_MUSE_LATEST_REPLY
-    /* Read along: retry every frame while speaking (final text may land
-     * before speech, guards may clear late) until this revision has been
-     * shown once; then swiping back is not fought. An idle/app final whose
-     * revision changes also auto-shows. Never steal Settings/status,
-     * options, menu/passcode, dashboard image, call, sleep or touch. */
+    /* Read along: scroll left only once this segment's audio is actually
+     * playing and its text is on the page, never when the stream command
+     * lands, text arrives, or a segment queues/prebuffers. Retry every frame
+     * until shown once; then swiping back is not fought for that segment.
+     * Never steal Settings/status, options, menu/passcode, dashboard image,
+     * call, sleep or touch. */
     {
         /* Keyed by revision + audio session, not chat turn alone: one
          * push-to-talk turn can carry several spoken segments (weather
@@ -5166,16 +5167,18 @@ static void frame_tick_body(void)
         }
         uint32_t session = muse_voice_sound_session();
         if (mode != MUSE_MODE_SPEAKING) speaking_armed = true;
-        /* An idle final in a turn already handled is the tail of that
-         * segment (or the next segment awaiting its audio): nav on its
-         * audio session, not on text landing. App-typed replies are a new
-         * turn, so they still nav on the idle final. */
-        bool idle_new = mode == MUSE_MODE_IDLE && snapshot.available && !snapshot.streaming &&
-                        snapshot.revision != seen_revision && snapshot.turn != handled_turn;
-        bool audio_new = snapshot.available && muse_voice_sound_playing() && session != handled_session;
+        /* No idle-final nav: app-typed text landing (or a stream command
+         * storing its text) scrolled left way before any sound. Nav when
+         * the segment is audible: a stream/sound.play clip past its first
+         * chunk with a new session, or native speech whose PCM cursor has
+         * moved. Each push-to-talk segment gets its own session/armed
+         * speaking transition, so each navs at its own audio start. */
+        bool audio_new = snapshot.available && muse_voice_sound_audible() && session != handled_session;
         bool speaking_new = snapshot.available && mode == MUSE_MODE_SPEAKING && speaking_armed &&
+                            muse_state_progress() > 0.001f &&
                             snapshot.revision != handled_revision;
-        bool want = idle_new || audio_new || speaking_new;
+        bool want = audio_new || speaking_new;
+        (void)seen_revision;
         lv_obj_t *active = s_tv ? lv_tileview_get_tile_active(s_tv) : NULL;
         if (want && s_tv && (active == s_face || active == muse_latest_reply_tile()) &&
             !muse_options_ui_open() && !muse_menu_is_open() && !muse_passcode_ui_covering() &&

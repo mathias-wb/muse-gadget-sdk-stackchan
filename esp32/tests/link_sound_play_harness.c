@@ -525,6 +525,9 @@ void muse_review_store(uint32_t turn, const char *text) {
     snprintf(g_review_text, sizeof(g_review_text), "%s", text);
 }
 float muse_voice_clip_progress(void) { return 0.5f; }   // mid-segment, whenever asked
+static uint32_t g_clip_segment;
+uint32_t muse_voice_clip_segment(void) { return g_clip_segment; }
+bool muse_voice_sound_audible(void);
 void muse_voice_set_stream_progress(float progress) {
     g_stream_progress = progress;
     g_stream_progress_calls++;
@@ -537,6 +540,7 @@ static int g_volume = 50;
 static unsigned g_owner = 5;
 static uint32_t g_drops;   // muse_voice_clip_drops(): each talk press, call starting or mute stops a sound for good
 static int16_t *g_clip;
+bool muse_voice_sound_audible(void) { return g_clip != NULL; }
 static size_t g_clip_frames;
 static int g_clip_requests;
 static muse_voice_clip_fence_t g_clip_fence;
@@ -580,6 +584,15 @@ bool muse_voice_clip_pending(void) {
     return pending;
 }
 
+bool muse_voice_clip_queued(void) {
+    if (g_stream_auto_finish && g_clip) {   // the segment played out
+        sound_test_free(g_clip);
+        g_clip = NULL;
+        g_clip_frames = 0;
+    }
+    return g_clip != NULL;
+}
+
 unsigned muse_voice_owner(void) {
     return g_owner;
 }
@@ -614,6 +627,13 @@ bool muse_settings_speaker_on(void) {
 
 int muse_settings_volume(void) {
     return g_volume;
+}
+
+muse_voice_clip_t muse_voice_request_clip_next(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
+                                               muse_voice_clip_fence_t fence, uint32_t token) {
+    muse_voice_clip_t r = muse_voice_request_clip(pcm, frames, owner, drops, fence, token);
+    if (r == MUSE_VOICE_CLIP_QUEUED) g_clip_segment++;   // fake: starts at once
+    return r;
 }
 
 // ---- Cases -------------------------------------------------------------------
@@ -675,6 +695,7 @@ static void reset(size_t file_len) {
     g_avatar_held = g_avatar_frame = 0;
     g_avatar_yields = g_avatar_drops = 0;
     g_stream_creates = g_stream_segments = g_stream_progress_calls = 0;
+    g_clip_segment = 0;
     g_review_text[0] = '\0';
     g_stream_progress = g_stream_progress_max = -1;
     g_stream_auto_finish = false;
@@ -1419,8 +1440,8 @@ static void test_media_stream_file_polls_and_queues_segments(void) {
     CHECK(cJSON_IsTrue(cJSON_GetObjectItem(g_result, "ok")), "stream ok: %s",
           cJSON_PrintUnformatted(g_result));
     CHECK(!strcmp(g_review_text, "hello from the stream"), "text stored: %s", g_review_text);
-    CHECK(g_stream_creates == 1 && g_stream_segments >= 3, "segments %d", g_stream_segments);
-    CHECK(g_clip_requests >= 3, "queued %d segments", g_clip_requests);
+    CHECK(g_stream_creates == 1 && g_stream_segments >= 2, "segments %d", g_stream_segments);
+    CHECK(g_clip_requests == 2, "queued %d segments (2 s prebuffer + tail)", g_clip_requests);
     CHECK(g_stream_progress_max == 1.0f && g_stream_progress == -1, "progress %f then %f",
           g_stream_progress_max, g_stream_progress);
     CHECK(!live_allocs(), "%d buffers leaked", live_allocs());

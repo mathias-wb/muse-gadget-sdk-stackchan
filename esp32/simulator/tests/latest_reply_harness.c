@@ -334,10 +334,17 @@ int main(int argc, char **argv)
     muse_review_store(muse_review_turn(), "Read along with me now please");
     frame_tick(NULL);
     advance_reply(420);
-    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* text landing alone never navs */
     assert(lv_obj_has_flag(s_new, LV_OBJ_FLAG_HIDDEN));
     assert(lv_label_get_text(s_label)[0] == '\0');   /* app text waits for its MP3 */
+    sim_services_set_sound_progress(0.0f);   /* queued/prebuffering: still not audible */
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);
     sim_services_set_sound_progress(0.25f);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* nav at audible audio */
     muse_latest_reply_tick();
     assert(strlen(lv_label_get_text(s_label)) > 0);
     assert(strlen(lv_label_get_text(s_label)) < strlen("Read along with me now please"));
@@ -434,11 +441,15 @@ int main(int argc, char **argv)
     advance_reply(420);
     assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* no nav before audio */
     muse_review_store_reply(ptt_turn, "msg-wx", "Weather segment one is sunny", false);
-    sim_services_set_sound_progress(0.0f);   /* media.stream_file session 1 */
+    sim_services_set_sound_progress(0.0f);   /* stream prebuffering/queued, not audible */
     frame_tick(NULL);
     advance_reply(420);
-    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* auto-nav segment 1 */
-    assert(lv_label_get_text(s_label)[0] == '\0');         /* blank at audio start */
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* no early scroll */
+    assert(lv_label_get_text(s_label)[0] == '\0');         /* blank before audio */
+    sim_services_set_sound_progress(0.05f);   /* first chunk audible */
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* auto-nav segment 1 at audio */
     sim_services_set_sound_progress(0.5f);
     muse_latest_reply_tick();
     assert(strlen(lv_label_get_text(s_label)) > 0);
@@ -464,11 +475,15 @@ int main(int argc, char **argv)
     advance_reply(5000);
     muse_latest_reply_tick();
     assert(!strstr(lv_label_get_text(s_label), "Segment two"));   /* grace restarted */
-    sim_services_set_sound_progress(0.0f);   /* session 2, same turn */
+    sim_services_set_sound_progress(0.0f);   /* segment 2 prebuffering, same turn */
     frame_tick(NULL);
     advance_reply(420);
-    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* auto-nav segment 2 */
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* no nav before its audio */
     assert(!strstr(lv_label_get_text(s_label), "Segment two"));
+    sim_services_set_sound_progress(0.05f);   /* segment 2 audible */
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* auto-nav segment 2 at audio */
     sim_services_set_sound_progress(0.5f);
     muse_latest_reply_tick();
     assert(strstr(lv_label_get_text(s_label), "Segment") || strlen(lv_label_get_text(s_label)) > strlen("Weather segment one is sunny"));
@@ -484,8 +499,16 @@ int main(int argc, char **argv)
     muse_review_store(muse_review_turn(), "Typed app reply arrives now");
     frame_tick(NULL);
     advance_reply(420);
-    assert(lv_tileview_get_tile_active(s_tv) == s_tile);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* idle final alone: no nav */
     assert(lv_label_get_text(s_label)[0] == '\0');
+    sim_services_set_sound_progress(0.0f);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_face);   /* queued: no nav */
+    sim_services_set_sound_progress(0.5f);
+    frame_tick(NULL);
+    advance_reply(420);
+    assert(lv_tileview_get_tile_active(s_tv) == s_tile);   /* audible: nav */
     sim_services_set_sound_progress(1.0f);
     muse_latest_reply_tick();
     assert(!strcmp(lv_label_get_text(s_label), "Typed app reply arrives now"));

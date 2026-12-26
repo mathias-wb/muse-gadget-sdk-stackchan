@@ -125,8 +125,10 @@ work.
 A spoken reply doesn't have to wait for synthesis to finish. The VM-side tool
 [`tools/muse/speak_stream.py`](../tools/muse/speak_stream.py) streams `tts` output into a growing MP3 in the
 workspace, and the gadget's `media.stream_file` command Range-polls that file and starts playing the prefix
-while the rest is still being synthesized. The Latest Reply text is revealed in step with playback progress,
-so the words appear as they are spoken rather than all at once up front.
+while the rest is still being synthesized. Playback prebuffers about 2 seconds, then queues 2-second segments
+ahead of the speaker so boundaries don't chop. Latest Reply scrolls left only once audio is actually playing,
+and its text is revealed in step with playback progress, so the words appear as they are spoken rather than
+all at once up front.
 
 The sequence on the VM side:
 

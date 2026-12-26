@@ -59,6 +59,15 @@ void muse_voice_set_duplex_gate(bool on);
 bool muse_voice_reply_holds_panel(void);
 /* Muse's own sound (sound.play) plays now: the home's top row shows a speaker while it does. Any task. */
 bool muse_voice_sound_playing(void);
+/* Actual speaker output has begun (first chunk written), unlike a queued clip
+ * or an open media.stream_file stream still prebuffering at progress 0.
+ * Latest Reply auto-nav gates on this. Any task. */
+bool muse_voice_sound_audible(void);
+/* Monotonic count of clips/stream segments started; the stream worker syncs
+ * its cumulative reveal progress to segment transitions with it. Any task. */
+uint32_t muse_voice_clip_segment(void);
+/* A clip waits in the next slot (behind the one playing, for a stream). Any task. */
+bool muse_voice_clip_queued(void);
 /* sound.play clip playback progress 0..1, or -1 when no clip is playing. Any task.
  * While a media.stream_file stream is active this is its cumulative progress
  * across segments (0 before the first audio), so Latest Reply reveal follows
@@ -69,7 +78,8 @@ float muse_voice_sound_progress(void);
  * reset reveal per spoken reply even within one chat turn. Any task. */
 uint32_t muse_voice_sound_session(void);
 /* media.stream_file (main/sound_play.c) reports its cumulative progress here:
- * 0..1 while active, -1 when it ends. Any task. */
+ * 0 while prebuffering/queued, then 0..1 as audio plays, -1 when it ends.
+ * The sound session increments only once progress moves past 0. Any task. */
 void muse_voice_set_stream_progress(float progress);
 /* Raw sound.play clip progress, ignoring any stream overlay (the stream
  * worker uses it to build the cumulative progress). Any task. */
@@ -183,6 +193,11 @@ typedef enum {
  * holds it lit until it ends, with the home's sound icon up (muse_voice_sound_playing). */
 muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
                                           muse_voice_clip_fence_t fence, uint32_t token);
+/* As muse_voice_request_clip, but queues behind the clip playing (the next
+ * slot) instead of refusing busy: media.stream_file's following segment, so
+ * segment boundaries have no silence. Busy only when the next slot is taken. */
+muse_voice_clip_t muse_voice_request_clip_next(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
+                                               muse_voice_clip_fence_t fence, uint32_t token);
 #endif
 
 /*
