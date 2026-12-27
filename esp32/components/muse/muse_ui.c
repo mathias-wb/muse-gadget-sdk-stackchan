@@ -201,8 +201,18 @@ static bool s_swipe_enabled = true;
 static bool s_touch_talk_down;
 static volatile bool s_volume_swiping;   /* input task: suppress screen-hold PTT */
 static muse_volume_swipe_t s_volume_swipe;
+/* Stack-Chan's split front screen: a vertical drag from the left half is
+ * volume, from the right half brightness (muse_volume_swipe.h). Other
+ * boards keep the whole-face volume swipe. */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+#define SWIPE_SPLIT 1
+#else
+#define SWIPE_SPLIT 0
+#endif
+static bool s_swipe_brightness;   /* this drag adjusts brightness, not volume */
+static bool s_swipe_speaker_live; /* the speaker switch the drag wants; persisted only on release */
 static lv_obj_t *s_volume_hint;
-static lv_obj_t *s_volume_percent, *s_volume_bar;
+static lv_obj_t *s_volume_label, *s_volume_percent, *s_volume_bar;
 #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
 static bool s_note_listening;   /* a toggled note is recording: keep its face up */
 #endif
@@ -2617,11 +2627,14 @@ static void apply_text_size(void)
 #endif
 
 /* Only the face background and avatar register this callback. Buttons, reply
- * paging, Settings, images and the wake cover keep their own touch handling. */
+ * paging, Settings (its sliders win there), the Latest Reply page, the
+ * option picker, images and the wake cover keep their own touch handling:
+ * the split swipe lives on the face alone, and a horizontal-dominant drag
+ * is rejected whole, so page swipes and taps are untouched. */
 static bool volume_swipe_allowed(void)
 {
     if (!muse_board->audio_init || !s_face_active || !s_swipe_enabled ||
-        s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() ||
+        s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() || muse_options_ui_open() ||
         s_image_dsc.data || !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) ||
         !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN) ||
         (s_tv && lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(s_face))) return false;
@@ -2647,24 +2660,69 @@ static void volume_hint_faded(lv_anim_t *animation)
     lv_obj_add_flag(animation->var, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void show_volume_hint(int volume)
+/* The overlay, as the Settings sliders read: a label, the value in percent
+ * and a bar over the value's range. On Stack-Chan it sits over the half
+ * being dragged; elsewhere volume's hint keeps its place right of centre. */
+static void show_swipe_hint(bool brightness, int value)
 {
     /* A fresh drag immediately restores the indicator, even midway through
      * the previous drag's fade. Children inherit the panel's opacity. */
     lv_anim_delete(s_volume_hint, volume_hint_opacity);
     lv_obj_set_style_opa(s_volume_hint, LV_OPA_COVER, 0);
-    lv_label_set_text_fmt(s_volume_percent, "%d%%", volume);
-    lv_bar_set_value(s_volume_bar, volume, LV_ANIM_OFF);
+    if (s_volume_label) {
+        static bool label_brightness, label_set;
+        if (!label_set || label_brightness != brightness) {
+            label_set = true;
+            label_brightness = brightness;
+            lv_label_set_text(s_volume_label, brightness ? "Brightness" : "Volume");
+        }
+    }
+    lv_obj_align(s_volume_hint, LV_ALIGN_CENTER,
+                 SWIPE_SPLIT && !brightness ? -s_w / 4 : s_w / 4, 0);
+    lv_label_set_text_fmt(s_volume_percent, "%d%%", value);
+    lv_bar_set_range(s_volume_bar, brightness ? muse_settings_brightness_min() : 0, 100);
+    lv_bar_set_value(s_volume_bar, value, LV_ANIM_OFF);
     lv_obj_remove_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void finish_volume_swipe(void)
+static void show_volume_hint(int volume)
+{
+    show_swipe_hint(false, volume);
+}
+
+/* commit: the finger lifted, so the previewed value is saved once (never
+ * flash on every touch sample), as the Settings sliders save on release.
+ * A lost drag (press lost, or the face taken from under it) saves nothing
+ * and puts the preview back, as a lost slider drag does. */
+static void finish_volume_swipe(bool commit)
 {
     if (s_volume_swiping) {
-        /* Preview uses the codec only; persist once, rather than writing flash
-         * on every touch sample. Reaching zero mutes separately below. */
-        if (s_volume_swipe.value != muse_settings_volume()) {
-            muse_settings_set_volume(s_volume_swipe.value);
+        if (s_swipe_brightness) {
+            if (commit && s_volume_swipe.value != muse_settings_brightness()) {
+                muse_settings_set_brightness(s_volume_swipe.value);
+            }
+            muse_ui_preview_brightness(-1);   /* the saved level (or the old one) applies */
+        } else if (commit) {
+            bool changed = s_volume_swipe.value != muse_settings_volume();
+            if (changed) {
+                muse_settings_set_volume(s_volume_swipe.value);
+            }
+            /* The speaker switch the drag previewed, persisted once here
+             * rather than on every sample that crossed zero. */
+            if (muse_settings_speaker_on() != s_swipe_speaker_live) {
+                muse_settings_set_speaker_on(s_swipe_speaker_live);
+            }
+            /* As the volume slider's release, on Stack-Chan only: other
+             * boards' swipe never chirped, and an unchanged value is no
+             * change to announce. */
+            if (SWIPE_SPLIT && changed) {
+                muse_voice_request_chirp();
+            }
+        } else {
+            muse_audio_set_volume(muse_settings_volume());
+            /* Nothing was persisted, so the icon goes back to the switch
+             * as it stands (an outside change during the drag stands). */
+            if (s_speaker) show_speaker(muse_settings_speaker_on());
         }
         lv_anim_t fade;
         lv_anim_init(&fade);
@@ -2720,15 +2778,26 @@ static void on_volume_swipe(lv_event_t *e)
     switch (code) {
     case LV_EVENT_PRESSED:
         s_volume_swipe = (muse_volume_swipe_t){0};
+        s_swipe_brightness = false;
         if (volume_swipe_allowed()) {
             lv_indev_get_point(lv_indev_active(), &point);
-            muse_volume_swipe_begin(&s_volume_swipe, point.x, point.y, s_h, muse_settings_volume());
+            s_swipe_speaker_live = muse_settings_speaker_on();
+            /* The side the finger went down on decides, for the whole drag:
+             * left volume, right brightness, each over its slider's range. */
+            s_swipe_brightness = SWIPE_SPLIT && muse_swipe_side(point.x, s_w) == MUSE_SWIPE_RIGHT;
+            if (s_swipe_brightness) {
+                muse_volume_swipe_begin_range(&s_volume_swipe, point.x, point.y, s_h,
+                                              muse_settings_brightness_min(), 100,
+                                              muse_settings_brightness());
+            } else {
+                muse_volume_swipe_begin(&s_volume_swipe, point.x, point.y, s_h, muse_settings_volume());
+            }
         }
         break;
     case LV_EVENT_PRESSING:
         if (!s_volume_swipe.tracking) break;
         if (!volume_swipe_allowed()) {
-            finish_volume_swipe();
+            finish_volume_swipe(false);   /* the face went from under it: saves nothing */
             break;
         }
         lv_indev_get_point(lv_indev_active(), &point);
@@ -2736,15 +2805,24 @@ static void on_volume_swipe(lv_event_t *e)
         if (muse_volume_swipe_move(&s_volume_swipe, point.x, point.y)) {
             s_volume_swiping = true;
             update_tileview_swipe();
-            if (old_value != s_volume_swipe.value) muse_audio_set_volume(s_volume_swipe.value);
-            bool speaker_on = muse_settings_speaker_on();
-            if ((s_volume_swipe.value == 0 && speaker_on) ||
-                (s_volume_swipe.value > old_value && !speaker_on)) {
-                speaker_on = s_volume_swipe.value > 0;
-                muse_settings_set_speaker_on(speaker_on);
-                if (s_speaker) show_speaker(speaker_on);
+            if (s_swipe_brightness) {
+                /* Previewed live, as the Brightness slider previews; saved
+                 * on release. The floor is the slider's, so the screen
+                 * never goes black under the finger. */
+                if (old_value != s_volume_swipe.value) {
+                    muse_ui_preview_brightness(s_volume_swipe.value);
+                }
+            } else {
+                if (old_value != s_volume_swipe.value) muse_audio_set_volume(s_volume_swipe.value);
+                /* Zero mutes, rising from it unmutes: previewed in the
+                 * icon now, persisted on release (finish_volume_swipe). */
+                if ((s_volume_swipe.value == 0 && s_swipe_speaker_live) ||
+                    (s_volume_swipe.value > old_value && !s_swipe_speaker_live)) {
+                    s_swipe_speaker_live = s_volume_swipe.value > 0;
+                    if (s_speaker) show_speaker(s_swipe_speaker_live);
+                }
             }
-            show_volume_hint(s_volume_swipe.value);
+            show_swipe_hint(s_swipe_brightness, s_volume_swipe.value);
         }
         break;
     case LV_EVENT_LONG_PRESSED:
@@ -2752,8 +2830,13 @@ static void on_volume_swipe(lv_event_t *e)
         if (!s_volume_swipe.claimed) s_volume_swipe.tracking = false;
         break;
     case LV_EVENT_RELEASED:
+        /* Commit only if the face is still the swipe's: a release that
+         * arrives after a menu, picker or page took the screen (with no
+         * pressing sample to notice) saves nothing, as a lost drag. */
+        finish_volume_swipe(volume_swipe_allowed());
+        break;
     case LV_EVENT_PRESS_LOST:
-        finish_volume_swipe();
+        finish_volume_swipe(false);   /* as a lost slider drag: nothing saved */
         break;
     default:
         break;
@@ -3657,8 +3740,9 @@ static void build_volume_hint(void)
     const lv_font_t *font = font_pick(&lv_font_montserrat_20, FONT_COMPACT);
     s_volume_hint = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_volume_hint);
-    lv_obj_set_size(s_volume_hint, s_small ? 48 : 64,
-                    bar_height + lv_font_get_line_height(font) + pad * 3);
+    /* Wider on Stack-Chan, where the label ("Brightness") has to fit. */
+    lv_obj_set_size(s_volume_hint, SWIPE_SPLIT ? 88 : s_small ? 48 : 64,
+                    bar_height + lv_font_get_line_height(font) * (SWIPE_SPLIT ? 2 : 1) + pad * 3);
     muse_theme_set_style_bg_color(s_volume_hint, lv_color_hex(0x201a35), 0);
     lv_obj_set_style_bg_opa(s_volume_hint, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_volume_hint, pad, 0);
@@ -3666,8 +3750,14 @@ static void build_volume_hint(void)
     lv_obj_align(s_volume_hint, LV_ALIGN_CENTER, s_w / 4, 0);
     lv_obj_remove_flag(s_volume_hint, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
+    if (SWIPE_SPLIT) {
+        s_volume_label = make_label(s_volume_hint, FONT_COMPACT, COLOR_LIT);
+        lv_obj_align(s_volume_label, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_remove_flag(s_volume_label, LV_OBJ_FLAG_CLICKABLE);
+    }
     s_volume_percent = make_label(s_volume_hint, font, COLOR_LIT);
-    lv_obj_align(s_volume_percent, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_align(s_volume_percent, LV_ALIGN_TOP_MID, 0,
+                 SWIPE_SPLIT ? lv_font_get_line_height(FONT_COMPACT) : 0);
     lv_obj_remove_flag(s_volume_percent, LV_OBJ_FLAG_CLICKABLE);
     s_volume_bar = lv_bar_create(s_volume_hint);
     lv_obj_set_size(s_volume_bar, s_small ? 12 : 20, bar_height);
@@ -4377,7 +4467,11 @@ static void update_chrome(float now)
     ask_hidden();
 #endif
 
-    bool speaker = muse_settings_speaker_on();   /* also set from settings, the phone and serial */
+    /* Also set from settings, the phone and serial; while a volume swipe
+     * is claimed, its previewed switch stands instead, so this tick
+     * doesn't revert the icon mid-drag (persisted on release). */
+    bool speaker = s_volume_swiping && !s_swipe_brightness ? s_swipe_speaker_live
+                                                            : muse_settings_speaker_on();
     if (s_speaker && (int)speaker != s_shown_speaker) {
         show_speaker(speaker);
     }
