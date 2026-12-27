@@ -5047,7 +5047,7 @@ static cJSON *stackchan_result(cJSON **payload) {
     return result;
 }
 
-// stackchan.look, stackchan.gesture and stackchan.lights
+// stackchan.look, stackchan.gesture, stackchan.celebrate and stackchan.lights
 // (boards/stackchan_commands.h): queued for the motion task, so none waits
 // for the head. NULL: not one of them.
 static cJSON *stackchan_command(const char *command, cJSON *params) {
@@ -5116,6 +5116,22 @@ static cJSON *stackchan_command(const char *command, cJSON *params) {
             return command_error("out_of_memory", "failed to build the result");
         }
         esp_err_t err = stackchan_move(gestures[g].kind, 0, 0, 0, 0, count, &r, &why);
+        if (err != ESP_OK) {
+            cJSON_Delete(result);
+            return stackchan_refused(err, why);
+        }
+    } else if (strcmp(command, "stackchan.celebrate") == 0) {
+        int count;
+        if (!stackchan_int(params, "count", 1, 5, 3, &count)) {
+            return command_error("invalid_params", "count is 1 to 5, whole");
+        }
+        if (!(result = stackchan_result(&payload)) || !cJSON_AddNumberToObject(payload, "count", count)
+            || !cJSON_AddNumberToObject(payload, "starts_in_ms", 0)
+            || !cJSON_AddNumberToObject(payload, "duration_ms", 0)) {
+            cJSON_Delete(result);
+            return command_error("out_of_memory", "failed to build the result");
+        }
+        esp_err_t err = stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, count, &r, &why);
         if (err != ESP_OK) {
             cJSON_Delete(result);
             return stackchan_refused(err, why);

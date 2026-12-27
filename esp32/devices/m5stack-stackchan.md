@@ -177,7 +177,7 @@ wake itself, so a false trigger uploads until the call idle limit.
 
 ### 5. Muse control of the head and LEDs
 
-The gadget registers three commands with Muse (`CONFIG_MUSE_STACKCHAN_COMMANDS`, on by default; not beside the
+The gadget registers four commands with Muse (`CONFIG_MUSE_STACKCHAN_COMMANDS`, on by default; not beside the
 opt-in WebAssembly apps, which with them would pass link.register's 8 KB). The motion task plays them, so they keep
 the servos' window, the pitch stall protection and the power guards, and the head goes back to its own patterns
 afterwards.
@@ -186,6 +186,7 @@ afterwards.
 |---|---|---|
 | `stackchan.look` | `yaw` -80 to 80, `pitch` -15 to 55, `hold_s` 0-60 (5), `move_ms` 200-3000 (700) | Eases the head to the pose, holds it, then blends back over 0.6 s |
 | `stackchan.gesture` | `name` nod, shake or look_around; `count` 1-5 (2, look_around 1) | Nod about 12 degrees down, shake about 20 degrees each way, look around about 45 degrees each way |
+| `stackchan.celebrate` | `count` 1-5 (3) | A celebration: the head sways and bounces while a smooth rainbow travels across the 12 LEDs, each its own colour, fading in and out; 1.2 s a repeat |
 | `stackchan.lights` | `r`, `g`, `b` 0-255; `hold_s` 0-600 (10, 0 ends it) | The 12 LEDs in one colour, at most 168 of 255, then the status colours again |
 
 Numbers are whole. Degrees are from the resting pose: negative yaw turns to Stack-Chan's own left, positive pitch
@@ -197,7 +198,11 @@ after it waits it out. A gesture plays around the pose it starts from, with room
 ends there. Moves keep to the limits a pitch stall has set, too: after a stall the next move sets out from where the
 limit stopped the head. With torque off a move starts from where the servos say the head is (a servo that hasn't
 answered after five tries: from its last goal). A dim colour shows at least the LEDs' dimmest step.
-`stackchan.look` takes `{}` for every default; without params it's refused.
+`stackchan.look` takes `{}` for every default; without params it's refused. A celebration queues like a gesture
+(the rainbow runs only while its dance does, never while it waits), and the rainbow gives way to an explicit
+`stackchan.lights` colour, a wake's acknowledgement or curious wave and the error pattern, resuming after them;
+when it ends the status colours (idle's dark) come back. In quiet hours a celebration is refused, like every
+head move: no dance, and no rainbow either, rather than a dim one.
 
 A refused command answers `ok: false` with the reason as its error (for example "busy: four moves are waiting
 already" or "Stack-Chan is listening"). A dark screen wakes for a move or a colour (not for a colour's `hold_s` 0),

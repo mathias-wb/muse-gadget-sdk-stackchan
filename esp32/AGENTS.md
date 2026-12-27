@@ -4374,7 +4374,10 @@ Where the ESP32 firmware adds to or departs from the common gadget behavior:
   injected and lost writes taking their timeouts.
 - **Stack-Chan's Muse moves and light** (`CONFIG_MUSE_STACKCHAN_COMMANDS`,
   not beside the apps; `boards/stackchan_commands.h`,
-  `boards/stackchan_moves.c`): `stackchan.look`, `stackchan.gesture` and
+  `boards/stackchan_moves.c`): `stackchan.look`, `stackchan.gesture`,
+  `stackchan.celebrate` (a dance move whose rainbow the motion task draws
+  per LED while it runs, giving way to an explicit colour, a wake and the
+  error pattern; refused in quiet hours like every head move) and
   `stackchan.lights` queue plans under a spinlock and answer at once (a move
   with `starts_in_ms` and `duration_ms`, estimates); the reply is built
   before the plan is queued. The motion task stays the servos' and LEDs'

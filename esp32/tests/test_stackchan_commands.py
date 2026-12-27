@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""stackchan.look, stackchan.gesture and stackchan.lights as main/app.c takes
+"""stackchan.look, stackchan.gesture, stackchan.celebrate and stackchan.lights as main/app.c takes
 them (stackchan_command), against a fake board: defaults, whole numbers in
 range, missing and malformed parameters, the board's refusals and what each
 reply carries."""
@@ -192,6 +192,19 @@ class StackChanCommandsTest(unittest.TestCase):
             with self.subTest(params=params):
                 self.assertRefused("stackchan.gesture", params, "invalid_params")
 
+    def test_a_celebration_takes_its_count(self):
+        reply, asked = self.one("stackchan.celebrate", {})
+        self.assertEqual(asked, "move 4 0 0 0 0 3")   # STACKCHAN_CELEBRATE, three repeats by default
+        self.assertEqual(reply, {"ok": True, "payload": {"count": 3, "starts_in_ms": 1234, "duration_ms": 700}})
+        reply, asked = self.one("stackchan.celebrate", {"count": 5})
+        self.assertEqual(asked, "move 4 0 0 0 0 5")
+        self.assertEqual(reply["payload"]["count"], 5)
+        reply, asked = self.one("stackchan.celebrate", None)   # no params: every default, as a gesture's count
+        self.assertEqual(asked, "move 4 0 0 0 0 3")
+        for params in ({"count": 0}, {"count": 6}, {"count": 1.5}, {"count": "3"}):
+            with self.subTest(params=params):
+                self.assertRefused("stackchan.celebrate", params, "invalid_params")
+
     def test_lights_take_a_whole_colour_and_a_hold(self):
         reply, asked = self.one("stackchan.lights", {"r": 255, "g": 0, "b": 64})
         self.assertEqual(asked, "lights 255 0 64 10000")
@@ -209,6 +222,7 @@ class StackChanCommandsTest(unittest.TestCase):
     def test_the_boards_refusals_carry_its_reason(self):
         for err, code in ((ESP_ERR_INVALID_STATE, "unavailable"), (ESP_ERR_NO_MEM, "busy"), (ESP_FAIL, "failed")):
             for command, params in (("stackchan.look", {}), ("stackchan.gesture", {"name": "nod"}),
+                                    ("stackchan.celebrate", {}),
                                     ("stackchan.lights", {"r": 1, "g": 2, "b": 3})):
                 with self.subTest(command=command, code=code):
                     reply = self.assertRefused(command, params, code, err)
