@@ -225,7 +225,11 @@ short first piece, so one long segment does not wait for the whole passage. Play
 0.25-second first phrase when TTS arrival proves at least 1.25x realtime headroom, else 0.5 seconds, then
 0.5-second segments queued ahead of the
 speaker, growing back to 2 seconds after any underrun so boundaries don't chop. Serial logs timestamp
-command received, first byte, first segment queued and audible start relative to the command. Latest Reply scrolls left only once audio is actually playing,
+command received, first byte, first segment queued and audible start relative to the command. When a
+stream segment queues while the voice task is still waiting for a native reply that has not started
+speaking, the native wait ends and the stream takes the speaker at once; the native turn is cancelled
+so its late audio cannot repeat the reply. Without this, a push-to-talk reply's streamed segment sat
+queued and silent until native synthesis finished. Latest Reply scrolls left only once audio is actually playing,
 and its text is revealed in step with playback progress, so the words appear as they are spoken rather than
 all at once up front.
 

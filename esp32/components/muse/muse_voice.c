@@ -567,6 +567,25 @@ bool muse_voice_clip_queued(void)
 #endif
 }
 
+/* The queue sequence of a media.stream_file spoken reply waiting to play,
+ * or 0. Generic sound.play clips do not count: they must not cut a native
+ * reply short. The sequence lets a native reply ignore a stream that was
+ * already queued before its turn began. */
+static uint32_t stream_reply_queued_seq(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    taskENTER_CRITICAL(&s_clip_mux);
+    uint32_t seq = 0;
+    if (s_clip_next.pcm && s_clip_next.voice_reply) seq = s_clip_next.seq;
+    if (s_clip_resume.pcm && s_clip_resume.voice_reply && s_clip_resume.seq > seq)
+        seq = s_clip_resume.seq;
+    taskEXIT_CRITICAL(&s_clip_mux);
+    return seq;
+#else
+    return 0;
+#endif
+}
+
 float muse_voice_sound_progress(void)
 {
 #if CONFIG_MUSE_SOUND_PLAY
@@ -1547,6 +1566,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
     float progress = 0;
     int64_t t0 = esp_timer_get_time();
     int64_t last_audio_us = t0;
+    uint32_t stream_baseline = stream_reply_queued_seq();
     *delivered = false;
     for (;;) {
         muse_state_poke();   /* an active turn is activity: no auto-sleep mid-reply (#286) */
@@ -1631,6 +1651,26 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
             return true;
         }
 #endif
+        if (!speaking && *delivered && stream_reply_queued_seq() > stream_baseline) {
+            /* Muse has already sent this reply as a media.stream_file stream
+             * and its first segment is queued. Waiting here for the native
+             * reply's audio (or its DONE) would hold that segment silent for
+             * as long as native synthesis takes, which is exactly the delay
+             * streaming exists to remove. Hand the speaker to the stream and
+             * cancel the native turn so its late audio cannot repeat the
+             * reply afterwards. Only once the note is delivered, so an
+             * unrelated stream cannot make a caller drop an unsent note.
+             * Once native speech has started it keeps the
+             * speaker, so a stream arriving late cannot restart the reply. */
+            ESP_LOGI(TAG, "streamed reply queued after %.2fs: native reply wait ends",
+                     (esp_timer_get_time() - t0) / 1e6);
+            atomic_store(&s_reply_waiting, false);
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            muse_wakeword_set_playback(false);
+            muse_chat_turn_cancel();
+            return false;
+        }
         size_t n = muse_chat_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
         if (n) {
             atomic_store(&s_reply_waiting, false);

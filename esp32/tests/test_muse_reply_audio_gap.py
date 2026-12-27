@@ -54,6 +54,7 @@ static atomic_bool s_reply_waiting;
 static bool s_fail_caption, s_fail_away;
 static bool muse_voice_reply_waiting(void) { return atomic_load(&s_reply_waiting); }
 static int step, scenario, captions, silence_writes;
+static uint32_t stream_reply_queued_seq(void) { return scenario==4 && step>=1 ? 2 : 1; }
 static bool emptied;          /* scenario 3: the reply taken back while it's being said */
 static char last_caption[64];
 static int64_t now;
@@ -81,6 +82,7 @@ static bool got_event(int event) {
 void muse_chat_turn_cancel(void) {}
 muse_chat_ev_t muse_chat_turn_event(char *text,size_t cap) {
     (void)cap; text[0]=0;
+    if (scenario==4 && step==0) { step=1; return MUSE_CHAT_EV_SENT; }
     if (step==3 && scenario==2) return MUSE_CHAT_EV_ERROR;
     if (step==2 && scenario==3 && !emptied) { emptied=true; return MUSE_CHAT_EV_REPLY; }
     if (step==5) { step++; return MUSE_CHAT_EV_DONE; }
@@ -89,6 +91,7 @@ muse_chat_ev_t muse_chat_turn_event(char *text,size_t cap) {
 size_t muse_chat_turn_read(int16_t *buf,size_t frames,int wait_ms) {
     (void)wait_ms;
     assert(step<7);
+    if (scenario==4) { step++; return 0; }
     if (step==1) {
         assert(mode==MUSE_MODE_SPEAKING && !atomic_load(&s_reply_waiting));
         now+=100000; /* a brief underflow must not flicker the avatar */
@@ -109,8 +112,10 @@ size_t muse_chat_turn_read(int16_t *buf,size_t frames,int wait_ms) {
     }
     return 0;
 }
+static bool muse_settings_voice_replies_muted(void) { return false; }
 static float muse_audio_level(const int16_t *buf,size_t n) { (void)buf; (void)n; return 0; }
-static void muse_audio_write_end(void) {}   /* the speech chain's tail */
+static void muse_audio_write_voice_end(void) {}   /* the speech chain's tail */
+static void muse_audio_write_voice(const int16_t *buf,size_t n) { (void)buf; (void)n; now+=20000; }
 static void muse_audio_write(const int16_t *buf,size_t n) {
     (void)buf; (void)n;
     if (step!=1 && step!=4) silence_writes++;
@@ -133,13 +138,15 @@ int main(void) {
     assert(pose_mode(MUSE_MODE_THINKING)==MUSE_MODE_THINKING);
     atomic_store(&s_reply_waiting,false);
     assert(pose_mode(MUSE_MODE_SPEAKING)==MUSE_MODE_SPEAKING);
-    for (scenario=0;scenario<4;scenario++) {
+    for (scenario=0;scenario<5;scenario++) {
         step=0; now=1000000; progress=0; captions=0; silence_writes=0; emptied=false;
         bool delivered=false;
         bool interrupted=chat_reply(&delivered,"SENDING VOICE NOTE",true);
         assert(interrupted==(scenario==1));
         assert(!atomic_load(&s_reply_waiting));
-        assert(silence_writes>=2 && captions>0);
+        assert(captions>0);
+        if (scenario==4) { assert(delivered && step==1 && progress==0); continue; }
+        assert(silence_writes>=2);
         if (scenario==0 || scenario==3) assert(delivered && progress==1);
         else assert(progress==0);
         /* Taken back while being said: its page goes. */
