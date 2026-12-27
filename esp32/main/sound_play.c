@@ -547,16 +547,16 @@ static void run(job_t *job)
 #define STREAM_MAX_BYTES (8 * 1024 * 1024)
 #define STREAM_OVERALL_US (10 * 60 * 1000000LL)
 #define STREAM_NO_GROWTH_US (45 * 1000000LL)
-/* First-speech latency: sentence-level segments start after a 0.4 s first
+/* First-speech latency: sentence-level segments start after a 0.25 s first
  * phrase when TTS arrival proves at least 1.25x realtime headroom, else
- * 0.8 s. Later segments are 0.75 s, growing back to 2 s after any underrun.
+ * 0.5 s. Later segments are 0.5 s, growing back to 2 s after any underrun.
  * Segments queue into the voice task's next slot while the current one
  * plays, and whole sentence jobs queue behind the running stream, so the
  * first sentence can speak while later sentences are still synthesizing. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
-#define STREAM_FIRST_FAST_FRAMES (2 * SOUND_RATE / 5)   /* 0.4 s */
-#define STREAM_FIRST_SLOW_FRAMES (4 * SOUND_RATE / 5)   /* 0.8 s */
-#define STREAM_LATER_FRAMES (3 * SOUND_RATE / 4)        /* 0.75 s */
+#define STREAM_FIRST_FAST_FRAMES (SOUND_RATE / 4)       /* 0.25 s */
+#define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE / 2)       /* 0.5 s */
+#define STREAM_LATER_FRAMES (SOUND_RATE / 2)            /* 0.5 s */
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed

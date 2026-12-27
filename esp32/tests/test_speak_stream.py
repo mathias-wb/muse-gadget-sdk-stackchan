@@ -59,12 +59,12 @@ if mode == "slow":
     sys.stdout.buffer.write(b"REST")
     sys.stdout.buffer.flush()
     sys.exit(0)
-for chunk in (b"ID3-FAKE-", b"MP3-", b"DATA"):
+for chunk in (b"ID3\x03\x00\x00\x00\x00\x00\x00", b"MP3-", b"DATA"):
     sys.stdout.buffer.write(chunk)
     sys.stdout.buffer.flush()
 """
 
-FULL_AUDIO = b"ID3-FAKE-MP3-DATA"
+FULL_AUDIO = b"ID3\x03\x00\x00\x00\x00\x00\x00MP3-DATA"
 
 
 class SpeakStreamTest(unittest.TestCase):
@@ -124,6 +124,36 @@ class SpeakStreamTest(unittest.TestCase):
             "speak", "--stream", "--format", "mp3", "--text-stdin",
             "--voice", "some-voice", "--language", "fr", "--speed", "110",
         ])
+
+    def test_long_text_splits_short_first_and_strips_later_id3(self) -> None:
+        text = " ".join(
+            ["Friends, Romans, countrymen, lend me your ears."] * 12)
+        pieces = speak_stream.split_text(text)
+        self.assertGreater(len(pieces), 1)
+        self.assertLessEqual(len(pieces[0]), speak_stream.FIRST_TEXT_CHARS)
+        self.assertTrue(all(len(piece) <= speak_stream.LATER_TEXT_CHARS
+                            for piece in pieces[1:]))
+        result = self.run_tool("--text", text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events(result)[0]["pieces"], len(pieces))
+        self.assertEqual(
+            self.output.read_bytes(),
+            FULL_AUDIO + b"MP3-DATA" * (len(pieces) - 1))
+        self.assertEqual(json.loads(self.record.read_text())["stdin"],
+                         pieces[-1])
+
+    def test_id3_stripper_handles_split_header(self) -> None:
+        stripper = speak_stream._Id3Stripper()
+        self.assertEqual(stripper.feed(b"ID"), b"")
+        self.assertEqual(stripper.feed(b"3\x03\x00\x00\x00"), b"")
+        self.assertEqual(stripper.feed(b"\x00\x00\x00MP3"), b"MP3")
+        # The 0x10 flag is a footer only in ID3v2.4, not in ID3v2.3.
+        stripper = speak_stream._Id3Stripper()
+        self.assertEqual(
+            stripper.feed(b"ID3\x03\x00\x10\x00\x00\x00\x00MP3"), b"MP3")
+        stripper = speak_stream._Id3Stripper()
+        self.assertEqual(stripper.feed(b"ID3\x03\x00"), b"")
+        self.assertEqual(stripper.flush(), b"")
 
     def test_text_from_stdin(self) -> None:
         result = self.run_tool("--text-stdin", stdin="  piped reply\n")

@@ -21,7 +21,8 @@
 This is the VM-side half of the firmware's ``media.stream_file`` command. It
 creates an empty MP3 plus a sidecar JSON file at ``<output>.json``, runs
 ``tts speak --stream --format mp3``, appends each stdout chunk to the MP3 as
-it arrives, and keeps the sidecar current. The gadget Range-polls the MP3
+it arrives, and keeps the sidecar current. Long text is synthesized in
+pieces appended to the same MP3, with a short first piece. The gadget Range-polls the MP3
 and the sidecar, so playback (and the Latest Reply text reveal, paced by
 playback progress) can start before synthesis finishes.
 
@@ -70,6 +71,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -86,6 +88,15 @@ EXIT_USAGE = 2
 DEFAULT_UPDATE_INTERVAL_MS = 25
 DEFAULT_CHUNK_SIZE = 1024   # smaller reads flush first bytes sooner
 STDERR_TAIL_BYTES = 4096
+# Long replies are synthesized in pieces appended to the same growing MP3.
+# The first piece is deliberately short, so a caller that issues
+# media.stream_file as soon as it sees "started" hears speech after the
+# first sentence or clause instead of waiting for a whole passage to be
+# synthesized. Later pieces are longer to keep prosody natural and to stay
+# ahead of playback while the next piece is synthesized.
+LONG_TEXT_CHARS = 240
+FIRST_TEXT_CHARS = 160
+LATER_TEXT_CHARS = 320
 
 
 class Refused(Exception):
@@ -102,6 +113,97 @@ def sidecar_document(state: str, byte_count: int) -> dict:
         "bytes": byte_count,
         "final_size": byte_count if state == "done" else None,
     }
+
+
+def _text_break(text: str, limit: int) -> int:
+    """Best break at or before limit: sentence, clause, then word."""
+    window = text[:limit]
+    for pattern in (r"[.!?…](?=\s|$)", r"[;:,](?=\s|$)"):
+        breaks = [match.end() for match in re.finditer(pattern, window)
+                  if match.end() >= 60]
+        if breaks:
+            return breaks[-1]
+    space = window.rfind(" ", 60)
+    return space if space > 0 else limit
+
+
+def split_text(text: str) -> list[str]:
+    """Split long speech into a short first piece and longer later pieces."""
+    text = text.strip()
+    if len(text) <= LONG_TEXT_CHARS:
+        return [text]
+    pieces = []
+    limit = FIRST_TEXT_CHARS
+    while len(text) > limit:
+        at = _text_break(text, limit)
+        piece, text = text[:at].strip(), text[at:].strip()
+        if piece:
+            pieces.append(piece)
+        limit = LATER_TEXT_CHARS
+    if text:
+        pieces.append(text)
+    return pieces
+
+
+class _Id3Stripper:
+    """Remove one leading ID3v2 tag from a later synthesized MP3 piece.
+
+    Pieces are appended to one MP3 stream. The gadget decoder skips an ID3
+    tag at the start of the stream, but a second tag in the middle would be
+    junk between frames, so later pieces have theirs removed here. The tag
+    header may be split across reads.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._skip = 0
+        self._decided = False
+
+    def feed(self, data: bytes) -> bytes:
+        if self._skip:
+            skipped = min(len(data), self._skip)
+            self._skip -= skipped
+            data = data[skipped:]
+            if not data:
+                return b""
+        if self._decided:
+            return data
+        self._buffer += data
+        if len(self._buffer) < 3:
+            return b""
+        if self._buffer[:3] != b"ID3":
+            self._decided = True
+            out = bytes(self._buffer)
+            self._buffer.clear()
+            return out
+        if len(self._buffer) < 10:
+            return b""
+        if not 2 <= self._buffer[3] <= 4 or self._buffer[4] or \
+                any(byte & 0x80 for byte in self._buffer[6:10]):
+            self._decided = True
+            out = bytes(self._buffer)
+            self._buffer.clear()
+            return out
+        size = 10 + sum(byte << shift
+                        for byte, shift in zip(self._buffer[6:10], (21, 14, 7, 0)))
+        if self._buffer[3] == 4 and self._buffer[5] & 0x10:
+            size += 10   # ID3v2.4 footer
+        self._decided = True
+        buffered = bytes(self._buffer)
+        self._buffer.clear()
+        if len(buffered) <= size:
+            self._skip = size - len(buffered)
+            return b""
+        return buffered[size:]
+
+    def flush(self) -> bytes:
+        if self._decided:
+            return b""
+        self._decided = True
+        out = bytes(self._buffer)
+        self._buffer.clear()
+        # A truncated tag header is not audio.
+        return b"" if out.startswith(b"ID3") or b"ID3".startswith(out) else out
 
 
 def write_sidecar(output: Path, state: str, byte_count: int) -> None:
@@ -271,51 +373,68 @@ def stream_speech(args: argparse.Namespace, text: str, output: Path) -> int:
     fd: int | None = None
     try:
         fd = prepare_output(output, args.force)
-        emit("started", args.output, output, "streaming", 0)
+        pieces = split_text(text)
+        emit("started", args.output, output, "streaming", 0, pieces=len(pieces))
         if interrupted:
             error = f"interrupted by signal {interrupted[0]}"
-        try:
-            if error is None:
+        interval = args.update_interval_ms / 1000.0
+        last_update = time.monotonic()
+        started_at = last_update
+        first_byte_at = None
+        for piece_index, piece in enumerate(pieces):
+            if error is not None:
+                break
+            tts_exit = None
+            try:
                 proc = subprocess.Popen(
                     command,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-        except OSError as exc:
-            error = f"could not start tts: {exc}"
-        if proc is not None:
+            except OSError as exc:
+                error = f"could not start tts: {exc}"
+                break
             stderr_tail = _StderrTail(proc.stderr, echo=args.verbose)
             stderr_tail.start()
             writer = threading.Thread(
-                target=_feed_text, args=(proc.stdin, text), daemon=True
+                target=_feed_text, args=(proc.stdin, piece), daemon=True
             )
             writer.start()
-            interval = args.update_interval_ms / 1000.0
-            last_update = time.monotonic()
-            started_at = last_update
-            first_byte_at = None
+            stripper = _Id3Stripper() if piece_index else None
+            piece_bytes = 0
+
+            def append_audio(data: bytes) -> None:
+                nonlocal byte_count, first_byte_at, last_update, piece_bytes
+                if not data:
+                    return
+                _write_all(fd, data)
+                byte_count += len(data)
+                piece_bytes += len(data)
+                now = time.monotonic()
+                if first_byte_at is None:
+                    first_byte_at = now
+                    emit("first_byte", args.output, output, "streaming", byte_count,
+                         first_byte_ms=round((now - started_at) * 1000))
+                    os.fsync(fd)
+                    write_sidecar(output, "streaming", byte_count)
+                    last_update = now
+                elif now - last_update >= interval:
+                    os.fsync(fd)
+                    write_sidecar(output, "streaming", byte_count)
+                    last_update = now
+                    if args.progress:
+                        emit("progress", args.output, output,
+                             "streaming", byte_count)
+
             try:
                 while True:
                     chunk = os.read(proc.stdout.fileno(), args.chunk_size)
                     if not chunk:
                         break
-                    _write_all(fd, chunk)
-                    byte_count += len(chunk)
-                    now = time.monotonic()
-                    if first_byte_at is None:
-                        first_byte_at = now
-                        emit("first_byte", args.output, output, "streaming", byte_count,
-                             first_byte_ms=round((now - started_at) * 1000))
-                    # First bytes go in the sidecar at once so the gadget
-                    # can start; after that, throttle the rewrites.
-                    if byte_count == len(chunk) or now - last_update >= interval:
-                        os.fsync(fd)
-                        write_sidecar(output, "streaming", byte_count)
-                        last_update = now
-                        if args.progress:
-                            emit("progress", args.output, output,
-                                 "streaming", byte_count)
+                    append_audio(stripper.feed(chunk) if stripper else chunk)
+                if stripper:
+                    append_audio(stripper.flush())
             except OSError as exc:
                 error = f"streaming failed: {exc}"
                 if proc.poll() is None:
@@ -323,12 +442,13 @@ def stream_speech(args: argparse.Namespace, text: str, output: Path) -> int:
             tts_exit = proc.wait()
             stderr_tail.join(timeout=2)
             writer.join(timeout=2)
+            proc = None
             if error is None and interrupted:
                 error = f"interrupted by signal {interrupted[0]}"
             elif error is None and tts_exit != 0:
                 detail = stderr_tail.tail.decode(errors="replace").strip()
                 error = f"tts exited {tts_exit}" + (f": {detail}" if detail else "")
-            elif error is None and byte_count == 0:
+            elif error is None and piece_bytes == 0:
                 error = "tts produced no audio"
     finally:
         for sig, handler in previous_handlers.items():
