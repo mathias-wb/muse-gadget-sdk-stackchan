@@ -28,7 +28,7 @@ class AvatarModel(unittest.TestCase):
             for matte in ([], ["-DCONFIG_MUSE_AVATAR_WHITE_MATTE=1"]):   # without and with the white matte
                 exe = str(Path(tmp) / ("model-matte" if matte else "model"))
                 subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11",
-                                "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations", "-D_POSIX_C_SOURCE=200809L", *sanitizer_flags(), *matte, "-I", str(ROOT / "main"),
+                                "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations", "-D_POSIX_C_SOURCE=200809L", *sanitizer_flags(), *matte, "-I", str(ROOT / "main"), "-I", str(ROOT / "tests/link_fakes"),
                                 "-I", str(cjson.parent), str(ROOT / "main/avatar_identity.c"),
                                 str(ROOT / "main/avatar_cache.c"), str(ROOT / "tests/avatar_model_harness.c"),
                                 str(cjson), "-o", exe], check=True)

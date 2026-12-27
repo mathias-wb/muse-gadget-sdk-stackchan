@@ -74,6 +74,61 @@ muse_wakeword_config_t muse_wakeword_default_config(void);
 /* Milliseconds to whole 20 ms chunks, rounded up (0 stays 0). */
 uint32_t muse_wakeword_ms_to_chunks(uint32_t ms);
 
+/* Programmable quiet hours, stored as minutes after local midnight.
+ * The window is [start,end), wrapping midnight (22:00 to 07:00). Equal
+ * start/end is invalid for an enabled window (never silently all day or
+ * no window); disabling is explicit. Invalid values are not quiet. */
+typedef struct muse_wakeword_quiet_hours {
+    bool enabled;
+    uint16_t start_min;   /* 0..1439 */
+    uint16_t end_min;     /* 0..1439, != start_min while enabled */
+    bool speak_override;  /* speech may play in quiet hours; dim/minimal output still applies */
+} muse_wakeword_quiet_hours_t;
+
+static inline bool muse_wakeword_quiet_hours_valid(muse_wakeword_quiet_hours_t q)
+{
+    return q.start_min < 1440 && q.end_min < 1440 && (!q.enabled || q.start_min != q.end_min);
+}
+
+static inline bool muse_wakeword_quiet_minute(int minute, muse_wakeword_quiet_hours_t q)
+{
+    if (!q.enabled || minute < 0 || minute >= 1440 || !muse_wakeword_quiet_hours_valid(q)) {
+        return false;
+    }
+    return q.start_min < q.end_min ? (minute >= q.start_min && minute < q.end_min)
+                                   : (minute >= q.start_min || minute < q.end_min);
+}
+
+/* One NVS word, so enabled/start/end change atomically. The top byte is a
+ * format marker; anything else is rejected and the caller uses defaults. */
+#define MUSE_WAKEWORD_QUIET_PACKED_MARKER 0x51u
+static inline uint32_t muse_wakeword_quiet_pack(muse_wakeword_quiet_hours_t q)
+{
+    return (MUSE_WAKEWORD_QUIET_PACKED_MARKER << 24) | ((uint32_t)q.enabled << 23) |
+           ((uint32_t)q.speak_override << 22) | ((uint32_t)q.start_min << 11) | q.end_min;
+}
+static inline bool muse_wakeword_quiet_unpack(uint32_t packed, muse_wakeword_quiet_hours_t *out)
+{
+    if (!out || (packed >> 24) != MUSE_WAKEWORD_QUIET_PACKED_MARKER) return false;
+    muse_wakeword_quiet_hours_t q = {
+        .enabled = (packed >> 23) & 1u,
+        .speak_override = (packed >> 22) & 1u,
+        .start_min = (uint16_t)((packed >> 11) & 0x7ffu),
+        .end_min = (uint16_t)(packed & 0x7ffu),
+    };
+    if (!muse_wakeword_quiet_hours_valid(q)) return false;
+    *out = q;
+    return true;
+}
+
+/* Compatibility for hour-only callers/tests. */
+static inline bool muse_wakeword_quiet_hour(int hour, int start, int end)
+{
+    if (hour < 0 || hour > 23 || start < 0 || start > 23 || end < 0 || end > 23) return false;
+    return muse_wakeword_quiet_minute(hour * 60, (muse_wakeword_quiet_hours_t){
+        .enabled = true, .start_min = (uint16_t)(start * 60), .end_min = (uint16_t)(end * 60)});
+}
+
 typedef struct {
     ww_event_t event;
     bool voiced;      /* energy judgement of this chunk (muse_wakeword_energy_voiced) */

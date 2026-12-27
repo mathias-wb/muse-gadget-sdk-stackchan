@@ -1,0 +1,42 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# M5Stack Stack-Chan settings for "Hey Muse", loaded after
+# devices/sdkconfig.muse-wakeword by
+#   MUSE_WAKEWORD=1 tools/muse/board.sh build|flash stackchan
+# Compiling it in never starts listening: Settings > Sound > Wake word
+# (or serial wake.on) is the persisted opt-in, off by default.
+
+# Fewest false wakes first on a desk robot near conversation/TV. The SDK
+# measurements behind Low are about 0.3 false wakes/hour and 71% caught
+# on synthetic held-out speech; real voices still need hardware testing.
+CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y
+# No speech within 5 s: cancel, upload nothing. Then 2 s trailing
+# silence ends the note, so a natural pause mid-request does not cut it
+# short; 15 s hard cap, same as push-to-talk.
+CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000
+CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000
+CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000
+# Quiet hours 22:00-07:00 local time by default. Hey Muse still listens;
+# output is silent/text-only, LEDs dim and the head stays still.
+# Settings > Sound > Quiet hours can change start/end, turn this off, or
+# explicitly allow speech in quiet hours (persisted in NVS). Push-to-talk
+# follows the same rule.
+CONFIG_MUSE_WAKEWORD_QUIET_HOURS=y
+CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR=22
+CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR=7
+# As on the Watcher wake build, return DMA-capable RAM for Link:
+# Wi-Fi static TX buffers 8 -> 5 (about 4.8 KB) so link.register is not
+# held short with the ExecuTorch runner resident.
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=5

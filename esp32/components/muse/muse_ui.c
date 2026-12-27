@@ -4088,8 +4088,9 @@ static void update_chrome(float now)
     if (strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
         lv_label_set_text(s_wifi_icon, wifi);
     }
-    if (s_mute_icon) {   /* speaker_volume 0, or Muse's sound playing, for as long as it lasts (the home has its own row) */
-        bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
+    if (s_mute_icon) {   /* muted speaker / silent replies, or Muse's sound playing (the home has its own row) */
+        bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()) ||
+                     muse_settings_quiet_speech_muted();
         const char *mute = muted ? LV_SYMBOL_MUTE : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
         if (strcmp(mute, lv_label_get_text(s_mute_icon)) != 0) {
             lv_label_set_text(s_mute_icon, mute);
@@ -4150,8 +4151,8 @@ static void update_chrome(float now)
     }
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
-    /* Lit while the wake word is listening, dim while it's on but paused
-     * (Muse talking, a button turn, the runner stopped). */
+    /* Lit while the wake word is listening, including quiet hours; dim
+     * while it's on but paused (Muse talking, a button turn, runner stopped). */
     int listen = !muse_wakeword_enabled() ? 0 : muse_wakeword_listening() ? 2 : 1;
     if (listen != s_shown_listen) {
         lv_obj_set_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN, listen == 0);

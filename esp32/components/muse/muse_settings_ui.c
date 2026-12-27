@@ -78,6 +78,9 @@
 #include "muse_vol_show.h"
 #include "muse_voice.h"
 #include "muse_wakeword_glue.h"
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+#include "muse_wakeword.h"
+#endif
 #include "muse_wifi.h"
 #include "muse_wifi_portal.h"
 #include "network_proxy.h"
@@ -345,10 +348,15 @@ static lv_obj_t *s_notes_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
+static lv_obj_t *s_voice_sw, *s_voice_note;   /* Voice replies on/off, independent of quiet hours */
 static bool s_vol_live, s_gain_live;   /* a drag set it live and hasn't ended (saved or put back) */
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
+#endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+static lv_obj_t *s_quiet_sw, *s_quiet_speak_sw, *s_quiet_start_sl, *s_quiet_start_val, *s_quiet_end_sl, *s_quiet_end_val, *s_quiet_note;
+static int64_t s_quiet_warn_until_us;
 #endif
 
 /* Sleep page. */
@@ -2137,22 +2145,6 @@ static void on_notes_sw(lv_event_t *e)
 }
 #endif
 
-#if CONFIG_MUSE_WAKEWORD_ENABLE
-/* The listening opt-in, shared with wake.on and the quick menu, and persisted
- * by muse_wakeword_set_enabled. */
-static void on_wake_sw(lv_event_t *e)
-{
-    muse_wakeword_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
-}
-#endif
-
-#if CONFIG_MUSE_PHOTO_NOTES
-static void on_photo_sw(lv_event_t *e)
-{
-    muse_settings_set_photo_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
-}
-#endif
-
 /* A drag the slider lost before its release (a card came up, or the list took the touch: PRESS_LOST) saves nothing:
  * the slider goes back to the saved value, and so does what the drag changed live. */
 static bool drag_lost(lv_event_t *e, lv_obj_t *s, int saved)
@@ -2163,6 +2155,169 @@ static bool drag_lost(lv_event_t *e, lv_obj_t *s, int saved)
     lv_slider_set_value(s, saved, LV_ANIM_OFF);
     return true;
 }
+
+static void voice_note_refresh(void)
+{
+    if (!s_voice_note) return;
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    set_text(s_voice_note, muse_settings_voice_replies()
+                 ? "On: Muse replies aloud, unless quiet hours or Speaker off mutes them."
+                 : "Off: no spoken voice at all. Replies are text only, always. Other sounds still play unless quiet hours or Speaker off mutes them.");
+#else
+    set_text(s_voice_note, muse_settings_voice_replies()
+                 ? "On: Muse replies aloud, unless Speaker off mutes them."
+                 : "Off: no spoken voice at all. Replies are text only, always. Other sounds still play unless Speaker off mutes them.");
+#endif
+}
+static void on_voice_replies_sw(lv_event_t *e)
+{
+    muse_settings_set_voice_replies(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+    voice_note_refresh();
+}
+
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+/* The listening opt-in, shared with wake.on and the quick menu, and persisted
+ * by muse_wakeword_set_enabled. */
+static void on_wake_sw(lv_event_t *e)
+{
+    muse_wakeword_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+#endif
+
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+/* Programmable quiet hours in quarter-hour steps: precise enough for a
+ * bedtime, coarse enough to set accurately on a 320x240 touch slider. */
+static void quiet_time_text(char *buf, size_t n, int minutes)
+{
+    if (minutes < 0) minutes = 0;
+    if (minutes > 1439) minutes = 1439;
+    snprintf(buf, n, "%02d:%02d", minutes / 60, minutes % 60);
+}
+static void quiet_note_refresh(void)
+{
+    if (!s_quiet_note) return;
+    if (esp_timer_get_time() < s_quiet_warn_until_us) {
+        set_text(s_quiet_note, "Start and end must differ. Use Quiet hours off to disable.");
+        return;
+    }
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    char start[16], end[16], buf[256];
+    quiet_time_text(start, sizeof(start), q.start_min);
+    quiet_time_text(end, sizeof(end), q.end_min);
+    bool voice = muse_settings_voice_replies();
+    if (!q.enabled) {
+        snprintf(buf, sizeof(buf),
+                 "Quiet hours off. Times kept: %s-%s. Hey Muse and push-to-talk work normally%s. Speak in quiet hours applies when quiet is on.",
+                 start, end, voice ? "" : ", but Voice replies off still means text only");
+    } else if (muse_settings_quiet_hours_active()) {
+        if (!voice) {
+            snprintf(buf, sizeof(buf),
+                     "Quiet now until %s: Hey Muse still listens, replies text only (Voice replies off), LEDs dim, head still. Push-to-talk is the same.",
+                     end);
+        } else if (q.speak_override) {
+            snprintf(buf, sizeof(buf),
+                     "Quiet now until %s: Hey Muse still listens and speech is allowed by override, but other sounds stay muted, LEDs stay dim and the head stays still. Push-to-talk is the same.",
+                     end);
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "Quiet now until %s: Hey Muse still listens, replies text only, LEDs dim, head still. Push-to-talk is the same.",
+                     end);
+        }
+    } else {
+        snprintf(buf, sizeof(buf),
+                 "%s-%s local: Hey Muse still listens, replies %s, LEDs dim, head still. Push-to-talk follows the same rule.",
+                 start, end,
+                 !voice ? "text only (Voice replies off)" :
+                 q.speak_override ? "may speak by override" : "text only");
+    }
+    set_text(s_quiet_note, buf);
+}
+static void quiet_controls_refresh(void)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    char buf[16];
+    if (s_quiet_sw && q.enabled != lv_obj_has_state(s_quiet_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_quiet_sw, LV_STATE_CHECKED, q.enabled);
+    }
+    if (s_quiet_speak_sw && q.speak_override != lv_obj_has_state(s_quiet_speak_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_quiet_speak_sw, LV_STATE_CHECKED, q.speak_override);
+    }
+    if (s_quiet_start_sl && !lv_obj_has_state(s_quiet_start_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_quiet_start_sl) != q.start_min / 15) {
+        lv_slider_set_value(s_quiet_start_sl, q.start_min / 15, LV_ANIM_OFF);
+    }
+    if (s_quiet_end_sl && !lv_obj_has_state(s_quiet_end_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_quiet_end_sl) != q.end_min / 15) {
+        lv_slider_set_value(s_quiet_end_sl, q.end_min / 15, LV_ANIM_OFF);
+    }
+    if (s_quiet_start_val && !(s_quiet_start_sl && lv_obj_has_state(s_quiet_start_sl, LV_STATE_PRESSED))) {
+        quiet_time_text(buf, sizeof(buf), q.start_min); set_text(s_quiet_start_val, buf);
+    }
+    if (s_quiet_end_val && !(s_quiet_end_sl && lv_obj_has_state(s_quiet_end_sl, LV_STATE_PRESSED))) {
+        quiet_time_text(buf, sizeof(buf), q.end_min); set_text(s_quiet_end_val, buf);
+    }
+    if (s_quiet_start_sl) lv_obj_set_state(s_quiet_start_sl, LV_STATE_DISABLED, !q.enabled);
+    if (s_quiet_end_sl) lv_obj_set_state(s_quiet_end_sl, LV_STATE_DISABLED, !q.enabled);
+    quiet_note_refresh();
+}
+static void on_quiet_sw(lv_event_t *e)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    q.enabled = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    if (!muse_settings_set_wakeword_quiet_hours(q)) {
+        s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
+    }
+    quiet_controls_refresh();
+}
+static void on_quiet_speak_sw(lv_event_t *e)
+{
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    q.speak_override = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    if (!muse_settings_set_wakeword_quiet_hours(q)) {
+        s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
+    }
+    quiet_controls_refresh();
+}
+static void on_quiet_time(lv_event_t *e)
+{
+    bool start = lv_event_get_target(e) == s_quiet_start_sl;
+    lv_obj_t *sl = start ? s_quiet_start_sl : s_quiet_end_sl;
+    lv_obj_t *val = start ? s_quiet_start_val : s_quiet_end_val;
+    muse_wakeword_quiet_hours_t saved = muse_settings_wakeword_quiet_hours();
+    if (drag_lost(e, sl, (start ? saved.start_min : saved.end_min) / 15)) {
+        quiet_controls_refresh();
+        return;
+    }
+    int minutes = lv_slider_get_value(sl) * 15;
+    char buf[16];
+    quiet_time_text(buf, sizeof(buf), minutes);
+    set_text(val, buf);
+    if (lv_event_get_code(e) != LV_EVENT_RELEASED) return;
+    muse_wakeword_quiet_hours_t q = saved;
+    if (start) q.start_min = minutes; else q.end_min = minutes;
+    if (!muse_settings_set_wakeword_quiet_hours(q)) {
+        /* Enabled equal start/end would be ambiguous: keep the saved window. */
+        s_quiet_warn_until_us = esp_timer_get_time() + 4000000;
+        /* Restore explicitly: refresh skips a slider still marked pressed
+         * during RELEASED, which left the rejected value (or a reset
+         * midpoint) on screen instead of the saved time. */
+        int saved_min = start ? saved.start_min : saved.end_min;
+        lv_slider_set_value(sl, saved_min / 15, LV_ANIM_OFF);
+        quiet_time_text(buf, sizeof(buf), saved_min);
+        set_text(val, buf);
+        quiet_note_refresh();
+        return;
+    }
+    quiet_controls_refresh();
+}
+#endif
+
+#if CONFIG_MUSE_PHOTO_NOTES
+static void on_photo_sw(lv_event_t *e)
+{
+    muse_settings_set_photo_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+#endif
 
 static void on_volume(lv_event_t *e)
 {
@@ -2272,6 +2427,11 @@ static void build_sound_page(lv_obj_t *tile)
                         !muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()));
         s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
     }
+    if (muse_board->audio_init) {
+        s_voice_sw = switch_row(list, "Voice replies", muse_settings_voice_replies(), on_voice_replies_sw);
+        s_voice_note = note(list, "");
+        voice_note_refresh();
+    }
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
     lv_obj_t *meter = lv_obj_create(list);
@@ -2298,6 +2458,26 @@ static void build_sound_page(lv_obj_t *tile)
     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
 #endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    {
+        muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+        s_quiet_sw = switch_row(list, "Quiet hours", q.enabled, on_quiet_sw);
+        s_quiet_start_sl = slider(list, "Quiet starts", 0, 95, q.start_min / 15, &s_quiet_start_val, on_quiet_time);
+        s_quiet_end_sl = slider(list, "Quiet ends", 0, 95, q.end_min / 15, &s_quiet_end_val, on_quiet_time);
+        /* Finicky at 320x240: taller track/knob and wider touch area.
+         * Integer steps already snap to quarter hours; value label shows
+         * HH:MM live, equal start/end restores the saved time. */
+        lv_obj_t *quiet_sliders[] = {s_quiet_start_sl, s_quiet_end_sl};
+        for (int i = 0; i < 2; i++) {
+            lv_obj_set_height(quiet_sliders[i], 24);
+            lv_obj_set_style_pad_all(quiet_sliders[i], 12, LV_PART_KNOB);
+            lv_obj_set_ext_click_area(quiet_sliders[i], 24);
+        }
+        s_quiet_speak_sw = switch_row(list, "Speak in quiet hours", q.speak_override, on_quiet_speak_sw);
+        s_quiet_note = note(list, "");
+        quiet_controls_refresh();
+    }
+#endif
 #if CONFIG_MUSE_PHOTO_NOTES
     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
@@ -2315,14 +2495,21 @@ static void tick_sound(void)
     if (s_spk_sw && on != lv_obj_has_state(s_spk_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_spk_sw, LV_STATE_CHECKED, on);
     }
+    if (s_voice_sw && muse_settings_voice_replies() != lv_obj_has_state(s_voice_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_voice_sw, LV_STATE_CHECKED, muse_settings_voice_replies());
+    }
+    voice_note_refresh();
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     bool wake_on = muse_wakeword_enabled();   /* also toggled by the menu, serial, wakeword.disable */
     if (s_wake_sw && wake_on != lv_obj_has_state(s_wake_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_wake_sw, LV_STATE_CHECKED, wake_on);
     }
 #endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    quiet_controls_refresh();   /* saved times, quiet-now note and dim state stay current */
+#endif
     if (s_spk_mute) {   /* muted for as long as it lasts */
-        bool muted = muse_vol_muted(on, muse_settings_volume());
+        bool muted = muse_vol_muted(on, muse_settings_volume()) || muse_settings_quiet_speech_muted();
         if (muted == lv_obj_has_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_set_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN, !muted);
             ESP_LOGI("muse_settings_ui", "Sound page: muted icon %s", muted ? "on" : "off");

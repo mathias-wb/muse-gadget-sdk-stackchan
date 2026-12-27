@@ -84,6 +84,96 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 ### 4. Dual-Mode Input
 - Touch-to-talk: hold the on-screen mic.
 - Physical push-to-talk: press the lateral `PWR` button on the CoreS3.
+- Optional wake word: build with `MUSE_WAKEWORD=1` (below), then opt in
+  on the device. Push-to-talk is unchanged either way.
+
+### 4a. Wake word "Hey Muse" (opt-in, off by default)
+
+Build the wake profile (its own build directory,
+`build-muse-m5stack-stackchan-wakeword/`):
+
+```bash
+MUSE_WAKEWORD=1 ./tools/muse/board.sh build stackchan
+```
+
+Flashing that build never starts listening. Turn it on at the device:
+**Settings > Sound > Wake word**, the quick menu, or serial `>wake.on`
+(`>wake.off` turns it off, `>wake` prints status including `quiet`,
+`quiet_enabled`, `quiet_speak_override`, `quiet_speech_muted`,
+`voice_replies`, `quiet_start`, `quiet_end` and `armed`). The opt-in persists in NVS. Muse can only turn listening off
+remotely (`wakeword.disable`); nothing remote turns it on. The screen
+shows a mic icon while listening is on (lit while actively listening,
+dim while paused by playback, push-to-talk or resting; quiet hours do not pause it).
+
+Stack-Chan's overlay
+(`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
+sensitivity (fewest false wakes), a 5 s no-speech cancel that uploads
+nothing, 2 s trailing silence (a natural pause mid-request does not
+cut it short), the 15 s capture cap, quiet hours
+22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
+for Link DMA headroom. Quiet hours are programmable on the device at
+**Settings > Sound > Quiet hours**: turn them off, or set **Quiet
+starts** / **Quiet ends** in quarter-hour steps (windows may wrap
+midnight; equal start/end is rejected, use the switch to disable).
+The choice persists in NVS and applies at once; the Sound page note
+says when quiet is active now. Quiet hours never pause Hey Muse: it
+still arms and captures, and push-to-talk follows the same rule.
+Replies are silent and text-only on Latest Reply, other speaker
+sounds are muted, LEDs are capped dim, and the head stays still (no
+curious tilt, nod, thinking/speaking sway or celebration; a wake gets
+only the screen caption and a dim steady cyan LED). **Speak in quiet
+hours** is an explicit override for speech only; generic sounds and
+chirps stay muted, and dim/minimal output remains. **Settings > Sound > Voice replies** is independent and
+persisted: off means no spoken voice at any time, text only always,
+and the quiet override never overrides it. Other sounds still play
+when Voice replies is off, unless quiet hours or Speaker off mutes
+them. Until the phone sets the gadget clock, quiet hours are
+inactive.
+
+Detection is on-device (`hey_muse.pte`, ExecuTorch ESP-NN). Audio leaves
+only after a wake plus speech, as the same voice note push-to-talk
+sends, including at most 1 s pre-roll (so it includes "Hey Muse"). A
+false wake with no speech sends nothing; a false wake followed by
+conversation can upload one note, which Low sensitivity and the 5 s
+cancel reduce but do not eliminate. While listening is on, including
+quiet hours, mic/codecs stay powered, so battery life is much shorter.
+
+On a wake outside quiet hours, the screen wakes with
+`HEY MUSE HEARD - SPEAK NOW` and the head moves up and to its left:
+one wake in four gets the fast ack snap (about yaw -18, pitch +8)
+with a bright blue pulse (0,80,255) that decays over about 0.9 s to
+a dim afterglow hold at 30% of the peak (0,24,77) while the wake is
+armed and through Listening capture; when the wake ends or is
+cancelled and the head eases back, the afterglow fades to dark over
+about 0.7 s. The other three get the slower curious tilt
+(yaw -25, pitch +10, easing in over about 0.7 s) with a peaceful
+blue wave, which carries through Listening capture as the ack
+afterglow does, so the two stay tellable apart once speech starts.
+The variant is drawn once per wake from a mixed random draw (never
+the RNG's low bits alone) and logged with running ack/curious
+counts. In quiet hours
+neither happens: only the caption and a dim steady cyan LED
+acknowledge it, with no head movement; quiet starting mid-ack masks
+the afterglow, and mid-curious masks the wave, with that same dim
+steady cyan, each resuming when quiet ends. If USB goes and the
+battery gauge is unread mid-wake or mid-Listening, the LEDs go black
+and the head holds its pose with no servo goals; USB or a not-low
+reading returning resumes the 30% hold, never the pulse, or the
+curious wave. A wake armed
+while the gauge is unread is suppressed and writes black. If quiet
+hours or an unread gauge instead ends the afterglow once the wake is
+over, returning to idle or mid-fade, the LEDs go black at once, and
+while unread the head holds its pose with no servo goals instead of
+recentring. An error
+ends the afterglow, so returning to idle stays dark with no fade.
+Once speech starts the mode becomes Listening
+(30% afterglow hold after an ack wake, the peaceful wave after a
+curious wake, otherwise a cyan pulse, dim steady cyan in quiet,
+black on a low or unread battery; head still). Speak the request
+after the wake word; trailing silence submits it and Muse replies as
+for a voice note. This profile deliberately does not add
+`MUSE_CALLS=1`: a wake-started live call would stream the mic from the
+wake itself, so a false trigger uploads until the call idle limit.
 
 ### 5. Muse control of the head and LEDs
 

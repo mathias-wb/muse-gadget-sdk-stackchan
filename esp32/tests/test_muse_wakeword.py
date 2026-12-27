@@ -1234,7 +1234,7 @@ class WakeWordCallGlue(unittest.TestCase):
     asks the input task for. The voice task's side of the call is test_muse_ptt_ui's (350-356)."""
 
     STUBS = ('esp_err.h', 'esp_heap_caps.h', 'esp_log.h', 'esp_timer.h', 'freertos/FreeRTOS.h', 'freertos/queue.h',
-             'freertos/idf_additions.h', 'freertos/stream_buffer.h', 'freertos/task.h', 'muse_audio.h', 'muse_mem.h',
+             'freertos/idf_additions.h', 'freertos/stream_buffer.h', 'freertos/task.h', 'muse_audio.h', 'muse_clock.h', 'muse_mem.h',
              'muse_settings.h', 'muse_state.h', 'muse_voice.h')
 
     @classmethod

@@ -72,10 +72,20 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames);
  * (muse_audio_speaker_clear). The same as muse_audio_write on a board
  * without the chain. */
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames);
+/* A spoken reply (native, call, client or media.stream_file TTS). As
+ * muse_audio_write / muse_audio_write_chained, except Voice replies off
+ * writes silence at the same pace so Latest Reply text still reveals in
+ * time. Quiet hours without their speak override mute every speaker write,
+ * reply or not, in muse_audio_write_chained itself. */
+esp_err_t muse_audio_write_voice(const int16_t *mono, size_t frames);
+esp_err_t muse_audio_write_voice_chained(const int16_t *mono, size_t frames);
 /* A sound is over: on a board with the chain, the last 2 ms its look-ahead
  * still holds play now (a sound followed by silence would lose them); does
  * nothing elsewhere. */
 void muse_audio_write_end(void);
+/* muse_audio_write_end for a spoken reply: its chain tail follows Voice
+ * replies off / quiet speech mute, like the reply itself. */
+void muse_audio_write_voice_end(void);
 /* A sound cut off: on a board with the chain, the 2 ms its look-ahead holds are dropped, never played (what
  * the DMA already holds plays out); does nothing elsewhere. */
 void muse_audio_write_drop(void);

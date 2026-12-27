@@ -45,6 +45,7 @@
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
 #include "muse_avatar_motion.h"
 #endif
+#include "muse_settings.h"
 #include "muse_voice.h"
 #if CONFIG_MUSE_MEDIA_STREAM_FILE
 #include "muse_review.h"
@@ -130,7 +131,7 @@ static bool queue_has_stream(void) {
     queue_unlock(); return has;
 }
 
-#define MSG_MUTED "the gadget's speaker is off, at volume 0 or quiet face down: ask the user to turn it up"
+#define MSG_MUTED "the gadget's speaker is off, at volume 0, quiet face down, or in quiet hours (generic sounds stay muted; spoken replies are text only)"
 #define MSG_UNSUPPORTED "this gadget's speaker isn't available"
 #define MSG_STALE "the gadget's connection changed: nothing was played"
 #define MSG_TOO_LARGE "the MP3 is over 512 KB: make it shorter or lower its bitrate"
@@ -431,13 +432,17 @@ static bool queue_clip_by(const job_t *job, int16_t **pcm, size_t frames, outcom
 
 /* The answer to a sound that will play, made before it's queued: without one Muse would wait it out (and might ask
  * again) while it plays. NULL if it couldn't be made. */
-static cJSON *queued_json(size_t len, int duration_ms, bool truncated)
+static cJSON *queued_json(size_t len, int duration_ms, bool truncated, bool voice_reply)
 {
     cJSON *result = cJSON_CreateObject();
     cJSON *payload = NULL;
+    bool audible = voice_reply ? !muse_settings_voice_replies_muted()
+                               : !muse_settings_quiet_hours_active();
     if (!cJSON_AddBoolToObject(result, "ok", true) || !(payload = cJSON_AddObjectToObject(result, "payload")) ||
         !cJSON_AddBoolToObject(payload, "queued", true) || !cJSON_AddNumberToObject(payload, "duration_ms", duration_ms) ||
-        !cJSON_AddBoolToObject(payload, "truncated", truncated) || !cJSON_AddNumberToObject(payload, "bytes", (double)len)) {
+        !cJSON_AddBoolToObject(payload, "truncated", truncated) || !cJSON_AddNumberToObject(payload, "bytes", (double)len) ||
+        !cJSON_AddBoolToObject(payload, "audible", audible) ||
+        !cJSON_AddBoolToObject(payload, "text_only", voice_reply && !audible)) {
         cJSON_Delete(result);
         return NULL;
     }
@@ -512,7 +517,7 @@ static void run(job_t *job)
     free(mp3);
     int duration_ms = (int)(frames * 1000 / SOUND_RATE);
     cJSON *answer = NULL;
-    if (ok && !(answer = queued_json(len, duration_ms, truncated))) {
+    if (ok && !(answer = queued_json(len, duration_ms, truncated, false))) {
         ok = fail(&o, "out_of_memory", "the gadget couldn't allocate the answer: nothing was played");
     }
     if (ok) {
@@ -683,7 +688,7 @@ static bool stream_send_queued(stream_t *st)
 {
     if (st->result_sent) return true;
     int duration_ms = (int)(st->estimate_frames * 1000 / SOUND_RATE);
-    cJSON *answer = queued_json(st->offset, duration_ms, st->truncated);
+    cJSON *answer = queued_json(st->offset, duration_ms, st->truncated, true);
     if (!answer) return fail(st->o, "out_of_memory", "the gadget couldn't allocate the answer");
     noise_ctrl_send_command_result(st->job->generation, st->job->request_id, answer);
     st->result_sent = true;
@@ -993,7 +998,7 @@ static void run_stream(job_t *job)
         worker_finishing();
         noise_ctrl_send_command_result(job->generation, job->request_id,
                                        ok ? queued_json(st.offset, (int)(st.decoded_frames * 1000 / SOUND_RATE),
-                                                        st.truncated)
+                                                        st.truncated, true)
                                           : failure_json(&o));
     }
     free(job->text);
@@ -1044,7 +1049,10 @@ static cJSON *start_command(cJSON *params, const char *request_id,
     if (!muse_voice_clip_supported()) {
         return error_result("unsupported", MSG_UNSUPPORTED);
     }
-    if (muse_voice_clip_muted()) {
+    /* media.stream_file is a spoken reply: quiet hours / Voice replies off
+     * still accept it and play silence at pace so Latest Reply text reveals.
+     * Generic sound.play is refused while quiet speech is muted. */
+    if (stream ? muse_voice_stream_muted() : muse_voice_clip_muted()) {
         return error_result("muted", MSG_MUTED);
     }
     uint32_t session = noise_ctrl_session_live();

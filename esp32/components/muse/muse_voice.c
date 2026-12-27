@@ -178,6 +178,16 @@ static esp_err_t voice_write(const int16_t *pcm, size_t frames)
     return err;
 }
 
+static esp_err_t voice_write_reply(const int16_t *pcm, size_t frames)
+{
+    voice_fed();
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t err = muse_audio_write_voice(pcm, frames);
+    slow_audio("speaker write", t0, err);
+    voice_fed();
+    return err;
+}
+
 static void voice_delay(TickType_t ticks)
 {
     voice_fed();
@@ -213,6 +223,7 @@ __attribute__((unused)) static size_t voice_chat_read(int16_t *pcm, size_t frame
 
 #define muse_audio_read(pcm, frames) voice_read((pcm), (frames))
 #define muse_audio_write(pcm, frames) voice_write((pcm), (frames))
+#define muse_audio_write_voice(pcm, frames) voice_write_reply((pcm), (frames))
 #define vTaskDelay(ticks) voice_delay(ticks)
 #define muse_state_wait_awake(ms) voice_wait_awake(ms)
 #define muse_chat_turn_audio_wait(pcm, frames, ms) voice_chat_audio_wait((pcm), (frames), (ms))
@@ -448,6 +459,7 @@ typedef struct {
     muse_voice_clip_fence_t fence;
     uint32_t token;
     uint32_t seq;   /* queue sequence, for segment loss logging */
+    bool voice_reply;   /* media.stream_file TTS, not generic sound.play */
 } clip_slot_t;
 static uint32_t s_clip_seq;   /* under s_clip_mux */
 static clip_slot_t s_clip_next, s_clip_resume;
@@ -1558,7 +1570,10 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
                     /* In place of a vibration motor: flash the screen and,
                      * with the speaker on and the volume up, ping. */
                     muse_state_flash();
-                    if (muse_settings_speaker_on() && muse_settings_volume() > 0) {
+                    /* A generic ping, not speech: Voice replies off keeps
+                     * it, quiet hours mute it even with the speak override. */
+                    if (muse_settings_speaker_on() && muse_settings_volume() > 0 &&
+                        !muse_settings_quiet_hours_active()) {
                         muse_audio_notify();
                     }
                 }
@@ -1624,8 +1639,8 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
                 muse_state_set_mode(MUSE_MODE_SPEAKING);
                 ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
             }
-            muse_state_set_level(muse_audio_level(buf, n));
-            muse_audio_write(buf, n);
+            muse_state_set_level(muse_settings_voice_replies_muted() ? 0 : muse_audio_level(buf, n));
+            muse_audio_write_voice(buf, n);
             last_audio_us = esp_timer_get_time();
             played += n;
         } else if (done) {
@@ -1670,7 +1685,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
 #endif
     }
     if (played) {
-        muse_audio_write_end();   /* the speech chain's last 2 ms (a board with one; muse_audio.h) */
+        muse_audio_write_voice_end();   /* the speech chain's last 2 ms, muted with the reply */
     }
     muse_state_set_level(0);
     muse_wakeword_set_playback(false);
@@ -2755,9 +2770,10 @@ static void run_call(bool ptt, size_t waking_chunks)
         }
         /* Full duplex: a muted speaker leaves no echo to converge on, so it holds the mic shut for none (half duplex
          * keeps the mic shut while Muse talks, as it always has). */
-        bool echo = !c.gate.full_duplex || (muse_settings_speaker_on() && !muse_motion_quiet());
+        bool echo = !c.gate.full_duplex ||
+                    (muse_settings_speaker_on() && !muse_motion_quiet() && !muse_settings_voice_replies_muted());
         if (n) muse_vc_gate_playout(&c.gate, echo ? out : silence, n, now, CALL_SPEAKER_LAG_US);
-        esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
+        esp_err_t written = muse_audio_write_voice(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
 #if CONFIG_LV_USE_SNAPSHOT
         int64_t write_at = esp_timer_get_time();
         if (last_write && n && write_at - last_write > longest_write_gap) longest_write_gap = write_at - last_write;
@@ -2774,8 +2790,10 @@ static void run_call(bool ptt, size_t waking_chunks)
              * board with a speaker speech chain (muse_audio_write) the
              * reference is this PCM, before the chain. */
             size_t clean_n = muse_aec_feed(aec, aec_mic ? s_chunk : silence,
-                          n && muse_settings_speaker_on() && !muse_motion_quiet() ? out : silence,
-                          muse_settings_speaker_on() && !muse_motion_quiet() ? n : 0);
+                          n && muse_settings_speaker_on() && !muse_motion_quiet() &&
+                                  !muse_settings_voice_replies_muted() ? out : silence,
+                          muse_settings_speaker_on() && !muse_motion_quiet() &&
+                                  !muse_settings_voice_replies_muted() ? n : 0);
             if (clean_n && aec_mic) {
                 int16_t *clean = muse_aec_output(aec);
                 /* Below the near-end speech floor, a residual during
@@ -2817,7 +2835,8 @@ static void run_call(bool ptt, size_t waking_chunks)
          * Clear before changing modes so speaker level cannot cross into it. */
         if (muse_voice_call_view() != view) muse_state_set_level(0);
         call_view(view);
-        muse_state_set_level(view == MUSE_VOICE_VIEW_SPEAKING ? (n ? muse_audio_level(out, n) : 0) :
+        muse_state_set_level(view == MUSE_VOICE_VIEW_SPEAKING
+                                 ? (n && !muse_settings_voice_replies_muted() ? muse_audio_level(out, n) : 0) :
                              view == MUSE_VOICE_VIEW_LISTENING ? mic_level : 0);
         if (ptt && status.overflow) muse_state_set_caption("Mic buffer full, release and retry");
         else if (ptt && status.reply_lost) muse_state_set_caption("Reply missed, hold to try again");
@@ -2847,8 +2866,8 @@ static void run_call(bool ptt, size_t waking_chunks)
             if (!n) break;
             muse_state_set_level(0);
             call_view(MUSE_VOICE_VIEW_SPEAKING);
-            muse_state_set_level(muse_audio_level(out, n));
-            muse_audio_write(out, n);
+            muse_state_set_level(muse_settings_voice_replies_muted() ? 0 : muse_audio_level(out, n));
+            muse_audio_write_voice(out, n);
         }
     }
     muse_audio_write(silence, MUSE_AUDIO_CHUNK);
@@ -3301,24 +3320,29 @@ static bool input_waiting(void)
     return xQueuePeek(s_queue, &next, 0) == pdTRUE;
 }
 
+/* Muted, face down and quiet, or quiet hours: an app's sound plays as
+ * silence, as a reply does, so its timing and EV_SOUND stay the same.
+ * Voice replies off alone does not mute app sounds; the quiet speak
+ * override is for speech only, so app sounds stay muted in quiet. */
+static bool app_sound_muted(void)
+{
+    return !muse_settings_speaker_on() || muse_motion_quiet() || muse_settings_quiet_hours_active();
+}
+
 /* An app's sound wakes a dark screen as a phone's volume change does, so what
  * plays is in sight (the app's own view), and holds it lit until it ends
- * (muse_voice_reply_holds_panel). */
+ * (muse_voice_reply_holds_panel). A muted one (quiet hours) does not wake it:
+ * silent, dim, minimal output. */
 static void app_playing(bool on)
 {
     if (on) {
-        muse_input_wake("an app's sound");
+        if (!app_sound_muted()) {
+            muse_input_wake("an app's sound");
+        }
     } else {
         s_clip_settle = SETTLE_CHUNKS;   /* a press now, or in its last chunk: its pre-roll waits for this */
     }
     s_app_playing = on;
-}
-
-/* Muted, or face down and quiet: an app's sound plays as silence, as a reply
- * does, so its timing and EV_SOUND stay the same. */
-static bool app_sound_muted(void)
-{
-    return !muse_settings_speaker_on() || muse_motion_quiet();
 }
 
 /* Plays an app's tone in 20 ms chunks at the speaker's volume. A newer tone
@@ -3339,11 +3363,12 @@ static void play_tone(void)
             break;
         }
         step = 2.0f * (float)M_PI * s_tone_next.hz / MUSE_AUDIO_RATE;
-        amp = app_sound_muted() ? 0 : PEAK * s_tone_next.volume / 100.0f / 1.3f;
+        int volume = s_tone_next.volume;
         int total = MUSE_AUDIO_RATE * s_tone_next.ms / 1000;
         s_tone = false;
         s_tone_cut = false;
         taskEXIT_CRITICAL(&s_tone_lock);
+        amp = app_sound_muted() ? 0 : PEAK * volume / 100.0f / 1.3f;   /* outside the spinlock: may read NVS/clock */
         total = total < 2 * FADE ? 2 * FADE : total;
         float from = level;
         /* (a phone's turn coming or a client's capture cuts it at the next chunk too, as it does an app's buffer) */
@@ -3476,7 +3501,7 @@ static bool clip_call_waits(void)
     return call_pending() || call_on();
 }
 
-static const char *clip_stop(unsigned owner, muse_voice_clip_fence_t fence, uint32_t token)
+static const char *clip_stop(unsigned owner, muse_voice_clip_fence_t fence, uint32_t token, bool voice_reply)
 {
     if (atomic_load(&s_shutdown)) {
         return "shutdown";
@@ -3487,7 +3512,7 @@ static const char *clip_stop(unsigned owner, muse_voice_clip_fence_t fence, uint
     if (!fence(token)) {
         return "session ended";
     }
-    if (muse_voice_clip_muted()) {
+    if (voice_reply ? muse_voice_stream_muted() : muse_voice_clip_muted()) {
         return "muted";
     }
     if (clip_call_waits()) {
@@ -3530,6 +3555,7 @@ static void play_clip(void)
         unsigned owner = slot.owner;
         muse_voice_clip_fence_t fence = slot.fence;
         uint32_t token = slot.token;
+        bool voice_reply = slot.voice_reply;
         if (pcm && !from && s_stream_progress < 0.0f) s_sound_session++;
         if (pcm && !from) s_clip_segment++;   /* a resume is the same segment */
         s_clip_playing = pcm != NULL;
@@ -3545,7 +3571,7 @@ static void play_clip(void)
         const char *stop = NULL;
         size_t played = from;
         muse_wakeword_set_playback(true);
-        while (played < n && !(stop = clip_stop(owner, fence, token))) {
+        while (played < n && !(stop = clip_stop(owner, fence, token, voice_reply))) {
             if (s_clip_drops != drops) {
                 stop = "stopped";   /* a press or mute while the last chunk played, even one undone since */
                 break;
@@ -3558,7 +3584,9 @@ static void play_clip(void)
                 woke = true;
             }
             size_t chunk = n - played < MUSE_AUDIO_CHUNK ? n - played : MUSE_AUDIO_CHUNK;
-            if (muse_audio_write(pcm + played, chunk) != ESP_OK) {
+            esp_err_t written = voice_reply ? muse_audio_write_voice(pcm + played, chunk)
+                                            : muse_audio_write(pcm + played, chunk);
+            if (written != ESP_OK) {
                 stop = "write failed";
                 break;
             }
@@ -3566,7 +3594,8 @@ static void play_clip(void)
             s_clip_progress = n ? (float)played / (float)n : 1.0f;
         }
         if (played == n) {
-            muse_audio_write_end();
+            if (voice_reply) muse_audio_write_voice_end();
+            else muse_audio_write_end();
         } else {
             muse_audio_write_drop();   /* stopped: not even the chain's last 2 ms of it */
         }
@@ -3646,9 +3675,11 @@ static void voice_task(void *arg)
 #endif
             bool battery = muse_state_on_battery();
             /* A client's playback keeps the codecs on, asleep or not, and so
-             * does the wake word opt-in. Not muse_wakeword_listening(): it
-             * reads false while resting, and briefly after a reply until the
-             * wake task applies playback off. */
+             * does the wake word opt-in, including in quiet hours: Hey Muse
+             * still listens there, only its output is silent/dim/minimal.
+             * Not muse_wakeword_listening(): it reads false while resting,
+             * and briefly after a reply until the wake task applies
+             * playback off. */
             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !clip_queued() &&
                         !app_sound_waiting() && !client_playing() && !muse_wakeword_enabled();
 #if CONFIG_MUSE_REALTIME_VOICE
@@ -3718,7 +3749,7 @@ static void voice_task(void *arg)
                 int16_t *pcm = NULL;
                 size_t n = muse_chat_mp3_selftest(&pcm);
                 for (size_t i = 0; i < n; i += MUSE_AUDIO_CHUNK) {
-                    muse_audio_write(pcm + i, n - i < MUSE_AUDIO_CHUNK ? n - i : MUSE_AUDIO_CHUNK);
+                    muse_audio_write_voice(pcm + i, n - i < MUSE_AUDIO_CHUNK ? n - i : MUSE_AUDIO_CHUNK);
                 }
                 free(pcm);
                 muse_wakeword_set_playback(false);
@@ -4276,9 +4307,14 @@ unsigned muse_voice_owner(void)
     return atomic_load(&s_notes_owner);
 }
 
-bool muse_voice_clip_muted(void)
+bool muse_voice_stream_muted(void)
 {
     return muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()) || muse_motion_quiet();
+}
+
+bool muse_voice_clip_muted(void)
+{
+    return muse_voice_stream_muted() || muse_settings_quiet_hours_active();
 }
 
 void muse_voice_clip_call_started(void)
@@ -4288,7 +4324,9 @@ void muse_voice_clip_call_started(void)
 
 void muse_voice_clip_mute_changed(void)
 {
-    if (muse_voice_clip_muted()) {
+    /* Base mute only: quiet hours starting must not drop a streamed reply
+     * whose text is revealing silently. */
+    if (muse_voice_stream_muted()) {
         clip_drop_muted("a mute", true);
     }
 }
@@ -4339,7 +4377,10 @@ static muse_voice_clip_t request_clip(int16_t *pcm, size_t frames, unsigned owne
         return MUSE_VOICE_CLIP_UNSUPPORTED;
     }
     uint32_t mutes = s_clip_mutes;
-    if (muse_voice_clip_muted()) {
+    /* allow_next is media.stream_file's spoken reply: quiet hours / Voice
+     * replies off queue it as silent text, not a mute refusal. Generic
+     * sound.play is refused while quiet speech is muted. */
+    if (allow_next ? muse_voice_stream_muted() : muse_voice_clip_muted()) {
         return MUSE_VOICE_CLIP_MUTED;
     }
     if (!fence(token)) {
@@ -4360,7 +4401,8 @@ static muse_voice_clip_t request_clip(int16_t *pcm, size_t frames, unsigned owne
         /* allow_next (a stream segment) queues behind the clip playing, so the
          * boundary has no silence; a regular sound still needs an idle speaker. */
         s_clip_next = (clip_slot_t){ .pcm = pcm, .n = frames, .at = 0, .owner = owner,
-                                     .fence = fence, .token = token, .seq = ++s_clip_seq };
+                                     .fence = fence, .token = token, .seq = ++s_clip_seq,
+                                     .voice_reply = allow_next };
         r = MUSE_VOICE_CLIP_QUEUED;
     }
     uint32_t queued_seq = r == MUSE_VOICE_CLIP_QUEUED ? s_clip_next.seq : 0;
@@ -4424,6 +4466,7 @@ void muse_voice_notes_forget(void)
  * includes this file and defines the real calls) sees them. */
 #undef muse_audio_read
 #undef muse_audio_write
+#undef muse_audio_write_voice
 #undef vTaskDelay
 #undef muse_state_wait_awake
 #undef muse_chat_turn_audio_wait

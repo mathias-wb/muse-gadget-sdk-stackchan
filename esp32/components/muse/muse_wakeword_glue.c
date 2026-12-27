@@ -35,6 +35,10 @@
 #include "freertos/task.h"
 
 #include "muse_audio.h"
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+#include "muse_clock.h"
+#include "muse_wifi.h"
+#endif
 #include "muse_input.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
@@ -110,6 +114,11 @@ static size_t s_seeded_frames;
 static bool s_up_owed;   /* wake task only: a synthetic release the full queue refused */
 static int64_t s_armed_us;   /* wake task only: when the waiting wake was heard */
 static volatile bool s_turn_end_req;   /* muse_voice ended the hands-free turn itself */
+static volatile bool s_quiet;          /* wake task: quiet hours active (output only, never listening) */
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+static int64_t s_quiet_checked_us;     /* wake task only */
+static volatile bool s_quiet_recheck;  /* settings changed: bypass 1 s cache */
+#endif
 
 const char *muse_wakeword_runner_kind(void)
 {
@@ -124,6 +133,30 @@ bool muse_wakeword_enabled(void)
 bool muse_wakeword_turn_wanted(uint32_t disables)
 {
     return s_started && atomic_load(&s_disables) == disables;
+}
+
+bool muse_wakeword_armed(void)
+{
+    return s_started && s_state_snap == MUSE_WW_ARMED;
+}
+
+bool muse_wakeword_quiet(void)
+{
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    /* Settings computes it from the clock directly, so quiet output rules
+     * apply even before/without wake listening. s_quiet is the wake task's
+     * once-a-second copy for transition logging. */
+    return muse_settings_quiet_hours_active();
+#else
+    return false;
+#endif
+}
+
+void muse_wakeword_refresh_quiet(void)
+{
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    s_quiet_recheck = true;
+#endif
 }
 
 bool muse_wakeword_listening(void)
@@ -343,14 +376,48 @@ static void tick(const muse_wakeword_input_t *in)
     }
 }
 
+/* Quiet hours, checked once a second in the wake task for transition
+ * logging. No clock yet means not quiet: the persisted opt-in and listening
+ * indicator are still the privacy gate, and a first boot is not silently
+ * muted. Quiet never gates the detector. */
+static bool quiet_now(void)
+{
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+    int64_t now = esp_timer_get_time();
+    if (!s_quiet_recheck && s_quiet_checked_us && now - s_quiet_checked_us < 1000000) {
+        return s_quiet;
+    }
+    s_quiet_recheck = false;
+    s_quiet_checked_us = now;
+    muse_wakeword_quiet_hours_t q = muse_settings_wakeword_quiet_hours();
+    /* No phone sets this gadget's clock: SNTP is the quiet-hours clock. */
+    if (q.enabled && muse_wifi_connected()) muse_clock_ensure_sntp();
+    bool quiet = muse_settings_quiet_hours_active();
+    if (quiet != s_quiet) {
+        ESP_LOGI(TAG, "quiet hours %s (%s %02d:%02d-%02d:%02d local): Hey Muse still listens, "
+                      "speech %s, LEDs dim, servos minimal; push-to-talk follows the same rule",
+                 quiet ? "started" : "ended", q.enabled ? "on" : "off",
+                 q.start_min / 60, q.start_min % 60, q.end_min / 60, q.end_min % 60,
+                 q.speak_override ? "allowed by override" : "muted/text-only");
+        muse_state_nudge();   /* board/UI pick up dim/minimal output at once */
+    }
+    s_quiet = quiet;
+    return quiet;
+#else
+    return false;
+#endif
+}
+
 /* Wake task only: turn the published desire flags into transitions
  * on the pre-roll ring, core, and runner. Outside init this is the one place
  * those objects are mutated, so no other task can race them. */
 static void apply_requests(void)
 {
     s_listen_gen = atomic_load(&s_disables);   /* before s_enabled: muse_wakeword_set_enabled() writes them the other way */
-    if (s_enabled != s_applied_enabled) {
-        bool on = s_enabled;
+    (void)quiet_now();   /* transition log only: quiet never pauses Hey Muse */
+    bool wanted = s_enabled;
+    if (wanted != s_applied_enabled) {
+        bool on = wanted;
         if (on) {
             /* Re-enabled while a disable is still closing a capture:
              * let the core post its up/submit first, then reset. */
@@ -532,7 +599,9 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
         .energy_endpointing = true,
     };
     muse_wakeword_core_init(&s_core, &core_cfg);
-    s_enabled = s_applied_enabled = muse_settings_wakeword_on();
+    s_enabled = muse_settings_wakeword_on();
+    (void)quiet_now();
+    s_applied_enabled = s_enabled;
     ww_runner_set_listening(s_runner, s_applied_enabled);
     if (xTaskCreatePinnedToCoreWithCaps(wake_task, "muse_wake", WAKE_TASK_STACK, NULL,
                                         WAKE_TASK_PRIO, NULL, MUSE_AUDIO_CORE,
@@ -553,7 +622,8 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
     }
     s_started = true;
     ESP_LOGI(TAG, "wake word ready: runner=%s, listening %s", muse_wakeword_runner_kind(),
-             s_enabled ? "on (saved opt-in)" : "off (Settings > Sound or wake.on turns it on)");
+             !s_enabled ? "off (Settings > Sound or wake.on turns it on)" :
+             s_quiet ? "on (saved opt-in, quiet hours: silent/dim/minimal output)" : "on (saved opt-in)");
     return ESP_OK;
 }
 
@@ -567,6 +637,16 @@ void muse_wakeword_status(muse_wakeword_status_t *out)
     *out = (muse_wakeword_status_t){
         .enabled = muse_wakeword_enabled(),
         .listening = muse_wakeword_listening(),
+        .quiet = muse_wakeword_quiet(),
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+        .quiet_enabled = muse_settings_wakeword_quiet_hours().enabled,
+        .quiet_speak_override = muse_settings_wakeword_quiet_hours().speak_override,
+        .quiet_speech_muted = muse_settings_quiet_speech_muted(),
+        .quiet_start_min = muse_settings_wakeword_quiet_hours().start_min,
+        .quiet_end_min = muse_settings_wakeword_quiet_hours().end_min,
+#endif
+        .voice_replies = muse_settings_voice_replies(),
+        .armed = muse_wakeword_armed(),
         .runner = muse_wakeword_runner_kind(),
         .state = s_state_snap,
         .wakes = s_stats_snap.wakes,

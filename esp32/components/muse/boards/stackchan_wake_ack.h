@@ -1,0 +1,146 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* "Hey Muse" acknowledgement variants, outside quiet hours only.
+ * One wake in four gets the fast ack snap; the other three get the
+ * slower curious tilt. Both go up and to Stack-Chan's left. The choice
+ * is made once, when the wake arms, from one random draw. The draw
+ * is mixed (a splitmix-style finaliser) and the top two bits taken,
+ * so the choice never rests on the hardware RNG's low bits alone:
+ * exactly one mixed bucket in four is ack, and tests can pin the draw
+ * (0 is ack, 1 is curious). */
+typedef enum {
+    SC_WAKE_ACK = 0,      /* fast snap, bright blue pulse decaying to a 30% afterglow */
+    SC_WAKE_CURIOUS = 1,  /* slower smooth tilt, peaceful blue wave */
+} sc_wake_variant_t;
+
+static inline uint32_t sc_wake_variant_bucket(uint32_t draw)
+{
+    uint32_t x = draw;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    return x >> 30;
+}
+
+static inline sc_wake_variant_t sc_wake_variant_choose(uint32_t draw)
+{
+    return sc_wake_variant_bucket(draw) == 0 ? SC_WAKE_ACK : SC_WAKE_CURIOUS;
+}
+
+/* Servo raw-step offsets from centre (0.3125 degrees a step).
+ * Ack keeps its long-standing pose, about yaw -18 / pitch +8.
+ * Curious is the servo-skill pose, yaw -25 / pitch +10. */
+#define SC_WAKE_ACK_YAW_STEPS      (-58)
+#define SC_WAKE_ACK_PITCH_STEPS    26
+#define SC_WAKE_CURIOUS_YAW_STEPS  (-80)
+#define SC_WAKE_CURIOUS_PITCH_STEPS 32
+
+/* Curious eases in over this long; ack is sent at once. */
+#define SC_WAKE_CURIOUS_MS 700
+
+/* Smoothstep progress 0..1 for curious, from elapsed milliseconds. */
+static inline float sc_wake_curious_ease(int64_t elapsed_ms)
+{
+    if (elapsed_ms <= 0) {
+        return 0.0f;
+    }
+    if (elapsed_ms >= SC_WAKE_CURIOUS_MS) {
+        return 1.0f;
+    }
+    float x = (float)elapsed_ms / (float)SC_WAKE_CURIOUS_MS;
+    return x * x * (3.0f - 2.0f * x);
+}
+
+static inline int sc_wake_lerp(int from, int to, float ease)
+{
+    float v = (float)from + ((float)to - (float)from) * ease;
+    return (int)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+}
+
+/* LED colours. Ack: a bright blue pulse at the peak below (green kept
+ * low so it reads blue not cyan), decaying smoothly over
+ * SC_WAKE_ACK_DECAY_MS to a dim afterglow hold at
+ * SC_WAKE_ACK_AFTERGLOW_PERCENT (30%) of the peak while the wake is
+ * armed or speech is being captured. When that ends and the head
+ * eases back, the afterglow fades from its current level to dark over
+ * SC_WAKE_ACK_FADE_MS. Curious: peaceful blue wave, gentler and
+ * dimmer, unchanged; its wave is a 0..1 phase from the board's clock. */
+#define SC_WAKE_ACK_PEAK_G              80
+#define SC_WAKE_ACK_PEAK_B              255
+#define SC_WAKE_ACK_AFTERGLOW_PERCENT   30
+#define SC_WAKE_ACK_DECAY_MS            900
+#define SC_WAKE_ACK_FADE_MS             700
+
+/* Smoothstep 0..1 for x clamped to 0..1: gentle at both ends, so the
+ * decay settles into the hold and the fade lands on dark softly. */
+static inline float sc_wake_smoothstep(float x)
+{
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    if (x >= 1.0f) {
+        return 1.0f;
+    }
+    return x * x * (3.0f - 2.0f * x);
+}
+
+/* Ack level as a percent of the peak, from milliseconds since the wake
+ * armed: 100 at the pulse, decaying to the 30% afterglow hold, then
+ * holding there for as long as the wake stays armed or listening. */
+static inline int sc_wake_ack_level_percent(int64_t elapsed_ms)
+{
+    float decay = sc_wake_smoothstep((float)elapsed_ms / (float)SC_WAKE_ACK_DECAY_MS);
+    float level = (float)SC_WAKE_ACK_AFTERGLOW_PERCENT +
+                  (100.0f - (float)SC_WAKE_ACK_AFTERGLOW_PERCENT) * (1.0f - decay);
+    return (int)(level + 0.5f);
+}
+
+/* Fade-out level: from_percent (clamped 0..100, wherever the decay or
+ * hold had reached when the wake ended) down to 0 over
+ * SC_WAKE_ACK_FADE_MS, as the head eases back. */
+static inline int sc_wake_ack_fade_percent(int from_percent, int64_t elapsed_ms)
+{
+    if (from_percent < 0) from_percent = 0;
+    if (from_percent > 100) from_percent = 100;
+    float fade = sc_wake_smoothstep((float)elapsed_ms / (float)SC_WAKE_ACK_FADE_MS);
+    return (int)((float)from_percent * (1.0f - fade) + 0.5f);
+}
+
+/* Ack colour at a level percent of the peak (clamped 0..100), rounded
+ * so the 30% hold is exactly 0,24,77. */
+static inline void sc_wake_ack_rgb(int level_percent, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (level_percent < 0) level_percent = 0;
+    if (level_percent > 100) level_percent = 100;
+    *r = 0;
+    *g = (uint8_t)((SC_WAKE_ACK_PEAK_G * level_percent + 50) / 100);
+    *b = (uint8_t)((SC_WAKE_ACK_PEAK_B * level_percent + 50) / 100);
+}
+
+static inline void sc_wake_curious_rgb(float wave, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (wave < 0.0f) wave = 0.0f;
+    if (wave > 1.0f) wave = 1.0f;
+    *r = 0;
+    *g = (uint8_t)(15.0f + 35.0f * wave);   /* 15..50 */
+    *b = (uint8_t)(60.0f + 70.0f * wave);   /* 60..130, peaceful */
+}

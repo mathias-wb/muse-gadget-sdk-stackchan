@@ -1,0 +1,260 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Licensed under the Apache License, Version 2.0.
+"""Stack-Chan Hey Muse: overlay, quiet hours, Voice replies, acknowledgement."""
+import os, re, shlex, subprocess, tempfile, unittest
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+def read(*p): return (ROOT.joinpath(*p)).read_text()
+
+class StackChanWakeWordTest(unittest.TestCase):
+    def test_overlay_low_sensitivity_quiet_and_timeouts(self):
+        cfg = read("devices", "sdkconfig.muse-m5stack-stackchan-wakeword")
+        for line in [
+            "CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y",
+            "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000",
+            "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000",
+            "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000",
+            "CONFIG_MUSE_WAKEWORD_QUIET_HOURS=y",
+            "CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR=22",
+            "CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR=7",
+            "CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=5",
+        ]:
+            self.assertRegex(cfg, rf"(?m)^{re.escape(line)}$")
+        # Compiling in is the generic overlay's job; listening stays opt-in.
+        self.assertNotIn("CONFIG_MUSE_WAKEWORD_ENABLE=y", cfg)
+        self.assertIn("off by default", cfg)
+        board = read("tools", "muse", "board.sh")
+        self.assertIn("devices/sdkconfig.muse-$profile-wakeword", board)
+        self.assertIn("stackchan) profile=m5stack-stackchan", board)
+
+    def test_quiet_hour_helper_wraps_midnight(self):
+        header = read("components", "muse_wakeword", "include", "muse_wakeword.h")
+        fn = header[header.index("typedef struct muse_wakeword_quiet_hours"):]
+        fn = fn[:fn.index("typedef struct {\n    ww_event_t event;")]
+        harness = "#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n" + fn + r"""
+int main(void) {
+    muse_wakeword_quiet_hours_t q = {true, 22*60+30, 7*60+15, false};
+    assert(muse_wakeword_quiet_hours_valid(q));
+    assert(!muse_wakeword_quiet_minute(22*60+29, q));
+    assert(muse_wakeword_quiet_minute(22*60+30, q));
+    assert(muse_wakeword_quiet_minute(0, q));
+    assert(muse_wakeword_quiet_minute(7*60+14, q));
+    assert(!muse_wakeword_quiet_minute(7*60+15, q));
+    q.enabled = false;
+    assert(muse_wakeword_quiet_hours_valid(q));
+    assert(!muse_wakeword_quiet_minute(0, q));
+    q = (muse_wakeword_quiet_hours_t){true, 13*60, 13*60, false};
+    assert(!muse_wakeword_quiet_hours_valid(q));
+    assert(!muse_wakeword_quiet_minute(13*60, q));
+    q = (muse_wakeword_quiet_hours_t){true, 12*60, 14*60, false};
+    assert(muse_wakeword_quiet_minute(13*60, q));
+    muse_wakeword_quiet_hours_t out;
+    assert(muse_wakeword_quiet_unpack(muse_wakeword_quiet_pack(q), &out));
+    assert(out.enabled && out.start_min == 720 && out.end_min == 840 && !out.speak_override);
+    q.speak_override = true;
+    assert(muse_wakeword_quiet_unpack(muse_wakeword_quiet_pack(q), &out));
+    assert(out.speak_override);
+    /* A record packed before the override existed: spare bit clear. */
+    uint32_t old_packed = (0x51u << 24) | (1u << 23) | ((uint32_t)720 << 11) | 840;
+    assert(muse_wakeword_quiet_unpack(old_packed, &out) && !out.speak_override);
+    assert(!muse_wakeword_quiet_unpack(0, &out));
+    assert(muse_wakeword_quiet_hour(22, 22, 7));
+    assert(!muse_wakeword_quiet_hour(7, 22, 7));
+    return 0;
+}
+"""
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"q.c", Path(tmp)/"q"
+            src.write_text(harness)
+            built = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+
+    def test_glue_quiet_never_pauses_wake_capture_or_ptt(self):
+        glue = read("components", "muse", "muse_wakeword_glue.c")
+        self.assertIn("bool wanted = s_enabled;", glue)
+        self.assertNotIn("s_enabled && !quiet", glue)
+        self.assertIn("Hey Muse still listens", glue)
+        self.assertIn("quiet_speech_muted", glue)
+        self.assertIn("voice_replies", glue)
+        self.assertIn("bool muse_wakeword_armed(void)", glue)
+        settings = read("components", "muse", "muse_settings.c")
+        self.assertIn("muse_clock_local(&tm)", settings)
+        clock = read("components", "muse", "muse_clock.c")
+        self.assertIn("muse_clock_ensure_sntp", clock)
+        self.assertIn("1704067200000LL", clock)
+        self.assertIn("london_offset_min", clock)
+        self.assertIn("muse_clock_ensure_sntp()", glue)
+        ui = read("components", "muse", "muse_settings_ui.c")
+        self.assertIn("lv_slider_set_value(sl, saved_min / 15", ui)
+        self.assertIn("lv_obj_set_ext_click_area(quiet_sliders[i], 24)", ui)
+        self.assertIn("muse_settings_quiet_speech_muted", settings)
+        voice = read("components", "muse", "muse_voice.c")
+        self.assertIn("muse_wakeword_enabled()", voice)
+        self.assertNotIn("muse_wakeword_enabled() && !muse_wakeword_quiet()", voice)
+
+    def test_board_acknowledges_armed_wake(self):
+        board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
+        self.assertIn('#include "muse_wakeword_glue.h"', board)
+        self.assertIn("bool wake_armed = muse_wakeword_armed();", board)
+        self.assertIn("wake_armed && quiet_hours", board)
+        self.assertIn("wake_armed && !low_battery", board)
+        self.assertIn("quiet_dim_rgb", board)
+        self.assertIn("quiet hours: head moves are paused", board)
+        self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
+
+    def test_wake_ack_variants_one_in_four(self):
+        header = read("components", "muse", "boards", "stackchan_wake_ack.h")
+        harness = header.replace("#pragma once", "") + r"""
+#include <assert.h>
+int main(void) {
+    /* The mixed bucket is uniform: about one draw in four is ack,
+     * and the choice does not rest on the draw's low bits (draws
+     * sharing low bits land in different buckets). */
+    int acks = 0;
+    for (uint32_t d = 0; d < 100000; d++) {
+        acks += sc_wake_variant_choose(d) == SC_WAKE_ACK;
+    }
+    assert(acks > 23000 && acks < 27000);
+    assert(sc_wake_variant_bucket(0) != sc_wake_variant_bucket(4));
+    assert(sc_wake_variant_choose(0) == SC_WAKE_ACK);
+    assert(sc_wake_variant_choose(1) == SC_WAKE_CURIOUS);
+    assert(sc_wake_variant_choose(2) == SC_WAKE_CURIOUS);
+    assert(sc_wake_variant_choose(3) == SC_WAKE_CURIOUS);
+    /* Both up-left; curious further, yaw -25/pitch +10 in raw steps. */
+    assert(SC_WAKE_ACK_YAW_STEPS == -58 && SC_WAKE_ACK_PITCH_STEPS == 26);
+    assert(SC_WAKE_CURIOUS_YAW_STEPS == -80 && SC_WAKE_CURIOUS_PITCH_STEPS == 32);
+    /* Curious eases: still at start, done at 700 ms, monotonic. */
+    assert(sc_wake_curious_ease(0) == 0.0f);
+    assert(sc_wake_curious_ease(-5) == 0.0f);
+    assert(sc_wake_curious_ease(SC_WAKE_CURIOUS_MS) == 1.0f);
+    assert(sc_wake_curious_ease(100000) == 1.0f);
+    float prev = 0.0f;
+    for (int ms = 0; ms <= SC_WAKE_CURIOUS_MS; ms += 35) {
+        float e = sc_wake_curious_ease(ms);
+        assert(e >= prev && e <= 1.0f);
+        prev = e;
+    }
+    assert(sc_wake_lerp(460, 380, 0.0f) == 460);
+    assert(sc_wake_lerp(460, 380, 1.0f) == 380);
+    assert(sc_wake_lerp(690, 722, 1.0f) == 722);
+    /* Ack: bright blue pulse decaying to a 30% afterglow hold. */
+    assert(SC_WAKE_ACK_AFTERGLOW_PERCENT == 30);
+    assert(SC_WAKE_ACK_DECAY_MS == 900 && SC_WAKE_ACK_FADE_MS == 700);
+    assert(sc_wake_ack_level_percent(-5) == 100);
+    assert(sc_wake_ack_level_percent(0) == 100);
+    assert(sc_wake_ack_level_percent(SC_WAKE_ACK_DECAY_MS / 2) == 65);
+    assert(sc_wake_ack_level_percent(SC_WAKE_ACK_DECAY_MS) == 30);
+    assert(sc_wake_ack_level_percent(100000) == 30);   /* holds, never pulses again */
+    int prev_level = 100;
+    for (int ms = 0; ms <= SC_WAKE_ACK_DECAY_MS; ms += 30) {
+        int level = sc_wake_ack_level_percent(ms);
+        assert(level <= prev_level && level >= 30);
+        prev_level = level;
+    }
+    /* Fade as the head eases back: from the hold, or mid-decay, to dark. */
+    assert(sc_wake_ack_fade_percent(30, -5) == 30);
+    assert(sc_wake_ack_fade_percent(30, 0) == 30);
+    assert(sc_wake_ack_fade_percent(30, SC_WAKE_ACK_FADE_MS / 2) == 15);
+    assert(sc_wake_ack_fade_percent(30, SC_WAKE_ACK_FADE_MS) == 0);
+    assert(sc_wake_ack_fade_percent(30, 100000) == 0);
+    assert(sc_wake_ack_fade_percent(100, SC_WAKE_ACK_FADE_MS / 2) == 50);
+    assert(sc_wake_ack_fade_percent(999, 0) == 100);
+    assert(sc_wake_ack_fade_percent(-9, 0) == 0);
+    uint8_t r, g, b;
+    sc_wake_ack_rgb(100, &r, &g, &b);
+    assert(r == 0 && g == 80 && b == 255 && g < b);
+    sc_wake_ack_rgb(SC_WAKE_ACK_AFTERGLOW_PERCENT, &r, &g, &b);
+    assert(r == 0 && g == 24 && b == 77);   /* exactly 30% of the peak, rounded */
+    sc_wake_ack_rgb(0, &r, &g, &b);
+    assert(r == 0 && g == 0 && b == 0);
+    /* Curious peaceful wave unchanged, and dimmer than the ack peak. */
+    sc_wake_curious_rgb(1.0f, &r, &g, &b);
+    assert(r == 0 && b == 130 && g < b);
+    sc_wake_curious_rgb(0.0f, &r, &g, &b);
+    assert(b == 60);
+    /* Out-of-range levels/phases clamp, never wrap. */
+    sc_wake_ack_rgb(999, &r, &g, &b); assert(g == 80 && b == 255);
+    sc_wake_ack_rgb(-9, &r, &g, &b); assert(g == 0 && b == 0);
+    sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(b == 60);
+    return 0;
+}
+"""
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"w.c", Path(tmp)/"w"
+            src.write_text(harness)
+            built = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                    "-Wformat-truncation=2", str(src), "-o", str(exe)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+        board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
+        for phrase in ["sc_wake_variant_choose(draw)", "esp_random()",
+                       "sc_wake_variant_bucket(draw)", "wake_armed_was",
+                       "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
+                       "sc_wake_ack_rgb", "sc_wake_curious_rgb",
+                       "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",
+                       "wake_ack_lit", "wake_curious_lit", "wake_ack_fading",
+                       "wake_ack_count", "unread_masked",
+                       "wake_armed && unread", "low_battery || unread",
+                       "MUSE_MODE_ERROR || mode == MUSE_MODE_OFF",
+                       "wake_armed && quiet_hours", "leds_pattern(0, 6, QUIET_LED_MAX)"]:
+            self.assertIn(phrase, board)
+
+    def test_quiet_hours_programmable_in_settings(self):
+        settings = read("components", "muse", "muse_settings.c")
+        for phrase in ["MUSE_SETTINGS_KEY_WAKEWORD_QUIET", "nvs_get_u32", "nvs_set_u32",
+                       "CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR * 60",
+                       "CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR * 60",
+                       "muse_wakeword_quiet_hours_valid(q)",
+                       "muse_settings_voice_replies", "muse_settings_set_voice_replies",
+                       "muse_settings_voice_replies_muted"]:
+            self.assertIn(phrase, settings)
+        self.assertIn("voice_reply", read("components", "muse", "muse_owner_keys.h"))
+        ui = read("components", "muse", "muse_settings_ui.c")
+        for phrase in ['switch_row(list, "Quiet hours"', '"Quiet starts"', '"Quiet ends"',
+                       'switch_row(list, "Voice replies"', 'switch_row(list, "Speak in quiet hours"',
+                       "no spoken voice at all", "Hey Muse still listens",
+                       "0, 95", "Start and end must differ", "Quiet now until",
+                       "muse_settings_set_wakeword_quiet_hours",
+                       "muse_settings_set_voice_replies"]:
+            self.assertIn(phrase, ui)
+        glue = read("components", "muse", "muse_wakeword_glue.c")
+        self.assertIn("muse_settings_wakeword_quiet_hours()", glue)
+        self.assertIn("muse_settings_quiet_hours_active()", glue)
+        self.assertIn("s_quiet_recheck", glue)
+        inp = read("components", "muse", "muse_input.c")
+        for phrase in ["quiet_start", "quiet_speak_override", "quiet_speech_muted", "voice_replies"]:
+            self.assertIn(phrase, inp)
+
+    def test_quiet_and_voice_replies_mute_speech_not_capture(self):
+        audio = read("components", "muse", "muse_audio.c")
+        voice = read("components", "muse", "muse_voice.c")
+        sound = read("main", "sound_play.c")
+        self.assertIn("muse_audio_write_voice_chained", audio)
+        self.assertIn("muse_settings_voice_replies_muted()", audio)
+        self.assertIn("muse_settings_quiet_hours_active()", audio)
+        self.assertIn("muse_audio_write_voice_end", audio)
+        self.assertIn("muse_voice_stream_muted", voice)
+        self.assertIn("muse_voice_clip_muted", voice)
+        self.assertIn(".voice_reply = allow_next", voice)
+        self.assertIn("stream ? muse_voice_stream_muted() : muse_voice_clip_muted()", sound)
+        self.assertIn('"text_only"', sound)
+        self.assertIn("generic sounds stay muted", sound)
+
+    def test_docs_privacy_and_no_call_streaming(self):
+        doc = read("devices", "m5stack-stackchan.md")
+        for phrase in ["MUSE_WAKEWORD=1", "Settings > Sound > Wake word",
+                       "false wake with no speech sends nothing",
+                       "does not add", "22:00-07:00", "Settings > Sound > Quiet hours", "quarter-hour",
+                       "never pause Hey Muse", "Voice replies", "Speak in quiet",
+                       "30% afterglow hold", "0,24,77", "fades to dark",
+                       "battery gauge is unread", "never the pulse",
+                       "go black at once", "error\nends the afterglow"]:
+            self.assertIn(phrase, doc)
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,8 +59,9 @@ typedef enum {
     MUSE_SETTING_AVATAR,
 #endif
 #if CONFIG_MUSE_WAKEWORD_ENABLE
-    MUSE_SETTING_WAKEWORD,      /* the wake word opt-in changed */
+    MUSE_SETTING_WAKEWORD,      /* the wake word opt-in or quiet hours changed */
 #endif
+    MUSE_SETTING_VOICE_REPLIES, /* spoken replies on/off changed */
     MUSE_SETTING_TALK,
     MUSE_SETTING_HAPTICS,
     MUSE_SETTING_DEVELOPER,
@@ -146,8 +147,36 @@ bool muse_settings_ble_on(void);
 /* StopWatch: false selects realtime PTT; true selects voice notes only. */
 bool muse_settings_voice_notes(void);
 void muse_settings_set_voice_notes(bool on);
+/* Settings > Sound > Voice replies. Default on, persisted in NVS. Off means
+ * spoken replies are silent and text-only at all times, independently of
+ * quiet hours and the speaker switch/volume. Other sounds are unaffected
+ * unless quiet hours or the speaker setting mutes them. Any task, but
+ * not from a critical section or ISR (first use may read NVS). */
+bool muse_settings_voice_replies(void);
+void muse_settings_set_voice_replies(bool on);
+/* Quiet hours are active now (false without the feature or a set clock),
+ * whether or not wake listening is opted in. Any task, but not from a
+ * critical section or ISR (first use may read NVS; always reads clock). */
+bool muse_settings_quiet_hours_active(void);
+/* Quiet hours mute the speaker now: active without the explicit
+ * "Speak in quiet hours" override. The override is for speech only:
+ * generic sounds stay muted while quiet hours are active. Any task,
+ * but not from a critical section or ISR. */
+bool muse_settings_quiet_speech_muted(void);
+/* A spoken reply would be silent now: Voice replies off, or quiet speech
+ * muted. The quiet override never overrides Voice replies off. Any
+ * task, but not from a critical section or ISR. */
+bool muse_settings_voice_replies_muted(void);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 bool muse_settings_wakeword_on(void);   /* hands-free listening opt-in; default off */
+#endif
+#if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
+typedef struct muse_wakeword_quiet_hours muse_wakeword_quiet_hours_t; /* muse_wakeword.h */
+/* Settings > Sound > Quiet hours. Persisted in NVS; defaults are
+ * the board overlay's start/end hours (Stack-Chan: 22:00-07:00), enabled. */
+muse_wakeword_quiet_hours_t muse_settings_wakeword_quiet_hours(void);
+/* False, changing nothing, for invalid times or an enabled equal start/end. */
+bool muse_settings_set_wakeword_quiet_hours(muse_wakeword_quiet_hours_t q);
 #endif
 /* With CONFIG_MUSE_APP_VIEW, Apps in Settings (off until the person turns
  * them on): whether the gadget runs the apps their Muse makes. Changing it
