@@ -499,6 +499,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="tts executable (default: $SPEAK_STREAM_TTS or tts)")
     parser.add_argument("--force", action="store_true",
                         help="overwrite an existing MP3/sidecar pair")
+    parser.add_argument("--detach", action="store_true",
+                        help="prepare the MP3/sidecar, print started, and exit "
+                             "at once while synthesis continues detached "
+                             "(log at <output>.log); issue media.stream_file "
+                             "immediately, never wait for synthesis")
     parser.add_argument("--progress", action="store_true",
                         help="also print a JSON progress line per sidecar update")
     parser.add_argument("--verbose", action="store_true",
@@ -545,6 +550,48 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     try:
+        if args.detach:
+            # Prepare synchronously so refusals are reported to the caller
+            # and the gadget is never pointed at a missing file. Then fork:
+            # the parent prints started and exits immediately, so there is
+            # no background process for the caller to wait on before issuing
+            # media.stream_file. Waiting for synthesis to finish before
+            # issuing that command was the whole first-speech delay: the
+            # gadget itself queues its first segment after ~11 KB.
+            # Validate everything deterministic before truncating or forking,
+            # so the caller never sees started for a stream that cannot run.
+            command = build_tts_command(args)
+            if shutil.which(command[0]) is None and not (
+                os.path.sep in command[0] and os.access(command[0], os.X_OK)
+            ):
+                emit("error", args.output, output, "error", 0,
+                     error=f"tts executable not found: {command[0]}")
+                return EXIT_FAILED
+            import fcntl
+            output.parent.mkdir(parents=True, exist_ok=True)
+            log_fd = fcntl.fcntl(os.open(str(output) + ".log",
+                                         os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                                         0o644),
+                                 fcntl.F_DUPFD_CLOEXEC, 3)
+            devnull = fcntl.fcntl(os.open(os.devnull, os.O_RDONLY),
+                                  fcntl.F_DUPFD_CLOEXEC, 3)
+            fd = prepare_output(output, args.force)
+            os.close(fd)
+            pid = os.fork()
+            if pid:
+                os.close(log_fd)
+                os.close(devnull)
+                emit("started", args.output, output, "streaming", 0,
+                     pieces=len(split_text(text)), detached_pid=pid)
+                return EXIT_OK
+            os.setsid()
+            os.dup2(devnull, 0)
+            os.dup2(log_fd, 1)
+            os.dup2(log_fd, 2)
+            os.close(log_fd)
+            os.close(devnull)
+            args.force = True   # already prepared above; reopen for append
+            return stream_speech(args, text, output)
         return stream_speech(args, text, output)
     except Refused as exc:
         emit("error", args.output, output, "error", 0,

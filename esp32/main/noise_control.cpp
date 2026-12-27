@@ -2497,7 +2497,8 @@ static char *build_register_json(void) {
         cJSON *stream_required = cJSON_CreateObject();
         cJSON_AddItemToObject(stream_required, "path", string_param(
             "Growing MP3 on this VM, e.g. workspace/reply.mp3. Start tools/muse/speak_stream.py "
-            "in the background first; it appends TTS MP3 chunks and writes <path>.json state."));
+            "--detach first (it returns at once), then issue this command immediately. "
+            "Never wait for synthesis to finish first: that wait is the whole delay."));
         cJSON *stream_optional = cJSON_CreateObject();
         cJSON_AddItemToObject(stream_optional, "text", string_param(
             "Reply text (plain, max 8192 bytes): shown on Latest Reply, revealed as the audio plays."));

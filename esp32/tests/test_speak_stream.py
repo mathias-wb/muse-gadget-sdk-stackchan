@@ -195,6 +195,24 @@ class SpeakStreamTest(unittest.TestCase):
             "state": "error", "bytes": len(b"FIRST-CHUNK"), "final_size": None,
         })
 
+    def test_detach_returns_at_once_while_synthesis_continues(self) -> None:
+        started = time.monotonic()
+        result = self.run_tool("--detach", "--text", "hello", mode="slow")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        event = self.events(result)[0]
+        self.assertEqual(event["event"], "started")
+        pid = event["detached_pid"]
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and \
+                    self.output.read_bytes() != b"FIRST-CHUNK":
+                time.sleep(0.05)
+            self.assertEqual(self.output.read_bytes(), b"FIRST-CHUNK")
+            self.assertEqual(self.sidecar_doc()["state"], "streaming")
+        finally:
+            os.kill(pid, signal.SIGTERM)
+
     def test_tts_failure_leaves_partial_error_sidecar(self) -> None:
         result = self.run_tool("--text", "boom", mode="fail")
         self.assertEqual(result.returncode, 1)
