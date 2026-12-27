@@ -525,7 +525,7 @@ static int held_still(int at, int n, int yaw, int pitch) {
         const write_t *w = &g_writes[i];
         assert(w->kind != TORQUE || w->value == 1);
         if (w->kind == LED) {
-            assert((w->value >> 11) == 0 && (w->value & 0x1F) != 0);   /* RGB565: no red, some blue */
+            assert((w->value >> 11) <= 1 && (w->value & 0x1F) != 0);   /* listening blue #1A2CFF, dimmed */
             if (first < 0) first = w->value;
             pulsing |= w->value != first;
             leds++;
@@ -2243,12 +2243,15 @@ static void developer_animations(void) {
     const int yellow = led565(168, 118, 0);   /* scaled to the LED maximum */
     assert(last_led(0) == yellow);
 
+    assert(stackchan_animation_run(SC_ANIMATION_DEFAULT_POSE, &why) == ESP_OK);
+    loops(20);
+    assert(last_led(0) == yellow);
     assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
     int at = g_nwrites;
     loops(20);   /* 800 ms: full Purrito orange, head dipping */
     assert(last_led(at) == led565(255, 122, 26));
     assert(count(at, GOAL) > 0);
-    loops(25);   /* past 1.4 s: yellow returns */
+    loops(35);   /* past the return to centre: yellow returns */
     assert(last_led(0) == yellow);
 
     assert(stackchan_animation_run(SC_ANIMATION_SHAKE, &why) == ESP_OK);
@@ -2261,9 +2264,9 @@ static void developer_animations(void) {
         }
     }
     assert(peak >= 28);
-    loops(60);   /* into the 30% red rest */
+    loops(35);   /* into the short 30% red rest, just after the shakes */
     assert(last_led(0) == led565(77, 0, 0));
-    loops(60);   /* past 4.8 s: yellow returns */
+    loops(20);   /* past 2.4 s: yellow returns, not seconds later */
     assert(last_led(0) == yellow);
 
     assert(stackchan_animation_run(SC_ANIMATION_GREET, &why) == ESP_OK);
@@ -2294,6 +2297,66 @@ static void developer_animations(void) {
     g_quiet_hours = true;
     assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) != ESP_OK && why);
     g_quiet_hours = false;
+}
+
+/* The boot greet waits for the first power reading: unread at start-up
+ * it does not fire (the old one-shot check read exactly that state and
+ * skipped every boot), and once a healthy reading lands in the first
+ * idle it runs green with its nod. */
+static void boot_greet_waits_for_power(void) {
+    g_fake = true;
+    g_now = 1000000;
+    g_usb = false;
+    g_pct = -1;
+    g_mv = 0;
+    g_mode = MUSE_MODE_BOOT;
+    start();
+    int at = g_nwrites;
+    loops(10);
+    for (int i = at; i < g_nwrites; i++) {
+        assert(g_writes[i].kind != LED || g_writes[i].value == 0);
+    }
+    g_pct = 80;
+    g_mv = 4000;
+    g_mode = MUSE_MODE_IDLE;
+    at = g_nwrites;
+    loops(15);
+    bool green = false;
+    for (int i = at; i < g_nwrites; i++) {
+        green |= g_writes[i].kind == LED && g_writes[i].value == led565(0, 255, 0);
+    }
+    assert(green && count(at, GOAL) > 0);
+}
+
+/* On battery, a brief voltage sag under the servos and LEDs does not
+ * cancel an animation; a sustained low voltage still does. */
+static void animation_battery_sag(void) {
+    g_fake = true;
+    g_now = 1000000;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(40);   /* settled */
+    g_usb = false;
+    g_pct = 70;
+    g_mv = 4000;
+    loops(2);
+    const char *why = NULL;
+    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
+    int at = g_nwrites;
+    g_mv = 3400;   /* one sagging sample, held for its sample period */
+    loops(10);
+    assert(count(at, GOAL) > 0);
+    assert(last_led(at) == led565(255, 122, 26));
+    g_mv = 4000;
+    loops(30);   /* the nod finishes */
+    /* Sustained low voltage: the guard still ends it. */
+    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
+    loops(2);
+    g_mv = 3400;
+    at = g_nwrites;
+    loops(90);   /* sustained across samples: the guard trips */
+    assert(last_led(at) == 0);
+    assert(count_of(at, TORQUE, SERVO_ID_YAW, 0) >= 1);
 }
 
 static void top_touch_clears(void) {
@@ -2334,6 +2397,30 @@ static void top_touch_clears(void) {
     assert(count(at, LED) >= 1 && last_led(at) == 0);
     loops(5);
     assert(last_led(at) == 0);   /* stays cleared */
+    /* A tap mid-animation stops the head move too, not only its light. */
+    const char *why2 = NULL;
+    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why2) == ESP_OK);
+    loops(5);
+    g_top_touch = 0x08;
+    loops(3);
+    g_top_touch = 0x00;
+    loops(2);
+    loops(40);   /* idle settles at centre */
+    at = g_nwrites;
+    loops(20);
+    assert(count(at, GOAL) == 0 && last_led(0) == 0);
+    /* And a tap stops the celebration dance and its rainbow. */
+    assert(stackchan_animation_run(SC_ANIMATION_CELEBRATION, &why2) == ESP_OK);
+    loops(10);
+    assert(last_led(0) != 0);
+    g_top_touch = 0x08;
+    loops(3);
+    g_top_touch = 0x00;
+    loops(2);
+    loops(40);
+    at = g_nwrites;
+    loops(20);
+    assert(count(at, GOAL) == 0 && last_led(0) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -2393,6 +2480,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "wake_afterglow_idle_black")) wake_afterglow_idle_black();
     else if (!strcmp(argv[1], "celebration")) celebration_rainbow();
     else if (!strcmp(argv[1], "developer_animations")) developer_animations();
+    else if (!strcmp(argv[1], "boot_greet")) boot_greet_waits_for_power();
+    else if (!strcmp(argv[1], "animation_sag")) animation_battery_sag();
     else if (!strcmp(argv[1], "top_touch")) top_touch_clears();
     else return 2;
     return 0;
@@ -2417,7 +2506,7 @@ class StackChanMotionTest(unittest.TestCase):
                  "stackchan_set_leds_frame", "stackchan_set_leds_rgb", "motion_park", "muse_cancel_locked", "muse_log_cancel", "muse_cancel",
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
-                 "stackchan_move", "muse_light_level",
+                 "stackchan_move_gen", "stackchan_move", "muse_light_level",
                  "stackchan_lights", "stackchan_animation_run", "animation_light",
                  "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
@@ -2583,6 +2672,12 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_developer_animations_run_over_a_notification_and_restore_it(self):
         self.run_case("developer_animations")
+
+    def test_the_boot_greet_waits_for_the_first_power_reading(self):
+        self.run_case("boot_greet")
+
+    def test_a_brief_battery_sag_does_not_cancel_an_animation(self):
+        self.run_case("animation_sag")
 
     def test_a_top_tap_clears_the_notification_colour(self):
         self.run_case("top_touch")

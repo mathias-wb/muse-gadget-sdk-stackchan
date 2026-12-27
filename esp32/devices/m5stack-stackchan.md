@@ -245,13 +245,14 @@ order of safety; the camera will be explicit-capture only.
 ### 5b. Developer animations
 
 Settings > Developer > Animations (Developer mode: five taps on About's
-FW card) runs the six named animations on the spot, so each can be
-judged in the situation it is meant for. Greet centres the head and
+FW card) runs the named animations on the spot, so each can be
+judged in the situation it is meant for. Default pose, the first
+row, travels back to centre, and every animation finishes there.
+Greet centres the head and
 nods once in green, and also runs once when Stack-Chan first turns on
 (outside quiet hours, on USB or a battery known not to be low). Nod is
 two nods in Purrito orange, #FF7A1A. Shake is the no/error sign: two
-shakes with two red pulses that settle to a 30% red rest for a few
-seconds. Curious is the wake curious tilt with its peaceful wave, and
+shakes with two red pulses that settle briefly to a 30% red rest. Curious is the wake curious tilt with its peaceful wave, and
 ack is the wake ack snap with its bright pulse decaying to the 30%
 afterglow; both use the listening blue #1A2CFF. Celebration is the
 rainbow dance, which keeps priority over every other light setting.

@@ -241,6 +241,7 @@ static bool s_body_fault;   /* the body's power couldn't be confirmed at boot: s
  * head, driven by the base's PY32). */
 #define MUSE_LIGHT_MAX         168
 static void muse_cancel(void);
+static bool muse_cancel_locked(bool light);
 
 /* -------------------------------------------------------------------------
  * Feetech SCS0009 Serial Bus Servo Driver (with Pitch Stall Protection)
@@ -936,14 +937,21 @@ static void top_touch_poll(int64_t now)
     if (was_on) {
         sc_light_cancel(&s_muse_light);
     }
-    bool animation_was_on = s_animation.on;
+    /* A tap stops the animation itself, head move included, not only
+     * its light: a named animation, or a celebration dance however it
+     * was started. */
+    bool celebration = s_muse_head.running && s_muse_head.cur.kind == SC_MOVE_CELEBRATE;
+    for (int i = 0; i < s_muse_head.n; i++) {
+        celebration |= s_muse_head.queue[(s_muse_head.first + i) % SC_MOVES_MAX].kind ==
+                       SC_MOVE_CELEBRATE;
+    }
+    bool animation_was_on = s_animation.on || celebration;
     if (animation_was_on) {
-        s_animation.on = false;
-        atomic_store(&s_animation_ended, true);
+        (void)muse_cancel_locked(false);
     }
     taskEXIT_CRITICAL(&s_muse_lock);
     ESP_LOGI(TAG, "top touch tap: %s%s", was_on ? "notification colour cleared" : "no notification colour was on",
-             animation_was_on ? ", animation cleared" : "");
+             animation_was_on ? ", animation stopped" : "");
 }
 
 /* One colour per LED: the PY32's LED RAM holds an RGB565 word per LED, so
@@ -1300,8 +1308,9 @@ static void muse_wake(void)
     muse_state_set_asleep(false);
 }
 
-esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg, int move_ms, int hold_ms, int count,
-                         stackchan_move_result_t *out, const char **why)
+static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg, int move_ms,
+                                    int hold_ms, int count, stackchan_move_result_t *out, const char **why,
+                                    unsigned gen, bool check_gen)
 {
     static const sc_move_kind_t kinds[] = {
         [STACKCHAN_LOOK] = SC_MOVE_LOOK, [STACKCHAN_NOD] = SC_MOVE_NOD,
@@ -1354,9 +1363,18 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
     muse_mode_t mode = muse_state_mode(NULL);   /* as it queues: listening or the goodbye may have begun */
     bool low = s_muse_low, off = atomic_load(&s_motion_req) != 0 || mode == MUSE_MODE_OFF;
     bool listening = muse_head_still(mode);
-    bool queued = !low && !off && !listening && !quiet &&
+    /* An animation's moves queue only if nothing cancelled or replaced
+     * it since it was armed (a top tap, say): the generation is checked
+     * here, inside the lock at push time, so the cancel cannot land
+     * between the check and the push. */
+    bool cancelled = check_gen && atomic_load(&s_muse_gen) != gen;
+    bool queued = !low && !off && !listening && !quiet && !cancelled &&
                   sc_head_push(&s_muse_head, m, esp_timer_get_time(), &starts);
     taskEXIT_CRITICAL(&s_muse_lock);
+    if (cancelled) {
+        *why = "the animation was stopped";
+        return ESP_ERR_INVALID_STATE;
+    }
     if (low || off || listening || quiet) {
         *why = low ? MUSE_LOW_BATTERY : off ? "Stack-Chan is powering off" : quiet
                    ? "quiet hours: head moves are paused (dim, minimal output; Hey Muse still listens)"
@@ -1377,6 +1395,12 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
     ESP_LOGI(TAG, "Muse's move %d queued: yaw %d, pitch %d, count %d, starts in %d ms", (int)kind, m.yaw, m.pitch,
              m.count, starts);
     return ESP_OK;
+}
+
+esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg, int move_ms, int hold_ms, int count,
+                         stackchan_move_result_t *out, const char **why)
+{
+    return stackchan_move_gen(kind, yaw_deg, pitch_deg, move_ms, hold_ms, count, out, why, 0, false);
 }
 
 /* A colour level scaled to MUSE_LIGHT_MAX, and a dim one no dimmer than the LEDs' RGB565 step (least). */
@@ -1426,7 +1450,7 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
 esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
 {
     static const char *const names[SC_ANIMATION_COUNT] = {
-        "greet", "nod", "shake", "curious", "celebration", "ack",
+        "default pose", "greet", "nod", "shake", "curious", "celebration", "ack",
     };
     *why = NULL;
     if ((unsigned)kind >= SC_ANIMATION_COUNT) {
@@ -1441,44 +1465,51 @@ esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
         *why = no;
         return ESP_ERR_INVALID_STATE;
     }
+    muse_wake();   /* before arming: waking cancels old plans, not this one */
     taskENTER_CRITICAL(&s_muse_lock);
     bool ended = muse_cancel_locked(false);
-    if (kind != SC_ANIMATION_CELEBRATION) {
-        s_animation.on = true;
-        s_animation.kind = kind;
-        s_animation.start_us = esp_timer_get_time();
-        atomic_store(&s_animation_ended, false);
-    }
+    s_animation.on = true;
+    s_animation.kind = kind;
+    s_animation.start_us = esp_timer_get_time();
+    atomic_store(&s_animation_ended, false);
+    unsigned gen = atomic_load(&s_muse_gen);
     taskEXIT_CRITICAL(&s_muse_lock);
     muse_log_cancel(ended, false, "an animation replaces it");
 
     esp_err_t err = ESP_OK;
     switch (kind) {
+    case SC_ANIMATION_DEFAULT_POSE:
+        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 0, 1, NULL, why, gen, true);
+        break;
     case SC_ANIMATION_GREET:
-        err = stackchan_move(STACKCHAN_LOOK, 0, 0, 500, 0, 1, NULL, why);
+        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 500, 0, 1, NULL, why, gen, true);
         if (err == ESP_OK) {
-            err = stackchan_move(STACKCHAN_NOD, 0, 0, 0, 0, 1, NULL, why);
+            err = stackchan_move_gen(STACKCHAN_NOD, 0, 0, 0, 0, 1, NULL, why, gen, true);
         }
         break;
     case SC_ANIMATION_NOD:
-        err = stackchan_move(STACKCHAN_NOD, 0, 0, 0, 0, 2, NULL, why);
+        err = stackchan_move_gen(STACKCHAN_NOD, 0, 0, 0, 0, 2, NULL, why, gen, true);
         break;
     case SC_ANIMATION_SHAKE:
-        err = stackchan_move(STACKCHAN_SHAKE, 0, 0, 0, 0, 2, NULL, why);
+        err = stackchan_move_gen(STACKCHAN_SHAKE, 0, 0, 0, 0, 2, NULL, why, gen, true);
         break;
     case SC_ANIMATION_CURIOUS:
-        err = stackchan_move(STACKCHAN_LOOK, -25, 10, 700, 1400, 1, NULL, why);
+        err = stackchan_move_gen(STACKCHAN_LOOK, -25, 10, 700, 700, 1, NULL, why, gen, true);
         break;
     case SC_ANIMATION_CELEBRATION:
-        err = stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 3, NULL, why);
+        err = stackchan_move_gen(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 3, NULL, why, gen, true);
         break;
     case SC_ANIMATION_ACK:
-        err = stackchan_move(STACKCHAN_LOOK, -18, 8, 120, 1500, 1, NULL, why);
+        err = stackchan_move_gen(STACKCHAN_LOOK, -18, 8, 120, 1680, 1, NULL, why, gen, true);
         break;
     default:
         err = ESP_ERR_INVALID_ARG;
         *why = "no such animation";
         break;
+    }
+    if (err == ESP_OK && kind != SC_ANIMATION_DEFAULT_POSE && kind != SC_ANIMATION_GREET) {
+        /* Every animation finishes back at the default pose. */
+        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 0, 1, NULL, why, gen, true);
     }
     if (err != ESP_OK) {
         taskENTER_CRITICAL(&s_muse_lock);
@@ -1493,7 +1524,10 @@ esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
 
 /* The running animation's LEDs for this loop, over the mode patterns
  * and an explicit colour (which returns afterwards if still on, as
- * after the celebration rainbow). Quiet, low and unread end it. */
+ * after the celebration rainbow). Quiet and a low battery end it. An
+ * unread gauge only masks it, as it masks the rainbow: the timeline
+ * runs on underneath and shows again if a reading returns in time, so
+ * a gauge that goes unread on battery does not kill the animation. */
 static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_hours,
                             bool low_battery, bool unread)
 {
@@ -1501,13 +1535,19 @@ static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_
     bool on = s_animation.on;
     sc_animation_t kind = s_animation.kind;
     int64_t elapsed_ms = on ? (now - s_animation.start_us) / 1000 : 0;
-    if (on && (quiet_hours || low_battery || unread ||
+    if (on && (quiet_hours || low_battery ||
                elapsed_ms >= sc_animation_duration_ms(kind))) {
         s_animation.on = false;
         on = false;
         atomic_store(&s_animation_ended, true);
     }
     taskEXIT_CRITICAL(&s_muse_lock);
+    if (on && unread) {
+        /* Masked dark, not frozen on its last frame. An explicit
+         * colour underneath is redrawn when the animation ends. */
+        leds_pattern(0, 0, 0);
+        return;
+    }
     if (on) {
         atomic_store(&s_animation_ended, false);
         uint8_t rgb[3];
@@ -1535,6 +1575,15 @@ static void stackchan_motion_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "Stack-Chan motion & LED task started (power-save enabled)");
 
+    /* The boot greet is pending only for a task that starts in BOOT.
+     * It is not run here: at this point the first power reading has
+     * usually not landed yet (USB false, percentage and voltage
+     * unknown), so a one-shot check here skipped the greet on every
+     * boot. The loop below runs it once a reading says the battery
+     * is not low, in BOOT or the first IDLE after it. */
+    bool boot_greet_pending = muse_state_mode(NULL) == MUSE_MODE_BOOT;
+    int64_t boot_greet_since_us = esp_timer_get_time();
+
     /* Center servos at startup, unless quiet hours: minimal servos means no
      * centring move and no torque until quiet ends or a mode truly needs it
      * after quiet. The nominal sent pose stays centre. */
@@ -1546,17 +1595,6 @@ static void stackchan_motion_task(void *arg)
         scs_write_pos(SERVO_ID_YAW, YAW_CENTER, 60, 0);
         scs_write_pos(SERVO_ID_PITCH, PITCH_CENTER, 60, 0);
     }
-    muse_power_t power0 = muse_state_power();   /* greet on USB, or on a battery known not to be low */
-    bool power_ok = power0.usb || (power0.battery_pct > 20 && (power0.battery_mv <= 0 || power0.battery_mv > 3500));
-    const char *greet_why = NULL;
-    if (!quiet_start && power_ok && muse_state_mode(NULL) == MUSE_MODE_BOOT &&
-        stackchan_animation_run(SC_ANIMATION_GREET, &greet_why) == ESP_OK) {
-        ESP_LOGI(TAG, "boot greet: green, centre and nod");
-    } else if (power_ok) {
-        uint8_t r = 0, g = 30, b = 45;
-        quiet_dim_rgb(&r, &g, &b);
-        (void)stackchan_set_leds_rgb(r, g, b);
-    }
 
     uint32_t tick = 0;
     muse_mode_t prev_mode = MUSE_MODE_BOOT;
@@ -1566,6 +1604,7 @@ static void stackchan_motion_task(void *arg)
     bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
     bool quiet_hours_was = quiet_start;   /* programmable quiet hours, output only */
     bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
+    int low_mv_loops = 0;   /* consecutive loops at or under 3.5 V on battery */
     int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
     /* Wake acknowledgement variant, chosen once when a wake arms:
      * 1 in 4 fast ack, 3 in 4 curious. Quiet hours use neither. The
@@ -1611,7 +1650,22 @@ static void stackchan_motion_task(void *arg)
         if (!on_battery || power.battery_pct >= 0) {
             low_pct = on_battery && power.battery_pct <= 20;
         }   /* else no percentage (the gauge off, or its control unread): the last one's verdict stands */
-        bool low_battery = on_battery && (low_pct || (power.battery_mv > 0 && power.battery_mv <= 3500));
+        /* A percentage at or under 20% is low at once. Voltage alone
+         * must stay at or under 3.5 V for three seconds of loops:
+         * the power reading is a cached sample refreshed every two
+         * seconds, so the window must outlast one sample, or a
+         * single sagging sample (the servos and LEDs starting
+         * together on battery) would be re-counted and cancel an
+         * animation outright. A genuinely flat cell stays under
+         * the line across samples and still trips the guard. */
+        if (on_battery && power.battery_mv > 0 && power.battery_mv <= 3500) {
+            if (low_mv_loops < 75) {
+                low_mv_loops++;
+            }
+        } else {
+            low_mv_loops = 0;
+        }
+        bool low_battery = on_battery && (low_pct || low_mv_loops >= 75);
         bool unread = on_battery && power.battery_pct < 0 && power.battery_mv <= 0;   /* no reading yet */
         /* Muse moves nothing and lights nothing on a low battery: its plans end, and none queue, together. */
         taskENTER_CRITICAL(&s_muse_lock);
@@ -1643,6 +1697,32 @@ static void stackchan_motion_task(void *arg)
         }
         quiet_hours_was = quiet_hours;
         bool wake_armed = muse_wakeword_armed();   /* one read a loop: every branch below agrees */
+
+        /* The boot greet, once the first power reading is in: green,
+         * centre and nod, in BOOT or the first IDLE after it. Quiet
+         * hours, another mode taking over, or a minute without a
+         * usable reading all drop it rather than greet late. */
+        if (boot_greet_pending) {
+            taskENTER_CRITICAL(&s_muse_lock);
+            bool greet_busy = sc_head_busy(&s_muse_head) || s_animation.on;
+            taskEXIT_CRITICAL(&s_muse_lock);
+            if (quiet_hours || wake_armed || greet_busy ||
+                (mode != MUSE_MODE_BOOT && mode != MUSE_MODE_IDLE) ||
+                now - boot_greet_since_us > 60 * 1000 * 1000) {
+                boot_greet_pending = false;   /* something else has the head: no greet over it */
+            } else if (!low_battery && !unread && !muse_state_asleep() &&
+                       (power.usb || power.battery_mv > 3500 ||
+                        (power.battery_mv <= 0 && power.battery_pct > 20))) {
+                const char *greet_why = NULL;
+                boot_greet_pending = false;
+                if (stackchan_animation_run(SC_ANIMATION_GREET, &greet_why) == ESP_OK) {
+                    ESP_LOGI(TAG, "boot greet: green, centre and nod");
+                } else {
+                    ESP_LOGW(TAG, "boot greet skipped: %s", greet_why ? greet_why : "not now");
+                }
+            }
+        }
+
         if (!wake_armed) {
             wake_armed_was = false;   /* next wake draws its variant afresh */
             wake_suppressed = false;
@@ -1857,17 +1937,23 @@ static void stackchan_motion_task(void *arg)
                              wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)",
                              (unsigned)sc_wake_variant_bucket(draw),
                              wake_ack_count, wake_curious_count);
-                } else if (!wake_eligible_was && wake_variant == SC_WAKE_CURIOUS) {
-                    /* Quiet/low interrupted curious mid-ease: resume the
-                     * ease from here, never snap to the final pose. */
+                } else if (!wake_eligible_was) {
+                    /* Quiet/low interrupted the variant mid-travel:
+                     * resume from here, never snap to the final pose.
+                     * The ack's LED timeline runs on underneath, so
+                     * resuming never re-pulses. */
                     wake_armed_since_us = now;
                     wake_start_yaw = sent_yaw;
                     wake_start_pitch = sent_pitch;
                 }
                 wake_eligible_was = true;
                 if (wake_variant == SC_WAKE_ACK) {
-                    target_yaw = YAW_CENTER + SC_WAKE_ACK_YAW_STEPS;
-                    target_pitch = PITCH_CENTER + SC_WAKE_ACK_PITCH_STEPS;
+                    /* The Developer ack's 120 ms travel up-left. */
+                    float ease = sc_wake_ease((now - wake_armed_since_us) / 1000, SC_WAKE_ACK_MS);
+                    target_yaw = sc_wake_lerp(wake_start_yaw,
+                                              YAW_CENTER + SC_WAKE_ACK_YAW_STEPS, ease);
+                    target_pitch = sc_wake_lerp(wake_start_pitch,
+                                                PITCH_CENTER + SC_WAKE_ACK_PITCH_STEPS, ease);
                 } else {
                     float ease = sc_wake_curious_ease((now - wake_armed_since_us) / 1000);
                     target_yaw = sc_wake_lerp(wake_start_yaw,
@@ -1892,9 +1978,16 @@ static void stackchan_motion_task(void *arg)
                         int level = sc_wake_ack_level_percent((now - wake_ack_since_us) / 1000);
                         sc_wake_ack_rgb(level, &r, &g, &b);
                     } else {
-                        /* Peaceful wave: slow swell, dimmer blue. */
-                        float wave = 0.5f + 0.5f * sinf(t * 2.2f);
-                        sc_wake_curious_rgb(wave, &r, &g, &b);
+                        /* The Developer curious wave, from when the
+                         * tilt started, eased in with it. */
+                        uint8_t rgb[3];
+                        int64_t elapsed_ms = (now - wake_armed_since_us) / 1000;
+                        sc_animation_curious_rgb(elapsed_ms, rgb);
+                        int level = (int)(100.0f * sc_wake_smoothstep(
+                                              (float)elapsed_ms / 250.0f) + 0.5f);
+                        r = (uint8_t)sc_animation_scale(rgb[0], level);
+                        g = (uint8_t)sc_animation_scale(rgb[1], level);
+                        b = (uint8_t)sc_animation_scale(rgb[2], level);
                     }
                     leds_pattern(r, g, b);
                 }
@@ -2014,15 +2107,17 @@ static void stackchan_motion_task(void *arg)
                 if (quiet_hours) {
                     leds_pattern(0, 6, QUIET_LED_MAX);
                 } else {
-                    uint8_t r, g, b;
-                    float wave = 0.5f + 0.5f * sinf(t * 2.2f);
-                    sc_wake_curious_rgb(wave, &r, &g, &b);
-                    leds_pattern(r, g, b);
+                    uint8_t rgb[3];
+                    sc_animation_curious_rgb((now - wake_armed_since_us) / 1000, rgb);
+                    leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
             } else if (!lit) {
-                /* Soft glowing blue LEDs indicating active listening */
-                float pulse = 0.6f + 0.4f * sinf(t * 3.5f);
-                leds_pattern(0, (uint8_t)(25 * pulse), (uint8_t)(90 * pulse));
+                /* Active listening in the same listening blue,
+                 * swelling gently. */
+                uint8_t r, g, b;
+                float wave = 0.5f + 0.5f * sinf(t * 3.5f);
+                sc_wake_curious_rgb(wave, &r, &g, &b);
+                leds_pattern(r, g, b);
             }
             break;
         }

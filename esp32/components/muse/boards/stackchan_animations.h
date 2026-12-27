@@ -26,7 +26,7 @@ extern "C" {
 #endif
 
 /*
- * The six named Stack-Chan animations, as one small catalogue the
+ * The named Stack-Chan animations, as one small catalogue the
  * Developer menu and the boot greet share. The board queues the head
  * move for each one and draws this LED timeline over the mode patterns
  * while it runs; celebration's rainbow is the existing dance's own, so
@@ -39,6 +39,7 @@ extern "C" {
  * Curious and ack are the wake variants, on demand.
  */
 typedef enum {
+    SC_ANIMATION_DEFAULT_POSE,
     SC_ANIMATION_GREET,
     SC_ANIMATION_NOD,
     SC_ANIMATION_SHAKE,
@@ -56,12 +57,13 @@ typedef enum {
 static inline int sc_animation_duration_ms(sc_animation_t kind)
 {
     switch (kind) {
+    case SC_ANIMATION_DEFAULT_POSE: return 600;  /* travel back to centre */
     case SC_ANIMATION_GREET: return 1200;        /* centre, then one nod */
-    case SC_ANIMATION_NOD: return 1400;          /* two nods */
-    case SC_ANIMATION_SHAKE: return 4800;        /* two shakes, then the red rest */
-    case SC_ANIMATION_CURIOUS: return 2100;      /* ease up-left and hold */
-    case SC_ANIMATION_CELEBRATION: return 3600;  /* three dance repeats */
-    case SC_ANIMATION_ACK: return 2400;          /* pulse, afterglow hold, fade */
+    case SC_ANIMATION_NOD: return 2000;          /* two nods, then back to centre */
+    case SC_ANIMATION_SHAKE: return 2400;        /* two shakes, short red rest, centre */
+    case SC_ANIMATION_CURIOUS: return 2000;      /* ease up-left, hold, back to centre */
+    case SC_ANIMATION_CELEBRATION: return 4200;  /* three dance repeats, then centre */
+    case SC_ANIMATION_ACK: return 2400;          /* pulse, afterglow hold, fade, centre */
     default: return 0;
     }
 }
@@ -97,6 +99,17 @@ static inline int sc_animation_shake_percent(int64_t elapsed_ms)
            (int)((100 - SC_ANIMATION_SHAKE_REST_PERCENT) * pulse + 0.5f);
 }
 
+/* Curious's peaceful blue wave, shared by the Developer animation and
+ * the wake/listening variant so the two look the same: one swell about
+ * every 1.4 s from when the tilt starts. The caller applies any
+ * fade-in or fade-out envelope. */
+static inline void sc_animation_curious_rgb(int64_t elapsed_ms, uint8_t rgb[3])
+{
+    int64_t phase = elapsed_ms < 0 ? 0 : elapsed_ms % 1400;
+    float x = phase <= 700 ? (float)phase / 700.0f : (float)(1400 - phase) / 700.0f;
+    sc_wake_curious_rgb(sc_wake_smoothstep(x), &rgb[0], &rgb[1], &rgb[2]);
+}
+
 /* The animation's LED colour elapsed_ms in. False when it is over, and
  * for celebration, whose rainbow the dance itself draws. */
 static inline bool sc_animation_rgb(sc_animation_t kind, int64_t elapsed_ms, uint8_t rgb[3])
@@ -104,6 +117,11 @@ static inline bool sc_animation_rgb(sc_animation_t kind, int64_t elapsed_ms, uin
     int duration = sc_animation_duration_ms(kind);
     if (duration <= 0 || elapsed_ms < 0 || elapsed_ms >= duration) return false;
     switch (kind) {
+    case SC_ANIMATION_DEFAULT_POSE: {
+        int level = sc_animation_envelope(elapsed_ms, duration, 200);
+        rgb[0] = rgb[1] = rgb[2] = (uint8_t)sc_animation_scale(160, level);
+        return true;
+    }
     case SC_ANIMATION_GREET: {
         int level = sc_animation_envelope(elapsed_ms, duration, 250);
         rgb[0] = 0;
@@ -126,24 +144,19 @@ static inline bool sc_animation_rgb(sc_animation_t kind, int64_t elapsed_ms, uin
         return true;
     }
     case SC_ANIMATION_CURIOUS: {
-        /* The peaceful blue wave, one swell about every 1.4 s, eased
-         * in and out with the tilt. */
-        int64_t phase = elapsed_ms % 1400;
-        float x = phase <= 700 ? (float)phase / 700.0f : (float)(1400 - phase) / 700.0f;
-        float wave = sc_wake_smoothstep(x);
-        uint8_t r, g, b;
-        sc_wake_curious_rgb(wave, &r, &g, &b);
+        uint8_t wave_rgb[3];
+        sc_animation_curious_rgb(elapsed_ms, wave_rgb);
         int level = sc_animation_envelope(elapsed_ms, duration, 250);
-        rgb[0] = (uint8_t)sc_animation_scale(r, level);
-        rgb[1] = (uint8_t)sc_animation_scale(g, level);
-        rgb[2] = (uint8_t)sc_animation_scale(b, level);
+        rgb[0] = (uint8_t)sc_animation_scale(wave_rgb[0], level);
+        rgb[1] = (uint8_t)sc_animation_scale(wave_rgb[1], level);
+        rgb[2] = (uint8_t)sc_animation_scale(wave_rgb[2], level);
         return true;
     }
     case SC_ANIMATION_ACK: {
-        int level = elapsed_ms < 1700
+        int level = elapsed_ms < 1800
                         ? sc_wake_ack_level_percent(elapsed_ms)
                         : sc_wake_ack_fade_percent(SC_WAKE_ACK_AFTERGLOW_PERCENT,
-                                                   elapsed_ms - 1700);
+                                                   elapsed_ms - 1800);
         sc_wake_ack_rgb(level, &rgb[0], &rgb[1], &rgb[2]);
         return true;
     }

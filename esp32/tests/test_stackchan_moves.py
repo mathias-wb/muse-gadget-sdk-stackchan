@@ -285,16 +285,17 @@ static void top_touch(void) {
 }
 
 
-/* The six named animations: durations, greet green, nod Purrito orange
+/* The named animations: durations, greet green, nod Purrito orange
  * #FF7A1A, shake's double red pulse resting at 30%, curious and ack in
  * listening blue #1A2CFF, celebration's rainbow left to the dance. */
 static void animations(void) {
     uint8_t rgb[3];
+    assert(sc_animation_duration_ms(SC_ANIMATION_DEFAULT_POSE) == 600);
     assert(sc_animation_duration_ms(SC_ANIMATION_GREET) == 1200);
-    assert(sc_animation_duration_ms(SC_ANIMATION_NOD) == 1400);
-    assert(sc_animation_duration_ms(SC_ANIMATION_SHAKE) == 4800);
-    assert(sc_animation_duration_ms(SC_ANIMATION_CURIOUS) == 2100);
-    assert(sc_animation_duration_ms(SC_ANIMATION_CELEBRATION) == 3600);
+    assert(sc_animation_duration_ms(SC_ANIMATION_NOD) == 2000);
+    assert(sc_animation_duration_ms(SC_ANIMATION_SHAKE) == 2400);
+    assert(sc_animation_duration_ms(SC_ANIMATION_CURIOUS) == 2000);
+    assert(sc_animation_duration_ms(SC_ANIMATION_CELEBRATION) == 4200);
     assert(sc_animation_duration_ms(SC_ANIMATION_ACK) == 2400);
     assert(sc_animation_rgb(SC_ANIMATION_GREET, 600, rgb));
     assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
@@ -305,8 +306,8 @@ static void animations(void) {
     assert(sc_animation_shake_percent(900) == 30);
     assert(sc_animation_shake_percent(1350) == 100);
     assert(sc_animation_shake_percent(1800) == 30);
-    assert(sc_animation_shake_percent(4799) == 30);
-    assert(sc_animation_rgb(SC_ANIMATION_SHAKE, 3000, rgb));
+    assert(sc_animation_shake_percent(2399) == 30);
+    assert(sc_animation_rgb(SC_ANIMATION_SHAKE, 2000, rgb));
     assert(rgb[0] == 77 && rgb[1] == 0 && rgb[2] == 0);   /* 30% red rest */
     assert(sc_animation_rgb(SC_ANIMATION_ACK, 0, rgb));
     assert(rgb[0] == 26 && rgb[1] == 44 && rgb[2] == 255);   /* #1A2CFF */
@@ -315,7 +316,7 @@ static void animations(void) {
     assert(sc_animation_rgb(SC_ANIMATION_CURIOUS, 700, rgb));
     assert(rgb[2] > rgb[1] && rgb[1] > rgb[0] && rgb[2] <= 130);
     assert(!sc_animation_rgb(SC_ANIMATION_CELEBRATION, 100, rgb));
-    assert(!sc_animation_rgb(SC_ANIMATION_NOD, 1400, rgb));
+    assert(!sc_animation_rgb(SC_ANIMATION_NOD, 2000, rgb));
     assert(!sc_animation_rgb(SC_ANIMATION_NOD, -1, rgb));
 }
 

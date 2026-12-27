@@ -3415,13 +3415,13 @@ static void on_dev_sw(lv_event_t *e)
 }
 
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
-/* Developer > Animations: the six named Stack-Chan animations, run on
+/* Developer > Animations: the named Stack-Chan animations, run on
  * the spot so each can be judged in the situation it is meant for. */
 static const char *const ANIMATION_NAMES[SC_ANIMATION_COUNT] = {
-    "Greet", "Nod", "Shake", "Curious", "Celebration", "Ack",
+    "Default pose", "Greet", "Nod", "Shake", "Curious", "Celebration", "Ack",
 };
 static const char *const ANIMATION_VALUES[SC_ANIMATION_COUNT] = {
-    "Green, at boot", "#FF7A1A", "Red, rests 30%", "#1A2CFF", "Rainbow", "#1A2CFF",
+    "Centre", "Green, at boot", "#FF7A1A", "Red, rests 30%", "#1A2CFF", "Rainbow", "#1A2CFF",
 };
 
 static void on_animation(lv_event_t *e)
@@ -3476,7 +3476,7 @@ static void build_dev_page(lv_obj_t *tile)
     {
         lv_obj_t *v;
         s_dev_animations = row(list, NULL, "Animations", &v, on_nav, (void *)&ANIMATIONS);
-        set_text(v, "6");
+        set_text(v, "7");
     }
 #endif
     if (muse_board->audio_init) {
@@ -4832,7 +4832,7 @@ static lv_obj_t *named(const char *what)
     if (!strcmp(what, "dev.animations")) return s_dev_animations;
     if (!strncmp(what, "animation.", 10)) {
         static const char *const names[SC_ANIMATION_COUNT] = {
-            "greet", "nod", "shake", "curious", "celebration", "ack",
+            "default", "greet", "nod", "shake", "curious", "celebration", "ack",
         };
         for (int i = 0; i < SC_ANIMATION_COUNT; i++) {
             if (!strcmp(what + 10, names[i])) return s_animation_rows[i];

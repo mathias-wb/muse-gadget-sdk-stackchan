@@ -54,20 +54,28 @@ static inline sc_wake_variant_t sc_wake_variant_choose(uint32_t draw)
 #define SC_WAKE_CURIOUS_YAW_STEPS  (-80)
 #define SC_WAKE_CURIOUS_PITCH_STEPS 32
 
-/* Curious eases in over this long; ack is sent at once. */
+/* Curious eases in over this long. Ack travels over SC_WAKE_ACK_MS,
+ * the Developer animation's look travel, so the wake and Developer
+ * versions move the same way. */
 #define SC_WAKE_CURIOUS_MS 700
+#define SC_WAKE_ACK_MS 120
 
-/* Smoothstep progress 0..1 for curious, from elapsed milliseconds. */
-static inline float sc_wake_curious_ease(int64_t elapsed_ms)
+/* Smoothstep progress 0..1 over duration_ms, from elapsed milliseconds. */
+static inline float sc_wake_ease(int64_t elapsed_ms, int duration_ms)
 {
     if (elapsed_ms <= 0) {
         return 0.0f;
     }
-    if (elapsed_ms >= SC_WAKE_CURIOUS_MS) {
+    if (elapsed_ms >= duration_ms) {
         return 1.0f;
     }
-    float x = (float)elapsed_ms / (float)SC_WAKE_CURIOUS_MS;
+    float x = (float)elapsed_ms / (float)duration_ms;
     return x * x * (3.0f - 2.0f * x);
+}
+
+static inline float sc_wake_curious_ease(int64_t elapsed_ms)
+{
+    return sc_wake_ease(elapsed_ms, SC_WAKE_CURIOUS_MS);
 }
 
 static inline int sc_wake_lerp(int from, int to, float ease)
