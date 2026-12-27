@@ -97,6 +97,12 @@ STDERR_TAIL_BYTES = 4096
 LONG_TEXT_CHARS = 240
 FIRST_TEXT_CHARS = 160
 LATER_TEXT_CHARS = 320
+# A piece that fails before producing any audio (the voice service being
+# overloaded is the seen case) is retried with backoff: nothing of that
+# piece is in the MP3 yet, so the retry cannot duplicate speech. A piece
+# that already produced audio is never retried.
+RETRY_DELAYS = (2.0, 5.0, 10.0)   # inside the gadget 90 s no-growth window
+RETRYABLE = ("overloaded", "over capacity", "429", "503", "temporarily")
 
 
 class Refused(Exception):
@@ -381,7 +387,12 @@ def stream_speech(args: argparse.Namespace, text: str, output: Path) -> int:
         last_update = time.monotonic()
         started_at = last_update
         first_byte_at = None
-        for piece_index, piece in enumerate(pieces):
+        piece_index = 0
+        attempt = 0
+        while piece_index < len(pieces):
+            piece = pieces[piece_index]
+            if error is None and interrupted:
+                error = f"interrupted by signal {interrupted[0]}"
             if error is not None:
                 break
             tts_exit = None
@@ -450,6 +461,25 @@ def stream_speech(args: argparse.Namespace, text: str, output: Path) -> int:
                 error = f"tts exited {tts_exit}" + (f": {detail}" if detail else "")
             elif error is None and piece_bytes == 0:
                 error = "tts produced no audio"
+            if error is not None and piece_bytes == 0 and not interrupted \
+                    and attempt < len(RETRY_DELAYS) and any(
+                        word in error.lower() for word in RETRYABLE):
+                delay = RETRY_DELAYS[attempt]
+                delays = os.environ.get("SPEAK_STREAM_RETRY_DELAYS")
+                if delays:
+                    try:
+                        delay = float(delays.split(",")[attempt])
+                    except (IndexError, ValueError):
+                        pass
+                emit("retry", args.output, output, "streaming", byte_count,
+                     piece=piece_index, attempt=attempt + 1, delay_s=delay,
+                     error=error)
+                error = None
+                attempt += 1
+                time.sleep(delay)
+                continue
+            attempt = 0
+            piece_index += 1
     finally:
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)

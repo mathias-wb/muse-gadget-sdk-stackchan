@@ -50,6 +50,12 @@ if mode == "fail":
     sys.stdout.buffer.flush()
     print("synthesis blew up", file=sys.stderr)
     sys.exit(7)
+if mode == "flaky":
+    marker = os.environ["FAKE_TTS_MARKER"]
+    if not os.path.exists(marker):
+        open(marker, "w").close()
+        print("cTTS synthesis failed (overloaded)", file=sys.stderr)
+        sys.exit(1)
 if mode == "empty":
     sys.exit(0)
 if mode == "slow":
@@ -82,7 +88,8 @@ class SpeakStreamTest(unittest.TestCase):
     def run_tool(self, *extra: str, stdin: str = "", mode: str = "ok",
                  output: Path | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ, FAKE_TTS_RECORD=str(self.record),
-                   FAKE_TTS_MODE=mode)
+                   FAKE_TTS_MODE=mode, FAKE_TTS_MARKER=str(self.dir / "flaky"),
+                   SPEAK_STREAM_RETRY_DELAYS="0,0,0")
         return subprocess.run(
             [sys.executable, str(TOOL), "--tts", str(self.fake_tts),
              "-o", str(output or self.output), *extra],
@@ -224,6 +231,14 @@ class SpeakStreamTest(unittest.TestCase):
         self.assertEqual(error["event"], "error")
         self.assertEqual(error["tts_exit"], 7)
         self.assertIn("synthesis blew up", error["error"])
+
+    def test_overloaded_piece_with_no_audio_is_retried(self) -> None:
+        result = self.run_tool("--text", "hello again", mode="flaky")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), FULL_AUDIO)
+        self.assertEqual([e["event"] for e in self.events(result)],
+                         ["started", "retry", "first_byte", "done"])
+        self.assertEqual(self.sidecar_doc()["state"], "done")
 
     def test_empty_tts_output_is_an_error(self) -> None:
         result = self.run_tool("--text", "silence", mode="empty")

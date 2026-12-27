@@ -546,7 +546,7 @@ static void run(job_t *job)
 /* ---- media.stream_file: a growing MP3, played before synthesis ends ---- */
 #define STREAM_MAX_BYTES (8 * 1024 * 1024)
 #define STREAM_OVERALL_US (10 * 60 * 1000000LL)
-#define STREAM_NO_GROWTH_US (45 * 1000000LL)
+#define STREAM_NO_GROWTH_US (90 * 1000000LL)   /* covers VM retry backoff on an overloaded piece */
 /* First-speech latency: sentence-level segments start after a 0.25 s first
  * phrase when TTS arrival proves at least 1.25x realtime headroom, else
  * 0.5 s. Later segments are 0.5 s, growing back to 2 s after any underrun.
@@ -848,7 +848,13 @@ static int stream_sidecar(job_t *job, const char *url, uint32_t *final_size, boo
     if (cJSON_IsNumber(size) && size->valuedouble > 0) *final_size = (uint32_t)size->valuedouble;
     int out = 0;
     if (state && !strcmp(state, "done")) out = 1;
-    if (state && !strcmp(state, "error")) out = -1;
+    if (state && !strcmp(state, "error")) {
+        out = -1;
+        /* The partial prefix size: the gadget plays what was made. */
+        cJSON *bytes = cJSON_GetObjectItem(json, "bytes");
+        if (cJSON_IsNumber(bytes) && bytes->valuedouble > 0)
+            *final_size = (uint32_t)bytes->valuedouble;
+    }
     cJSON_Delete(json);
     return out;
 }
@@ -886,7 +892,7 @@ static void run_stream(job_t *job)
     int64_t last_growth = esp_timer_get_time();
     int64_t last_side = esp_timer_get_time();   /* MP3 first: sidecar must not delay first byte */
     uint32_t final_size = 0, current_total = 0;
-    bool side_seen = false, side_done = false, final = false;
+    bool side_seen = false, side_done = false, side_error = false, final = false;
     while (ok && !final) {
         if (st.started) { stream_progress(&st, false); stream_check_underrun(&st); }
         if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
@@ -899,8 +905,18 @@ static void run_stream(job_t *job)
         if (now - last_side >= (st.started ? STREAM_SIDE_POLL_US : STREAM_SIDE_FIRST_POLL_US)) {
             last_side = now;
             int side = stream_sidecar(job, side_url, &final_size, &side_seen);
-            if (side < 0) { ok = fail(&o, "stream_error", "TTS streaming failed on the VM"); break; }
-            if (side > 0) side_done = true;
+            if (side < 0 && !side_error) {
+                /* Synthesis failed part-way (voice service overloaded is
+                 * the seen case). Aborting here cut speech after the
+                 * first phrase and jumped Latest Reply to the end: play
+                 * the partial MP3 that exists, marked truncated, and let
+                 * progress drain with the speaker. */
+                side_error = true;
+                st.truncated = true;
+                ESP_LOGW(TAG, "media.stream_file synthesis failed on the VM: playing %u partial bytes",
+                         (unsigned)final_size);
+            }
+            if (side != 0) side_done = true;
         }
         if (side_done && st.offset >= final_size) { final = true; break; }
         if (st.offset >= STREAM_MAX_BYTES) { st.truncated = true; final = true; break; }
@@ -915,7 +931,8 @@ static void run_stream(job_t *job)
         }
         if (r.status == 404 || r.status == 416) {
             /* Not created yet, or caught up with the writer: poll again. */
-            if (!side_seen && st.offset && now - last_growth > 5 * 1000000LL) final = true;
+            if (side_error && (!final_size || st.offset >= final_size)) final = true;
+            else if (!side_seen && st.offset && now - last_growth > 5 * 1000000LL) final = true;
             else if (now - last_growth > STREAM_NO_GROWTH_US)
                 ok = fail(&o, "timed_out", "the MP3 stopped growing and never finished");
             else vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
@@ -977,7 +994,10 @@ static void run_stream(job_t *job)
             if (muse_voice_clip_drops() != job->drops || !session_current(job)) break;
             vTaskDelay(pdMS_TO_TICKS(20));
         }
-        stream_progress(&st, true);
+        /* A truncated stream must not report progress 1: Latest Reply
+         * would jump to the end of text that was never spoken. It keeps
+         * the played fraction and reveals the rest at reading pace. */
+        stream_progress(&st, !side_error);
         vTaskDelay(pdMS_TO_TICKS(300));   /* Latest Reply completes its reveal */
     }
     if (ok) {

@@ -229,7 +229,10 @@ command received, first byte, first segment queued and audible start relative to
 stream segment queues while the voice task is still waiting for a native reply that has not started
 speaking, the native wait ends and the stream takes the speaker at once; the native turn is cancelled
 so its late audio cannot repeat the reply. Without this, a push-to-talk reply's streamed segment sat
-queued and silent until native synthesis finished. Latest Reply scrolls left only once audio is actually playing,
+queued and silent until native synthesis finished. If synthesis fails part-way, a piece that produced no
+audio is retried with backoff on the VM; if it still fails, the gadget plays the partial MP3 that exists,
+marked truncated, instead of cutting speech at the failure, and Latest Reply reveals the unspoken rest at
+reading pace rather than jumping to the end. Latest Reply scrolls left only once audio is actually playing,
 and its text is revealed in step with playback progress, so the words appear as they are spoken rather than
 all at once up front.
 
