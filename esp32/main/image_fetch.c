@@ -52,7 +52,10 @@
 #define IMAGE_FETCH_HTTP 1
 #endif
 #include "freertos/FreeRTOS.h"
+#if CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && \
+    (CONFIG_SPI_FLASH_AUTO_SUSPEND || (CONFIG_SPIRAM_FETCH_INSTRUCTIONS && CONFIG_SPIRAM_RODATA))
 #include "freertos/idf_additions.h"
+#endif
 #include "freertos/timers.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -855,10 +858,12 @@ static bool http_open(fetch_t *f, image_fetch_result_t *result, char *msg, size_
 }
 #endif  // IMAGE_FETCH_HTTP
 
+#if VM_STACK_IN_PSRAM
 static void image_task_reap(void *task, uint32_t unused) {
     (void)unused;
     vTaskDeleteWithCaps((TaskHandle_t)task);
 }
+#endif
 
 static void fetch_task(void *arg) {
     fetch_t *f = arg;
@@ -992,6 +997,7 @@ static void fetch_task(void *arg) {
     bool stack_psram = f->stack_psram;
     free(f);
     atomic_store(&s_busy, false);
+#if VM_STACK_IN_PSRAM
     if (stack_psram) {
         /* Plain vTaskDelete leaks a WithCaps stack/TCB; self-delete WithCaps
          * allocates a cleanup task. Hand reaping to the timer service, as
@@ -1001,6 +1007,9 @@ static void fetch_task(void *arg) {
         }
         vTaskSuspend(NULL);
     }
+#else
+    (void)stack_psram;
+#endif
     vTaskDelete(NULL);
 }
 
@@ -1167,9 +1176,13 @@ static bool start(const char *target, bool vm, int row, int gray_levels,
     f->width = width;
     f->height = height;
     f->stack_psram = vm && VM_STACK_IN_PSRAM;
+#if VM_STACK_IN_PSRAM
     BaseType_t created = f->stack_psram
         ? xTaskCreateWithCaps(fetch_task, "image", stack, f, 4, NULL, VM_CAPS)
         : xTaskCreate(fetch_task, "image", stack, f, 4, NULL);
+#else
+    BaseType_t created = xTaskCreate(fetch_task, "image", stack, f, 4, NULL);
+#endif
     if (created != pdPASS) {
         free(f->body);
         free(f->url);
