@@ -165,20 +165,20 @@ int main(void) {
     assert(sc_wake_ack_fade_percent(-9, 0) == 0);
     uint8_t r, g, b;
     sc_wake_ack_rgb(100, &r, &g, &b);
-    assert(r == 0 && g == 80 && b == 255 && g < b);
+    assert(r == 26 && g == 44 && b == 255 && g < b);
     sc_wake_ack_rgb(SC_WAKE_ACK_AFTERGLOW_PERCENT, &r, &g, &b);
-    assert(r == 0 && g == 24 && b == 77);   /* exactly 30% of the peak, rounded */
+    assert(r == 8 && g == 13 && b == 77);   /* exactly 30% of the peak, rounded */
     sc_wake_ack_rgb(0, &r, &g, &b);
     assert(r == 0 && g == 0 && b == 0);
     /* Curious peaceful wave unchanged, and dimmer than the ack peak. */
     sc_wake_curious_rgb(1.0f, &r, &g, &b);
-    assert(r == 0 && b == 130 && g < b);
+    assert(r == 13 && g == 22 && b == 130 && g < b);
     sc_wake_curious_rgb(0.0f, &r, &g, &b);
-    assert(b == 60);
+    assert(r == 6 && g == 11 && b == 61);
     /* Out-of-range levels/phases clamp, never wrap. */
-    sc_wake_ack_rgb(999, &r, &g, &b); assert(g == 80 && b == 255);
-    sc_wake_ack_rgb(-9, &r, &g, &b); assert(g == 0 && b == 0);
-    sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(b == 60);
+    sc_wake_ack_rgb(999, &r, &g, &b); assert(r == 26 && g == 44 && b == 255);
+    sc_wake_ack_rgb(-9, &r, &g, &b); assert(r == 0 && g == 0 && b == 0);
+    sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(r == 6 && g == 11 && b == 61);
     return 0;
 }
 """
@@ -251,7 +251,7 @@ int main(void) {
                        "false wake with no speech sends nothing",
                        "does not add", "22:00-07:00", "Settings > Sound > Quiet hours", "quarter-hour",
                        "never pause Hey Muse", "Voice replies", "Speak in quiet",
-                       "30% afterglow hold", "0,24,77", "fades to dark",
+                       "30% afterglow hold", "8,13,77", "fades to dark",
                        "battery gauge is unread", "never the pulse",
                        "go black at once", "error\nends the afterglow"]:
             self.assertIn(phrase, doc)

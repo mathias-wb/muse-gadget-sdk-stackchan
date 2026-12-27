@@ -147,13 +147,13 @@ quiet hours, mic/codecs stay powered, so battery life is much shorter.
 On a wake outside quiet hours, the screen wakes with
 `HEY MUSE HEARD - SPEAK NOW` and the head moves up and to its left:
 one wake in four gets the fast ack snap (about yaw -18, pitch +8)
-with a bright blue pulse (0,80,255) that decays over about 0.9 s to
-a dim afterglow hold at 30% of the peak (0,24,77) while the wake is
+with a bright listening-blue pulse (#1A2CFF, 26,44,255) that decays
+over about 0.9 s to a dim afterglow hold at 30% of the peak (8,13,77) while the wake is
 armed and through Listening capture; when the wake ends or is
 cancelled and the head eases back, the afterglow fades to dark over
 about 0.7 s. The other three get the slower curious tilt
 (yaw -25, pitch +10, easing in over about 0.7 s) with a peaceful
-blue wave, which carries through Listening capture as the ack
+wave in the same #1A2CFF, which carries through Listening capture as the ack
 afterglow does, so the two stay tellable apart once speech starts.
 The variant is drawn once per wake from a mixed random draw (never
 the RNG's low bits alone) and logged with running ack/curious
@@ -232,7 +232,8 @@ seen in at least two polls, reaching strength 2 (weak strength-1 bursts
 happen untouched and do not count), and released within 700 ms without
 travelling across
 all three zones, clears Muse's explicit LED colour: the yellow Feed
-notification, the green build-ready light, or any manual colour. A long
+notification, the green build-ready light, or any manual colour, and
+any named animation running over it. A long
 pet and a full swipe do not clear it. The tap moves nothing and makes no
 sound, so it works in quiet hours, and no touch data leaves the device.
 The Feed check may light the yellow again at its next run while its
@@ -240,6 +241,23 @@ acknowledgement is still pending on the VM; telling Muse about the tap is
 a later step. The camera, proximity/light sensor, IMU, microSD, Grove
 ports, infrared and NFC are present but unused so far, in that rough
 order of safety; the camera will be explicit-capture only.
+
+### 5b. Developer animations
+
+Settings > Developer > Animations (Developer mode: five taps on About's
+FW card) runs the six named animations on the spot, so each can be
+judged in the situation it is meant for. Greet centres the head and
+nods once in green, and also runs once when Stack-Chan first turns on
+(outside quiet hours, on USB or a battery known not to be low). Nod is
+two nods in Purrito orange, #FF7A1A. Shake is the no/error sign: two
+shakes with two red pulses that settle to a 30% red rest for a few
+seconds. Curious is the wake curious tilt with its peaceful wave, and
+ack is the wake ack snap with its bright pulse decaying to the 30%
+afterglow; both use the listening blue #1A2CFF. Celebration is the
+rainbow dance, which keeps priority over every other light setting.
+The other animations likewise draw over an explicit colour, which
+returns afterwards if it is still on. Quiet hours, listening, a low
+battery and a power-off refuse or end them like other head moves.
 
 ### 6. Streaming spoken replies (`media.stream_file`)
 

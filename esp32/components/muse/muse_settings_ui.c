@@ -78,6 +78,9 @@
 #include "muse_vol_show.h"
 #include "muse_voice.h"
 #include "muse_wakeword_glue.h"
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+#include "boards/stackchan_commands.h"
+#endif
 #if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
 #include "muse_wakeword.h"
 #endif
@@ -277,7 +280,7 @@ static lv_obj_t *s_avatar, *s_avatar_source, *s_avatar_status, *s_home_avatar, *
 static lv_obj_t *s_avatar_sources, *s_avatar_clear, *s_avatar_source_error;
 #endif
 #endif
-static lv_obj_t *s_talk, *s_aboutp, *s_dev, *s_tests, *s_vib;
+static lv_obj_t *s_talk, *s_aboutp, *s_dev, *s_tests, *s_vib, *s_animations;
 static lv_obj_t *s_chatp;   /* Settings > Chat */
 #if CHAT_PAGE
 static lv_obj_t *s_home_chat;
@@ -1030,7 +1033,7 @@ static void drop(lv_obj_t *p)
 #endif
     forget_controls(p);   /* the bench's named controls never point into a freed page */
     lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
-                                 &s_talk, &s_chatp, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
+                                 &s_talk, &s_chatp, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_animations, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
 #if CONFIG_MUSE_WIFI_PORTAL
                                  &s_portal,
@@ -1063,7 +1066,7 @@ static void vib_leave(void);
 static void drop_all_but(lv_obj_t *keep)
 {
     lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
-                                 &s_talk, &s_chatp, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
+                                 &s_talk, &s_chatp, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_animations, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
 #if CONFIG_MUSE_WIFI_PORTAL
                                  &s_portal,
@@ -3338,6 +3341,10 @@ static void on_restart_row(lv_event_t *e)
 /* ---------- Developer (only in developer mode) ---------- */
 
 static lv_obj_t *s_dev_heap, *s_dev_up, *s_dev_restart_lbl, *s_dev_sw, *s_dev_tests, *s_tests_vib;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+static lv_obj_t *s_dev_animations, *s_animation_status;
+static lv_obj_t *s_animation_rows[SC_ANIMATION_COUNT];
+#endif
 /* Developer > Tests > Ask Muse for an image (muse_link_image_*): its button
  * and the line under it. */
 static lv_obj_t *s_tests_img, *s_tests_img_lbl, *s_tests_img_note;
@@ -3346,6 +3353,10 @@ static void build_dev_page(lv_obj_t *tile);
 static void build_tests_page(lv_obj_t *tile);
 static const page_t DEV = { &s_dev, build_dev_page, NULL };
 static const page_t TESTS = { &s_tests, build_tests_page, &DEV };
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+static void build_animations_page(lv_obj_t *tile);
+static const page_t ANIMATIONS = { &s_animations, build_animations_page, &DEV };
+#endif
 
 /* The board's vibration actuator, where the haptics engine runs one
  * (the page only on gadgets with one). */
@@ -3403,12 +3414,53 @@ static void on_dev_sw(lv_event_t *e)
     }
 }
 
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+/* Developer > Animations: the six named Stack-Chan animations, run on
+ * the spot so each can be judged in the situation it is meant for. */
+static const char *const ANIMATION_NAMES[SC_ANIMATION_COUNT] = {
+    "Greet", "Nod", "Shake", "Curious", "Celebration", "Ack",
+};
+static const char *const ANIMATION_VALUES[SC_ANIMATION_COUNT] = {
+    "Green, at boot", "#FF7A1A", "Red, rests 30%", "#1A2CFF", "Rainbow", "#1A2CFF",
+};
+
+static void on_animation(lv_event_t *e)
+{
+    int kind = (int)(intptr_t)lv_event_get_user_data(e);
+    const char *why = NULL;
+    char line[128];
+    if (stackchan_animation_run((sc_animation_t)kind, &why) == ESP_OK) {
+        snprintf(line, sizeof(line), "Running %s.", ANIMATION_NAMES[kind]);
+    } else {
+        snprintf(line, sizeof(line), "Could not run %s: %s.", ANIMATION_NAMES[kind],
+                 why ? why : "not now");
+    }
+    set_text(s_animation_status, line);
+}
+
+static void build_animations_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_animations = page(tile, "Animations", true, &list);
+    for (int i = 0; i < SC_ANIMATION_COUNT; i++) {
+        lv_obj_t *value;
+        s_animation_rows[i] = row(list, NULL, ANIMATION_NAMES[i], &value,
+                                  on_animation, (void *)(intptr_t)i);
+        set_text(value, ANIMATION_VALUES[i]);
+    }
+    s_animation_status = note(list, "Tap one to run it now. Greet also runs when Stack-Chan turns on.");
+}
+#endif
+
 static void build_dev_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_dev = page(tile, "Developer", true, &list);
     s_dev_restart_us = 0;
     s_dev_tests = NULL;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    s_dev_animations = NULL;
+#endif
     s_dev_sw = switch_row(list, "Developer mode", muse_settings_developer(), on_dev_sw);
     s_dev_heap = dev_row(list, "Free memory");
     s_dev_up = dev_row(list, "Up");
@@ -3420,6 +3472,13 @@ static void build_dev_page(lv_obj_t *tile)
         s_dev_tests = row(list, NULL, "Tests", &v, on_nav, (void *)&TESTS);
         set_text(v, vib && img ? "2 tests" : vib ? "Vibration" : "Muse image");
     }
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    {
+        lv_obj_t *v;
+        s_dev_animations = row(list, NULL, "Animations", &v, on_nav, (void *)&ANIMATIONS);
+        set_text(v, "6");
+    }
+#endif
     if (muse_board->audio_init) {
         button(list, "Test tone", COLOR_ACCENT, on_dev_tone, NULL);
     }
@@ -3654,6 +3713,14 @@ static void forget_controls(lv_obj_t *p)
         s_fw_taps = 0;
     } else if (p == s_dev) {
         s_dev_sw = s_dev_tests = NULL;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        s_dev_animations = NULL;
+#endif
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    } else if (p == s_animations) {
+        memset(s_animation_rows, 0, sizeof(s_animation_rows));
+        s_animation_status = NULL;
+#endif
     } else if (p == s_passp) {
         s_pass_on = s_pass_sw = s_pass_change = s_pass_lock = s_pass_lock_val = NULL;
     } else if (p == s_pass_lockp) {
@@ -4715,6 +4782,13 @@ void muse_settings_ui_open(const char *name)
     }
     /* Developer > Tests (> Vibration, only with an actuator), their pages
      * under them built so back goes up the way it would. */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    if (!strcmp(name, "animations")) {
+        open_page(&DEV);
+        open_page(&ANIMATIONS);
+        return;
+    }
+#endif
     if (!strcmp(name, "tests") || (!strcmp(name, "vibration") && vib_caps(NULL))) {
         open_page(&DEV);
         open_page(&TESTS);
@@ -4754,6 +4828,18 @@ static lv_obj_t *named(const char *what)
     if (!strcmp(what, "developer")) return s_home_dev;
     if (!strcmp(what, "dev.switch")) return s_dev_sw;
     if (!strcmp(what, "dev.tests")) return s_dev_tests;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    if (!strcmp(what, "dev.animations")) return s_dev_animations;
+    if (!strncmp(what, "animation.", 10)) {
+        static const char *const names[SC_ANIMATION_COUNT] = {
+            "greet", "nod", "shake", "curious", "celebration", "ack",
+        };
+        for (int i = 0; i < SC_ANIMATION_COUNT; i++) {
+            if (!strcmp(what + 10, names[i])) return s_animation_rows[i];
+        }
+        return NULL;
+    }
+#endif
     if (!strcmp(what, "tests.vibration")) return s_tests_vib;
     if (!strcmp(what, "tests.image")) return s_tests_img;
     /* Settings > Passcode: the row, Turn on, the switch, Change, Lock and its two choices. */

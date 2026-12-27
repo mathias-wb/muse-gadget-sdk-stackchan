@@ -19,6 +19,7 @@
 #include <stdbool.h>
 
 #include "esp_err.h"
+#include "stackchan_animations.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,11 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
 /* The LEDs (two strips of 6 on the head) in one colour (0-255 each) for hold_ms, then its own colours again;
  * hold_ms 0 gives them back now. ESP_ERR_INVALID_STATE (no base, powering off, a low battery) with *why. */
 esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why);
+/* Runs one named animation now (Developer > Animations, and greet at
+ * boot): its head move and LED timeline together, replacing any move
+ * already queued. An explicit colour it overrides returns afterwards
+ * if it is still on. Same refusals as a move, with *why. */
+esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why);
 
 #ifdef __cplusplus
 }

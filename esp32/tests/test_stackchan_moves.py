@@ -37,6 +37,7 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "stackchan_animations.h"
 #include "stackchan_moves.h"
 
 /* board_m5stack_stackchan.c's window */
@@ -283,6 +284,41 @@ static void top_touch(void) {
     assert(sc_top_touch_tap(&t, 0x00, 160 * MS));    /* neighbour drift still taps */
 }
 
+
+/* The six named animations: durations, greet green, nod Purrito orange
+ * #FF7A1A, shake's double red pulse resting at 30%, curious and ack in
+ * listening blue #1A2CFF, celebration's rainbow left to the dance. */
+static void animations(void) {
+    uint8_t rgb[3];
+    assert(sc_animation_duration_ms(SC_ANIMATION_GREET) == 1200);
+    assert(sc_animation_duration_ms(SC_ANIMATION_NOD) == 1400);
+    assert(sc_animation_duration_ms(SC_ANIMATION_SHAKE) == 4800);
+    assert(sc_animation_duration_ms(SC_ANIMATION_CURIOUS) == 2100);
+    assert(sc_animation_duration_ms(SC_ANIMATION_CELEBRATION) == 3600);
+    assert(sc_animation_duration_ms(SC_ANIMATION_ACK) == 2400);
+    assert(sc_animation_rgb(SC_ANIMATION_GREET, 600, rgb));
+    assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
+    assert(sc_animation_rgb(SC_ANIMATION_NOD, 700, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* #FF7A1A */
+    assert(sc_animation_shake_percent(0) == 30);
+    assert(sc_animation_shake_percent(450) == 100);
+    assert(sc_animation_shake_percent(900) == 30);
+    assert(sc_animation_shake_percent(1350) == 100);
+    assert(sc_animation_shake_percent(1800) == 30);
+    assert(sc_animation_shake_percent(4799) == 30);
+    assert(sc_animation_rgb(SC_ANIMATION_SHAKE, 3000, rgb));
+    assert(rgb[0] == 77 && rgb[1] == 0 && rgb[2] == 0);   /* 30% red rest */
+    assert(sc_animation_rgb(SC_ANIMATION_ACK, 0, rgb));
+    assert(rgb[0] == 26 && rgb[1] == 44 && rgb[2] == 255);   /* #1A2CFF */
+    assert(sc_animation_rgb(SC_ANIMATION_ACK, 1200, rgb));
+    assert(rgb[0] == 8 && rgb[1] == 13 && rgb[2] == 77);   /* 30% hold */
+    assert(sc_animation_rgb(SC_ANIMATION_CURIOUS, 700, rgb));
+    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0] && rgb[2] <= 130);
+    assert(!sc_animation_rgb(SC_ANIMATION_CELEBRATION, 100, rgb));
+    assert(!sc_animation_rgb(SC_ANIMATION_NOD, 1400, rgb));
+    assert(!sc_animation_rgb(SC_ANIMATION_NOD, -1, rgb));
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "queue")) queue_and_start_times();
@@ -294,6 +330,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "light")) light();
     else if (!strcmp(argv[1], "celebration")) celebration();
     else if (!strcmp(argv[1], "top_touch")) top_touch();
+    else if (!strcmp(argv[1], "animations")) animations();
     else return 2;
     return 0;
 }
@@ -345,6 +382,9 @@ class StackChanMovesTest(unittest.TestCase):
 
     def test_top_touch_tap(self):
         self.run_case("top_touch")
+
+    def test_the_six_named_animations_have_their_colours_and_durations(self):
+        self.run_case("animations")
 
 
 if __name__ == "__main__":

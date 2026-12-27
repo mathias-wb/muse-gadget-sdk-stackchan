@@ -1886,8 +1886,8 @@ static void celebration_rainbow(void) {
  * fading as the head eases back; draw 1 eases to the further curious
  * pose with its wave. Quiet writes no goals and shows neither variant. */
 static void wake_ack_variants(void) {
-    const int ack_peak = led565(0, 80, 255);
-    const int ack_hold = led565(0, 24, 77);      /* 30% of the peak */
+    const int ack_peak = led565(26, 44, 255);   /* #1A2CFF */
+    const int ack_hold = led565(8, 13, 77);      /* 30% of the peak */
     const int quiet_cyan = led565(0, 6, 12);
     g_fake = true;   /* loops advance the clock 40 ms each */
     g_mode = MUSE_MODE_IDLE;
@@ -1974,11 +1974,11 @@ static void wake_ack_variants(void) {
     at = g_nwrites;
     loops(80);   /* a full wave period, so phase can't hide the crest */
     assert(count(at, LED) >= 1 && count_of(at, LED, 0, ack_peak) == 0);
-    int distinct = 0, max_green = 0;
+    int distinct = 0, max_blue = 0;
     for (int i = at; i < g_nwrites; i++) {
         if (g_writes[i].kind != LED) continue;
-        int green = (g_writes[i].value >> 5) & 0x3f;   /* RGB565 green field */
-        if (green > max_green) max_green = green;
+        int blue = g_writes[i].value & 0x1f;   /* RGB565 blue field */
+        if (blue > max_blue) max_blue = blue;
         bool seen = false;
         for (int j = at; j < i; j++) {
             if (g_writes[j].kind == LED && g_writes[j].value == g_writes[i].value) seen = true;
@@ -1986,10 +1986,10 @@ static void wake_ack_variants(void) {
         if (!seen) distinct++;
     }
     assert(distinct >= 3);   /* a wave, not a steady hold */
-    /* The crest's green (50) is outside the generic listening
-     * pulse's range (green 25 at most): this pins the curious
+    /* The crest's blue (130) is outside the generic listening
+     * pulse's range (blue 90 at most): this pins the curious
      * branch itself, not just any varying blue. */
-    assert(max_green >= 10);
+    assert(max_blue >= 14);
     g_mode = MUSE_MODE_IDLE;
     loops(45);   /* wave ends with the wake; idle settles dark */
     assert(last_led(0) == 0);
@@ -2119,7 +2119,7 @@ static void ack_at_hold(void) {
     g_wake_draw = 0;
     g_wake_armed = true;
     loops(30);   /* decay (0.9 s) done */
-    assert(last_led(0) == led565(0, 24, 77));
+    assert(last_led(0) == led565(8, 13, 77));
 }
 
 /* Back to plain idle on USB, the wake disarmed, for the next scenario. */
@@ -2149,7 +2149,7 @@ static void wake_afterglow_idle_black(void) {
     g_wake_armed = false;
     g_mode = MUSE_MODE_LISTENING;
     loops(4);
-    assert(last_led(0) == led565(0, 24, 77));
+    assert(last_led(0) == led565(8, 13, 77));
     g_usb = false;
     g_pct = -1;
     g_mv = 0;   /* on battery, nothing read: unread, not low */
@@ -2165,7 +2165,7 @@ static void wake_afterglow_idle_black(void) {
     g_wake_armed = false;
     g_mode = MUSE_MODE_LISTENING;
     loops(4);
-    assert(last_led(0) == led565(0, 24, 77));
+    assert(last_led(0) == led565(8, 13, 77));
     g_quiet_hours = true;
     g_mode = MUSE_MODE_IDLE;
     at = g_nwrites;
@@ -2226,6 +2226,76 @@ static void wake_afterglow_idle_black(void) {
 
 /* A short tap on top clears the explicit notification colour; a long pet
  * and a failed read do not. */
+
+/* Developer > Animations: each named animation runs its head move with
+ * its LED timeline over an explicit yellow, which returns afterwards.
+ * Greet green, nod Purrito orange #FF7A1A, shake two red pulses resting
+ * at 30% red, curious and ack in listening blue #1A2CFF. */
+static void developer_animations(void) {
+    g_fake = true;
+    g_now = 1000000;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(40);   /* settled */
+    const char *why = NULL;
+    assert(stackchan_lights(255, 180, 0, 600000, &why) == ESP_OK);
+    loops(2);
+    const int yellow = led565(168, 118, 0);   /* scaled to the LED maximum */
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
+    int at = g_nwrites;
+    loops(20);   /* 800 ms: full Purrito orange, head dipping */
+    assert(last_led(at) == led565(255, 122, 26));
+    assert(count(at, GOAL) > 0);
+    loops(25);   /* past 1.4 s: yellow returns */
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_SHAKE, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(12);   /* near the first red pulse's peak */
+    int peak = 0;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED && (g_writes[i].value >> 11) > peak) {
+            peak = g_writes[i].value >> 11;
+        }
+    }
+    assert(peak >= 28);
+    loops(60);   /* into the 30% red rest */
+    assert(last_led(0) == led565(77, 0, 0));
+    loops(60);   /* past 4.8 s: yellow returns */
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_GREET, &why) == ESP_OK);
+    loops(10);
+    assert(last_led(0) == led565(0, 255, 0));
+    loops(30);
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_ACK, &why) == ESP_OK);
+    loops(2);
+    assert(last_led(0) == led565(26, 44, 255));
+    loops(25);   /* decayed to the 30% afterglow hold */
+    assert(last_led(0) == led565(8, 13, 77));
+    loops(40);
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_CURIOUS, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(55);
+    bool blue = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED && (g_writes[i].value & 0x1f) >= 14) blue = true;
+    }
+    assert(blue);
+    assert(last_led(0) == yellow);
+
+    /* Quiet hours refuse, like every head move. */
+    g_quiet_hours = true;
+    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) != ESP_OK && why);
+    g_quiet_hours = false;
+}
+
 static void top_touch_clears(void) {
     g_fake = true;
     g_mode = MUSE_MODE_IDLE;
@@ -2322,6 +2392,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "wake_variants")) wake_ack_variants();
     else if (!strcmp(argv[1], "wake_afterglow_idle_black")) wake_afterglow_idle_black();
     else if (!strcmp(argv[1], "celebration")) celebration_rainbow();
+    else if (!strcmp(argv[1], "developer_animations")) developer_animations();
     else if (!strcmp(argv[1], "top_touch")) top_touch_clears();
     else return 2;
     return 0;
@@ -2347,7 +2418,8 @@ class StackChanMotionTest(unittest.TestCase):
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move", "muse_light_level",
-                 "stackchan_lights", "top_touch_poll", "stackchan_motion_task",
+                 "stackchan_lights", "stackchan_animation_run", "animation_light",
+                 "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
                  "power_off", "power_off_low_battery")
         # What the board takes from a shared header: the low-battery cut's hysteresis.
@@ -2508,6 +2580,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_celebration_dances_with_a_rainbow_and_restores_idle_dark(self):
         self.run_case("celebration")
+
+    def test_developer_animations_run_over_a_notification_and_restore_it(self):
+        self.run_case("developer_animations")
 
     def test_a_top_tap_clears_the_notification_colour(self):
         self.run_case("top_touch")

@@ -62,6 +62,7 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
+#include "stackchan_animations.h"
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
 #include "stackchan_wake_ack.h"
@@ -216,6 +217,16 @@ static sc_head_plan_t s_muse_head = {
     .win = { .yaw = { YAW_MIN, YAW_CENTER, YAW_MAX }, .pitch = { PITCH_MIN, PITCH_CENTER, PITCH_MAX } },
 };
 static sc_light_t s_muse_light;
+/* The named animation running (Developer > Animations, greet at boot):
+ * its LED timeline overlays the mode patterns while its head move runs.
+ * Under s_muse_lock; s_animation_ended tells the motion task to restore
+ * an explicit colour or go dark once, whoever ended it. */
+static struct {
+    bool on;
+    sc_animation_t kind;
+    int64_t start_us;
+} s_animation;
+static atomic_bool s_animation_ended;
 static bool s_muse_low, s_muse_shown_logged;
 static bool s_muse_lit, s_leds_black_unsent;
 static int s_muse_pose_tries;
@@ -925,8 +936,14 @@ static void top_touch_poll(int64_t now)
     if (was_on) {
         sc_light_cancel(&s_muse_light);
     }
+    bool animation_was_on = s_animation.on;
+    if (animation_was_on) {
+        s_animation.on = false;
+        atomic_store(&s_animation_ended, true);
+    }
     taskEXIT_CRITICAL(&s_muse_lock);
-    ESP_LOGI(TAG, "top touch tap: %s", was_on ? "notification colour cleared" : "no notification colour was on");
+    ESP_LOGI(TAG, "top touch tap: %s%s", was_on ? "notification colour cleared" : "no notification colour was on",
+             animation_was_on ? ", animation cleared" : "");
 }
 
 /* One colour per LED: the PY32's LED RAM holds an RGB565 word per LED, so
@@ -984,6 +1001,10 @@ static bool muse_cancel_locked(bool light)
 {
     atomic_fetch_add(&s_muse_gen, 1);
     bool on = sc_head_busy(&s_muse_head) || (light && s_muse_light.on);
+    if (s_animation.on) {
+        s_animation.on = false;
+        atomic_store(&s_animation_ended, true);
+    }
     sc_head_cancel(&s_muse_head);
     if (light) {
         sc_light_cancel(&s_muse_light);
@@ -1399,6 +1420,112 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
     return ESP_OK;
 }
 
+/* One named animation: cancel what the head was doing, start its LED
+ * timeline, then queue its move. Celebration's rainbow is the dance's
+ * own, so it needs no timeline state. */
+esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
+{
+    static const char *const names[SC_ANIMATION_COUNT] = {
+        "greet", "nod", "shake", "curious", "celebration", "ack",
+    };
+    *why = NULL;
+    if ((unsigned)kind >= SC_ANIMATION_COUNT) {
+        *why = "no such animation";
+        return ESP_ERR_INVALID_ARG;
+    }
+    const char *no = muse_refusal(true);
+    if (!no && !s_body_5v) {
+        no = "the LEDs have no power: the body's 5 V didn't come on at start-up";
+    }
+    if (no) {
+        *why = no;
+        return ESP_ERR_INVALID_STATE;
+    }
+    taskENTER_CRITICAL(&s_muse_lock);
+    bool ended = muse_cancel_locked(false);
+    if (kind != SC_ANIMATION_CELEBRATION) {
+        s_animation.on = true;
+        s_animation.kind = kind;
+        s_animation.start_us = esp_timer_get_time();
+        atomic_store(&s_animation_ended, false);
+    }
+    taskEXIT_CRITICAL(&s_muse_lock);
+    muse_log_cancel(ended, false, "an animation replaces it");
+
+    esp_err_t err = ESP_OK;
+    switch (kind) {
+    case SC_ANIMATION_GREET:
+        err = stackchan_move(STACKCHAN_LOOK, 0, 0, 500, 0, 1, NULL, why);
+        if (err == ESP_OK) {
+            err = stackchan_move(STACKCHAN_NOD, 0, 0, 0, 0, 1, NULL, why);
+        }
+        break;
+    case SC_ANIMATION_NOD:
+        err = stackchan_move(STACKCHAN_NOD, 0, 0, 0, 0, 2, NULL, why);
+        break;
+    case SC_ANIMATION_SHAKE:
+        err = stackchan_move(STACKCHAN_SHAKE, 0, 0, 0, 0, 2, NULL, why);
+        break;
+    case SC_ANIMATION_CURIOUS:
+        err = stackchan_move(STACKCHAN_LOOK, -25, 10, 700, 1400, 1, NULL, why);
+        break;
+    case SC_ANIMATION_CELEBRATION:
+        err = stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 3, NULL, why);
+        break;
+    case SC_ANIMATION_ACK:
+        err = stackchan_move(STACKCHAN_LOOK, -18, 8, 120, 1500, 1, NULL, why);
+        break;
+    default:
+        err = ESP_ERR_INVALID_ARG;
+        *why = "no such animation";
+        break;
+    }
+    if (err != ESP_OK) {
+        taskENTER_CRITICAL(&s_muse_lock);
+        bool cancelled = muse_cancel_locked(false);
+        taskEXIT_CRITICAL(&s_muse_lock);
+        muse_log_cancel(cancelled, false, "the animation could not queue");
+        return err;
+    }
+    ESP_LOGI(TAG, "animation %s running", names[kind]);
+    return ESP_OK;
+}
+
+/* The running animation's LEDs for this loop, over the mode patterns
+ * and an explicit colour (which returns afterwards if still on, as
+ * after the celebration rainbow). Quiet, low and unread end it. */
+static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_hours,
+                            bool low_battery, bool unread)
+{
+    taskENTER_CRITICAL(&s_muse_lock);
+    bool on = s_animation.on;
+    sc_animation_t kind = s_animation.kind;
+    int64_t elapsed_ms = on ? (now - s_animation.start_us) / 1000 : 0;
+    if (on && (quiet_hours || low_battery || unread ||
+               elapsed_ms >= sc_animation_duration_ms(kind))) {
+        s_animation.on = false;
+        on = false;
+        atomic_store(&s_animation_ended, true);
+    }
+    taskEXIT_CRITICAL(&s_muse_lock);
+    if (on) {
+        atomic_store(&s_animation_ended, false);
+        uint8_t rgb[3];
+        if (sc_animation_rgb(kind, elapsed_ms, rgb)) {
+            leds_pattern(rgb[0], rgb[1], rgb[2]);
+        }
+        return;
+    }
+    if (!atomic_exchange(&s_animation_ended, false)) {
+        return;
+    }
+    if (lit) {
+        muse_light_redraw();   /* the colour it overrode, back next loop */
+    } else if (mode == MUSE_MODE_IDLE) {
+        (void)leds_black();
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Background Motion & Expressive State Animation Task
  * ------------------------------------------------------------------------- */
@@ -1419,8 +1546,13 @@ static void stackchan_motion_task(void *arg)
         scs_write_pos(SERVO_ID_YAW, YAW_CENTER, 60, 0);
         scs_write_pos(SERVO_ID_PITCH, PITCH_CENTER, 60, 0);
     }
-    muse_power_t power0 = muse_state_power();   /* the start-up colour on USB, or on a battery known not to be low */
-    if (power0.usb || (power0.battery_pct > 20 && (power0.battery_mv <= 0 || power0.battery_mv > 3500))) {
+    muse_power_t power0 = muse_state_power();   /* greet on USB, or on a battery known not to be low */
+    bool power_ok = power0.usb || (power0.battery_pct > 20 && (power0.battery_mv <= 0 || power0.battery_mv > 3500));
+    const char *greet_why = NULL;
+    if (!quiet_start && power_ok && muse_state_mode(NULL) == MUSE_MODE_BOOT &&
+        stackchan_animation_run(SC_ANIMATION_GREET, &greet_why) == ESP_OK) {
+        ESP_LOGI(TAG, "boot greet: green, centre and nod");
+    } else if (power_ok) {
         uint8_t r = 0, g = 30, b = 45;
         quiet_dim_rgb(&r, &g, &b);
         (void)stackchan_set_leds_rgb(r, g, b);
@@ -1947,6 +2079,8 @@ static void stackchan_motion_task(void *arg)
             }
             break;
         }
+
+        animation_light(now, lit, mode, quiet_hours, low_battery, unread);
 
         /* The celebration rainbow, while its dance runs: it takes
          * priority over every other light setting, overriding the mode

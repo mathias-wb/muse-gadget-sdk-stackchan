@@ -76,16 +76,17 @@ static inline int sc_wake_lerp(int from, int to, float ease)
     return (int)(v >= 0.0f ? v + 0.5f : v - 0.5f);
 }
 
-/* LED colours. Ack: a bright blue pulse at the peak below (green kept
- * low so it reads blue not cyan), decaying smoothly over
+/* LED colours. Ack and curious share the listening blue #1A2CFF
+ * (26,44,255). Ack: a bright pulse at that colour, decaying smoothly over
  * SC_WAKE_ACK_DECAY_MS to a dim afterglow hold at
  * SC_WAKE_ACK_AFTERGLOW_PERCENT (30%) of the peak while the wake is
  * armed or speech is being captured. When that ends and the head
  * eases back, the afterglow fades from its current level to dark over
  * SC_WAKE_ACK_FADE_MS. Curious: peaceful blue wave, gentler and
  * dimmer, unchanged; its wave is a 0..1 phase from the board's clock. */
-#define SC_WAKE_ACK_PEAK_G              80
-#define SC_WAKE_ACK_PEAK_B              255
+#define SC_LISTENING_BLUE_R             26   /* #1A2CFF */
+#define SC_LISTENING_BLUE_G             44
+#define SC_LISTENING_BLUE_B             255
 #define SC_WAKE_ACK_AFTERGLOW_PERCENT   30
 #define SC_WAKE_ACK_DECAY_MS            900
 #define SC_WAKE_ACK_FADE_MS             700
@@ -126,21 +127,21 @@ static inline int sc_wake_ack_fade_percent(int from_percent, int64_t elapsed_ms)
 }
 
 /* Ack colour at a level percent of the peak (clamped 0..100), rounded
- * so the 30% hold is exactly 0,24,77. */
+ * so the 30% hold is exactly 8,13,77. */
 static inline void sc_wake_ack_rgb(int level_percent, uint8_t *r, uint8_t *g, uint8_t *b)
 {
     if (level_percent < 0) level_percent = 0;
     if (level_percent > 100) level_percent = 100;
-    *r = 0;
-    *g = (uint8_t)((SC_WAKE_ACK_PEAK_G * level_percent + 50) / 100);
-    *b = (uint8_t)((SC_WAKE_ACK_PEAK_B * level_percent + 50) / 100);
+    *r = (uint8_t)((SC_LISTENING_BLUE_R * level_percent + 50) / 100);
+    *g = (uint8_t)((SC_LISTENING_BLUE_G * level_percent + 50) / 100);
+    *b = (uint8_t)((SC_LISTENING_BLUE_B * level_percent + 50) / 100);
 }
 
 static inline void sc_wake_curious_rgb(float wave, uint8_t *r, uint8_t *g, uint8_t *b)
 {
     if (wave < 0.0f) wave = 0.0f;
     if (wave > 1.0f) wave = 1.0f;
-    *r = 0;
-    *g = (uint8_t)(15.0f + 35.0f * wave);   /* 15..50 */
-    *b = (uint8_t)(60.0f + 70.0f * wave);   /* 60..130, peaceful */
+    /* The same #1A2CFF, swelling between about 24% and 51% of it. */
+    int level = 24 + (int)(27.0f * wave + 0.5f);
+    sc_wake_ack_rgb(level, r, g, b);
 }
