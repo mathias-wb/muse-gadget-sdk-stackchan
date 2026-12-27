@@ -1846,19 +1846,22 @@ static void stackchan_motion_task(void *arg)
             break;
         }
 
-        /* The celebration rainbow, while its dance runs: it takes the LEDs
-         * from the mode patterns above (thinking/speaking included: the
-         * dance already has the head), but gives way to an explicit Muse
-         * colour, a wake's ack/curious/afterglow and the error/listening
-         * patterns (sc_celebration_shows). Quiet hours, a low battery,
-         * listening and a dark screen end the dance itself through the
-         * plan's guards, so the rainbow ends with it; an unread gauge
-         * only masks it, as it masks the wake. When it stops showing in
-         * idle, where the patterns draw nothing of their own, the LEDs go
-         * black once (again while that write fails, by idle's own retry)
-         * rather than freezing the last rainbow frame. */
+        /* The celebration rainbow, while its dance runs: it takes
+         * priority over every other light setting, overriding the mode
+         * patterns above, an explicit Muse colour (the yellow
+         * notification or a manual colour), a wake's
+         * ack/curious/afterglow and the error/listening patterns
+         * (sc_celebration_shows). Only quiet hours, which refuse the
+         * celebration, and a low or unread battery suppress it. An
+         * explicit colour it overrode is redrawn once the rainbow stops
+         * showing, if it is still on, so a pending notification comes
+         * back. When it stops showing in idle with no colour to restore,
+         * the LEDs go black once rather than freezing the last frame. */
         {
             static bool rainbow_shown;
+            static bool rainbow_restore_light;   /* an explicit colour to redraw after */
+            static bool rainbow_restore_issued;  /* redraw asked, re-show not confirmed */
+            static bool rainbow_blacked;         /* the last frame already blacked once */
             int64_t celeb_elapsed_ms = -1, celeb_total_ms = 0;
             taskENTER_CRITICAL(&s_muse_lock);
             if (s_muse_head.running && s_muse_head.cur.kind == SC_MOVE_CELEBRATE) {
@@ -1866,36 +1869,78 @@ static void stackchan_motion_task(void *arg)
                 celeb_total_ms = sc_move_duration_ms(&s_muse_head.cur);
             }
             taskEXIT_CRITICAL(&s_muse_lock);
-            /* The wake guard is the ack/curious actually showing, not the
-             * wake merely armed: a suppressed wake draws its own dim/black
-             * in the patterns above, and an armed wake with a variant lit
-             * is already covered by those flags. */
             bool shows = celeb_elapsed_ms >= 0 &&
-                         sc_celebration_shows(quiet_hours, low_battery, unread,
-                                              wake_ack_lit || wake_curious_lit, lit,
-                                              mode == MUSE_MODE_ERROR || muse_head_still(mode));
+                         sc_celebration_shows(quiet_hours, low_battery, unread);
             if (shows) {
                 uint8_t frame[PY32_LED_COUNT][3];
                 for (int i = 0; i < PY32_LED_COUNT; i++) {
                     sc_rainbow_rgb(celeb_elapsed_ms, celeb_total_ms, i, MUSE_LIGHT_MAX, frame[i]);
                 }
                 if (stackchan_set_leds_frame(frame) == ESP_OK) {
+                    if (lit) {
+                        rainbow_restore_light = true;
+                    }
                     s_muse_lit = false;
                     s_leds_black_unsent = false;
                     rainbow_shown = true;
+                    rainbow_blacked = false;
+                    rainbow_restore_issued = false;   /* a new dance confirms afresh */
                 }
-            } else if (rainbow_shown) {
+            } else if (rainbow_shown || rainbow_restore_light) {
+                bool was_shown = rainbow_shown;
                 rainbow_shown = false;
-                /* Idle's own colours are dark, so black now rather than a
-                 * frozen frame until its settle: at once on a low battery
-                 * too, whatever the wake state, and in quiet hours with no
-                 * wake armed (idle draws nothing there, unread or not, so
-                 * the bright frame would freeze). A wake variant, or
-                 * quiet's dim cyan for an armed wake, already drew this
-                 * loop and stands. */
-                if (!lit && mode == MUSE_MODE_IDLE &&
-                    (low_battery ||
-                     (!wake_ack_lit && !wake_curious_lit && !(quiet_hours && wake_armed)))) {
+                if (low_battery) {
+                    /* A low battery cancels the explicit colour too, so
+                     * there is nothing left to restore. */
+                    rainbow_restore_light = false;
+                    rainbow_restore_issued = false;
+                }
+                if (rainbow_restore_light && !unread) {
+                    if (!lit) {
+                        /* The colour already ended: expired or cancelled
+                         * during the dance, or in the one-loop gap before
+                         * it could re-show. Nothing to restore; black
+                         * the frame in idle rather than freezing it. */
+                        if (mode == MUSE_MODE_IDLE &&
+                            (!rainbow_blacked || s_leds_black_unsent)) {
+                            rainbow_blacked = leds_black();
+                        }
+                        rainbow_restore_light = false;
+                        rainbow_restore_issued = false;
+                    } else if (rainbow_restore_issued) {
+                        rainbow_restore_light = false;   /* restored */
+                        rainbow_restore_issued = false;
+                    } else {
+                        /* The colour the rainbow overrode (a pending
+                         * yellow notification, say) shows again next
+                         * loop if it is still on. */
+                        muse_light_redraw();
+                        rainbow_restore_issued = true;
+                    }
+                }
+                if ((low_battery || unread) &&
+                    (was_shown || rainbow_restore_issued || s_leds_black_unsent) &&
+                    (!rainbow_blacked || s_leds_black_unsent)) {
+                    /* The battery guard masks the rainbow and defers the
+                     * restore: black the frame once, whatever the mode
+                     * or a pending colour, and keep the restore for
+                     * when the gauge reads again. Clearing s_muse_lit
+                     * first stops leds_black() redrawing the colour
+                     * straight back on during the unread period. */
+                    s_muse_lit = false;
+                    rainbow_blacked = leds_black();
+                    if (rainbow_blacked) {
+                        rainbow_restore_issued = false;   /* re-issue on return */
+                    }
+                } else if (!lit && mode == MUSE_MODE_IDLE &&
+                           (was_shown || s_leds_black_unsent) &&
+                           (low_battery ||
+                            (!wake_ack_lit && !wake_curious_lit &&
+                             !(quiet_hours && wake_armed)))) {
+                    /* Idle's own colours are dark, so black now rather
+                     * than a frozen frame until its settle. A wake
+                     * variant, or quiet's dim cyan for an armed wake,
+                     * already drew this loop and stands. */
                     (void)leds_black();
                 }
             }

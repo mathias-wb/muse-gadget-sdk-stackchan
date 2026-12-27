@@ -1634,9 +1634,10 @@ static void quiet_hours_minimal(void) {
 
 /* A celebration: the dance sways the head and the rainbow writes a changing
  * colour most loops, each LED its own, then idle's dark comes back (no
- * frozen rainbow frame). Precedence: an explicit colour, the error pattern
- * and a wake's ack take the LEDs and the rainbow resumes after them;
- * listening, quiet hours and a low battery end the dance; an unread gauge
+ * frozen rainbow frame). The rainbow takes priority over every other light
+ * setting: an explicit colour, the error pattern and a wake's ack all give
+ * way, and an explicit colour still on comes back after the dance.
+ * Listening, quiet hours and a low battery end the dance; an unread gauge
  * masks the rainbow while the dance goes on. */
 static bool led_uniform(int i) {
     for (int j = 1; j < 12; j++) if (g_writes[i].led[j] != g_writes[i].led[0]) return false;
@@ -1672,35 +1673,39 @@ static void celebration_rainbow(void) {
     assert(per_led);   /* all 12 addressed, not one colour */
     int lo, hi;
     assert(goals_within(at, SERVO_ID_YAW, YAW_MIN, YAW_MAX, &lo, &hi) && hi - lo > 60);   /* and the head sways */
-    /* An explicit colour wins while it holds. */
-    assert(stackchan_lights(255, 200, 0, 400, &why) == ESP_OK);
-    at = g_nwrites;
-    loops(5);
-    assert(count_of(at, LED, 0, led565(168, 131, 0)) >= 1);
-    loops(10);   /* the colour ends; the rainbow resumes */
+    /* The rainbow overrides an explicit colour (the yellow notification
+     * case): the colour writes once, then the rainbow covers it. */
+    assert(stackchan_lights(255, 200, 0, 10000, &why) == ESP_OK);
     at = g_nwrites;
     loops(10);
     assert(led_distinct(at) >= 3);
-    /* The error pattern wins; the rainbow resumes after it. */
+    assert(last_led(at) != led565(168, 131, 0));
+    /* The rainbow overrides the error pattern too. */
     g_mode = MUSE_MODE_ERROR;
     at = g_nwrites;
-    loops(5);
-    assert(count(at, LED) >= 1 && count_of(at, LED, 0, 0) == count(at, LED));
-    g_mode = MUSE_MODE_IDLE;
-    at = g_nwrites;
     loops(10);
     assert(led_distinct(at) >= 3);
-    /* A wake's ack wins (uniform frames only); listening then ends the dance. */
+    g_mode = MUSE_MODE_IDLE;
+    /* And a wake's ack: per-LED rainbow frames, not uniform ack frames.
+     * Listening then ends the dance. */
     g_wake_draw = 0;
     g_wake_armed = true;
     at = g_nwrites;
     loops(6);
-    for (int i = at; i < g_nwrites; i++) if (g_writes[i].kind == LED) assert(led_uniform(i));
+    bool rainbow_frame = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED && !led_uniform(i)) rainbow_frame = true;
+    }
+    assert(rainbow_frame);
     g_wake_armed = false;
     g_mode = MUSE_MODE_LISTENING;
     loops(4);
     g_mode = MUSE_MODE_IDLE;
     loops(40);   /* afterglow fades, head settles: no rainbow left */
+    /* The explicit colour the rainbow overrode is back, still pending. */
+    assert(last_led(at) == led565(168, 131, 0));
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);   /* end it */
+    loops(5);
     at = g_nwrites;
     loops(10);
     assert(led_distinct(at) <= 1 && (count(at, LED) == 0 || last_led(at) == 0));   /* dark already, or blacked */
@@ -1764,6 +1769,105 @@ static void celebration_rainbow(void) {
     g_pct = 80;
     loops(40);
     assert(last_led(at) == 0);   /* idle's dark restored */
+
+    /* A pending colour under an unread gauge: the rainbow overrides it,
+     * the gauge going unread blacks the frame once (never frozen, never
+     * repeated), USB returning resumes the rainbow, and the colour comes
+     * back when the dance ends. */
+    assert(stackchan_lights(255, 200, 0, 30000, &why) == ESP_OK);
+    loops(2);
+    assert(last_led(at) == led565(168, 131, 0));
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 5, NULL, &why) == ESP_OK);
+    loops(10);
+    g_usb = false;
+    g_pct = -1;
+    g_mv = 0;
+    at = g_nwrites;
+    loops(10);
+    assert(count(at, LED) == 1 && last_led(at) == 0);   /* blacked once only */
+    g_usb = true;
+    g_pct = 80;
+    g_mv = 4000;
+    at = g_nwrites;
+    loops(10);
+    assert(led_distinct(at) >= 3);   /* rainbow resumed over the colour */
+    loops(180);   /* the dance ends */
+    assert(last_led(at) == led565(168, 131, 0));   /* colour restored */
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
+    loops(5);
+
+    /* A colour cancelled in the one-loop restore gap blacks the frame
+     * instead of freezing it in idle. */
+    assert(stackchan_lights(255, 200, 0, 30000, &why) == ESP_OK);
+    loops(2);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 1, NULL, &why) == ESP_OK);
+    loops(5);
+    for (int i = 0; i < 80; i++) {
+        taskENTER_CRITICAL(&s_muse_lock);
+        busy = sc_head_busy(&s_muse_head);
+        taskEXIT_CRITICAL(&s_muse_lock);
+        if (!busy) break;
+        loops(1);
+    }
+    loops(1);   /* the redraw is issued */
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);   /* cancel in the gap */
+    at = g_nwrites;
+    loops(5);
+    assert(last_led(at) == 0);
+
+    /* A colour expiring mid-dance leaves no stale restore state: the
+     * next celebration over a pending colour still restores it. */
+    assert(stackchan_lights(255, 200, 0, 400, &why) == ESP_OK);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 5, NULL, &why) == ESP_OK);
+    loops(20);   /* the colour expires under the rainbow */
+    loops(180);   /* the dance ends, dark */
+    at = g_nwrites;
+    loops(5);
+    assert(count(at, LED) == 0 || last_led(at) == 0);
+    assert(stackchan_lights(255, 200, 0, 30000, &why) == ESP_OK);
+    loops(2);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 1, NULL, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(60);   /* the dance ends */
+    loops(5);
+    assert(last_led(at) == led565(168, 131, 0));
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
+    loops(5);
+
+    /* The gauge going unread in the restore gap: black once, no colour
+     * while unread, and the colour restored when USB returns. */
+    assert(stackchan_lights(255, 200, 0, 30000, &why) == ESP_OK);
+    loops(2);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 1, NULL, &why) == ESP_OK);
+    loops(5);
+    for (int i = 0; i < 80; i++) {
+        taskENTER_CRITICAL(&s_muse_lock);
+        busy = sc_head_busy(&s_muse_head);
+        taskEXIT_CRITICAL(&s_muse_lock);
+        if (!busy) break;
+        loops(1);
+    }
+    loops(1);   /* the redraw is issued */
+    g_usb = false;
+    g_pct = -1;
+    g_mv = 0;
+    loops(3);
+    at = g_nwrites;
+    loops(10);
+    assert(count(at, LED) == 0);   /* nothing re-shows while unread */
+    g_usb = true;
+    g_pct = 80;
+    g_mv = 4000;
+    at = g_nwrites;
+    loops(5);
+    /* Restored on return, or already restored before the gauge went
+     * unread and held through it: either way the colour is on, which
+     * ending it proves with a black. */
+    assert(count(at, LED) == 0 || last_led(at) == led565(168, 131, 0));
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(5);
+    assert(last_led(at) == 0);
 }
 
 /* Wake variants outside quiet: draw 0 snaps to the ack pose up-left, its

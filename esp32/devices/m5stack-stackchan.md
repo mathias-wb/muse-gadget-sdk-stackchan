@@ -199,9 +199,10 @@ ends there. Moves keep to the limits a pitch stall has set, too: after a stall t
 limit stopped the head. With torque off a move starts from where the servos say the head is (a servo that hasn't
 answered after five tries: from its last goal). A dim colour shows at least the LEDs' dimmest step.
 `stackchan.look` takes `{}` for every default; without params it's refused. A celebration queues like a gesture
-(the rainbow runs only while its dance does, never while it waits), and the rainbow gives way to an explicit
-`stackchan.lights` colour, a wake's acknowledgement or curious wave and the error pattern, resuming after them;
-when it ends the status colours (idle's dark) come back. In quiet hours a celebration is refused, like every
+(the rainbow runs only while its dance does, never while it waits), and the rainbow takes priority over every
+other light setting, overriding an explicit `stackchan.lights` colour, a wake's acknowledgement or curious
+wave and the error pattern; an explicit colour still on comes back when the dance ends, and otherwise the
+status colours (idle's dark) return. In quiet hours a celebration is refused, like every
 head move: no dance, and no rainbow either, rather than a dim one.
 
 A refused command answers `ok: false` with the reason as its error (for example "busy: four moves are waiting

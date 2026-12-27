@@ -237,14 +237,12 @@ static void celebration(void) {
     sc_rainbow_rgb(-40, 3600, 0, 168, a);
     assert(a[0] == 0 && a[1] == 0 && a[2] == 0);
 
-    /* Every guard suppresses it; none of them, it shows. */
-    assert(sc_celebration_shows(false, false, false, false, false, false));
-    assert(!sc_celebration_shows(true, false, false, false, false, false));   /* quiet hours */
-    assert(!sc_celebration_shows(false, true, false, false, false, false));   /* low battery */
-    assert(!sc_celebration_shows(false, false, true, false, false, false));   /* unread gauge */
-    assert(!sc_celebration_shows(false, false, false, true, false, false));   /* wake ack/curious */
-    assert(!sc_celebration_shows(false, false, false, false, true, false));   /* explicit colour */
-    assert(!sc_celebration_shows(false, false, false, false, false, true));   /* error/listening */
+    /* It shows unless quiet hours or the battery guards suppress it:
+     * every other light setting gives way to the rainbow. */
+    assert(sc_celebration_shows(false, false, false));
+    assert(!sc_celebration_shows(true, false, false));   /* quiet hours */
+    assert(!sc_celebration_shows(false, true, false));   /* low battery */
+    assert(!sc_celebration_shows(false, false, true));   /* unread gauge */
 }
 
 int main(int argc, char **argv) {

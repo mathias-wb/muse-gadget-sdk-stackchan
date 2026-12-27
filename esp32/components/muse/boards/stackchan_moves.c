@@ -405,9 +405,14 @@ void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level
     hue_rgb(hue, (int)(max_level * level), rgb);
 }
 
-bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread, bool wake_showing,
-                          bool explicit_light, bool error_or_listening)
+bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread)
 {
-    return !quiet_hours && !low_battery && !unread && !wake_showing && !explicit_light &&
-           !error_or_listening;
+    /* The rainbow takes priority over every other light setting while
+     * the dance runs: an explicit Muse colour (the yellow notification
+     * or a manual colour), a wake's ack/curious/afterglow and the
+     * error/listening patterns all give way, and the board redraws an
+     * explicit colour afterwards if it is still on. Quiet hours refuse
+     * the celebration outright, and a low or unread battery keeps the
+     * LEDs dark for safety. */
+    return !quiet_hours && !low_battery && !unread;
 }

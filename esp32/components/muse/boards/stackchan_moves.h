@@ -139,13 +139,14 @@ void sc_light_redraw(sc_light_t *l);
 
 /* One LED's colour elapsed_ms into a celebration of total_ms. */
 void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level, uint8_t rgb[3]);
-/* Whether the rainbow may show now: it gives way to quiet hours, a low or
- * unread battery, a wake's ack/curious/afterglow, an explicit Muse colour
- * (the unread yellow among them) and the error/listening patterns. The
- * dance itself is a head move, so quiet/listening/low/dark already end it
- * through the plan's own guards; this is the LEDs' half. */
-bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread, bool wake_showing,
-                          bool explicit_light, bool error_or_listening);
+/* Whether the rainbow may show now: it takes priority over every other
+ * light setting while the dance runs, overriding an explicit Muse colour
+ * (the yellow notification or a manual colour), a wake's
+ * ack/curious/afterglow and the error/listening patterns; the board
+ * redraws an explicit colour afterwards if it is still on. Only quiet
+ * hours (which refuse the celebration) and a low or unread battery
+ * (LEDs dark for safety) suppress it. */
+bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread);
 
 #ifdef __cplusplus
 }
