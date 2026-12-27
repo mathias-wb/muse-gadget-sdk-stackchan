@@ -541,7 +541,10 @@ Muse speaks, in place of a note. The call starts at the wake rather than once
 speech follows it, so a false wake streams the microphone to Muse until the
 call ends: after the idle limit in a quiet room, up to the length limit while
 speech keeps it going. Turning listening off hangs the call up. It's off in
-every board overlay.
+every board overlay. Stack-Chan is the exception: its calls overlay keeps
+"Hey Muse" on the voice-note route, so conversation mode starts only from a
+tap on its big top-left call button, a short tap on the power talk button,
+or a double tap on the top panel, and the same gesture hangs up.
 
 On the screenless reSpeaker XVF3800 the profile compiles the wake word in,
 and listening is turned on over USB: the web flasher's Device settings, or

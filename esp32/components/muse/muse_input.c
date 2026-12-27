@@ -493,6 +493,22 @@ void muse_input_note_toggled(bool on)
  * its own and carries it; the voice task clears a mark only by that id, so
  * a press posted while it clears an older one keeps its mark. 0: none. */
 static atomic_uint s_call_pending;
+/* When a hands-free call was last asked for (muse_input_call_toggle): a
+ * toggle while that ask is still on its way ends the call it starts
+ * instead of asking for a second one the voice task would ignore. The
+ * voice task clears it as the call is entered or refused
+ * (muse_input_call_asked_done); an ask dropped some other way (locked
+ * since, a phone's call, Wi-Fi never back) lapses after the wait below,
+ * a little past the voice task's own 10 s Wi-Fi wait. 0: none. */
+static atomic_llong s_call_ask_us;
+static atomic_uint s_call_ask_on;   /* the timestamp alone can't say none at boot (0) */
+static atomic_uint s_call_ask_gen;  /* whose ask it is: a failed ask clears only its own */
+/* When a toggle last said end: sticky, because a voice-task drain can
+ * keep an ask and drop the end-call edge behind it. A call asked for
+ * or pressed before this time refuses to start; one asked after it
+ * (the next toggle) runs. */
+static atomic_llong s_call_cancel_us;
+#define CALL_ASKED_WAIT_US (12LL * 1000000)
 static atomic_uint s_mark_seq;
 static atomic_uint s_call_epoch;
 uint32_t muse_input_call_epoch(void) { return atomic_load(&s_call_epoch); }
@@ -549,7 +565,17 @@ static void post(muse_ptt_t type, bool wake)
         muse_subs_talk_pause(true);   /* paused with the reply's audio: a tap brings them back, a turn drops them */
     }
 #endif
-    bool pending = type == MUSE_PTT_DOWN && muse_voice_ptt_enabled() && !muse_voice_in_call();
+    /* A talk press that may start a call: push-to-talk boards, and
+     * tap-to-call boards (a tap is decided by the voice task), so a
+     * toggle while it decides ends that call instead of asking again. */
+    bool pending = type == MUSE_PTT_DOWN && !muse_voice_in_call() &&
+                   (muse_voice_ptt_enabled() ||
+#if CONFIG_MUSE_REALTIME_VOICE
+                    true
+#else
+                    false
+#endif
+                   );
     if (pending) {
         uint32_t mark;
         do {
@@ -4130,11 +4156,22 @@ static bool ask_call(bool wake, uint32_t disables)
         return false;
     }
     muse_input_event_t ev = { .type = MUSE_PTT_CALL, .epoch = muse_input_call_epoch(), .at_us = esp_timer_get_time() };
+    unsigned gen = atomic_fetch_add(&s_call_ask_gen, 1) + 1;
+    if (!gen) gen = atomic_fetch_add(&s_call_ask_gen, 1) + 1;   /* 0 means none */
+    unsigned none = 0;
+    /* Before the send, so a toggle sees it on its way; an ask already
+     * on its way is the same call, and keeps its own mark. */
+    atomic_store(&s_call_ask_us, ev.at_us);   /* time first, then the flag that publishes it */
+    bool mine = atomic_compare_exchange_strong(&s_call_ask_on, &none, gen);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     ev.synthetic = wake;
     ev.disables = disables;
 #endif
     if (!s_queue || xQueueSend(s_queue, &ev, 0) != pdTRUE) {
+        if (mine) {
+            unsigned mine_gen = gen;
+            atomic_compare_exchange_strong(&s_call_ask_on, &mine_gen, 0);
+        }
         return false;
     }
     muse_input_wake("call");   /* a voice task resting on battery reads its queue once awake */
@@ -4149,6 +4186,52 @@ static bool ask_call(bool wake, uint32_t disables)
 bool muse_input_call(void)
 {
     return ask_call(false, 0);
+}
+
+void muse_input_call_asked_done(int64_t at_us)
+{
+    /* Only that ask's mark: a newer ask queued behind an end-call
+     * edge keeps its own, so a toggle still sees it on its way. */
+    long long asked = at_us;
+    if (atomic_compare_exchange_strong(&s_call_ask_us, &asked, 0)) {
+        atomic_store(&s_call_ask_on, 0);
+    }
+}
+
+bool muse_input_call_cancelled_since(int64_t at_us)
+{
+    return atomic_load(&s_call_cancel_us) > at_us;
+}
+
+bool muse_input_call_toggle(void)
+{
+#if CONFIG_MUSE_REALTIME_VOICE
+    int64_t now = esp_timer_get_time();
+    unsigned ask_gen = atomic_load(&s_call_ask_on);
+    long long asked = atomic_load(&s_call_ask_us);
+    bool on_its_way = ask_gen && atomic_load(&s_call_ask_on) == ask_gen &&
+                      now - asked < CALL_ASKED_WAIT_US;
+    if (!muse_voice_in_call() && !atomic_load(&s_call_pending) && !on_its_way) {
+        return ask_call(false, 0);
+    }
+    /* Running, or queued ahead of this edge: the end-call edge lands
+     * behind the ask or the press that starts it, and the call's own
+     * input loop hangs up on it. The cancel time is the sticky half:
+     * a drain that keeps the ask but drops this edge still cannot
+     * start a call the user already toggled off. */
+    atomic_store(&s_call_cancel_us, now);
+    muse_input_event_t ev = { .type = MUSE_PTT_END_CALL, .epoch = muse_input_call_epoch(), .at_us = now };
+    if (!s_queue || xQueueSend(s_queue, &ev, 0) != pdTRUE) {
+        return false;
+    }
+    if (on_its_way) {
+        muse_input_call_asked_done(asked);
+    }
+    muse_input_wake("end call");
+    return true;
+#else
+    return false;   /* no live calls in this build */
+#endif
 }
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE

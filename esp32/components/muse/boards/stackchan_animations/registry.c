@@ -27,7 +27,8 @@
  *
  * Curious and ack are the wake variants and the listening
  * presentation after a wake. Push-to-talk uses only Listening's
- * light pulse, with no generic listening motion. Thinking arcs
+ * light pulse, with no generic listening motion; a live call's user
+ * turn runs the Listening animation itself. Thinking arcs
  * up-left to up-right and back until another animation takes over.
  * Speaking is Purrito orange. Celebration's rainbow is drawn by the
  * dance itself, so it has no uniform LED timeline here. For the

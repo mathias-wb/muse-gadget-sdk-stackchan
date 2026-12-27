@@ -417,6 +417,43 @@ bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread)
     return !quiet_hours && !low_battery && !unread;
 }
 
+sc_top_tap_action_t sc_top_tap_classify(sc_top_tap_classifier_t *c, bool tap,
+                                        int64_t tap_down_since_us, bool contact_down,
+                                        int64_t contact_down_since_us, int64_t now_us)
+{
+    if (tap) {
+        if (c->pending && tap_down_since_us >= c->pending_since_us &&
+            tap_down_since_us - c->pending_since_us <= SC_TOP_DOUBLE_TAP_GAP_US) {
+            c->pending = false;
+            return SC_TOP_TAP_DOUBLE;
+        }
+        if (c->pending) {
+            /* Polls were missed while the gap passed: the held tap is a
+             * single, and this tap starts a new wait of its own. */
+            c->pending_since_us = now_us;
+            return SC_TOP_TAP_SINGLE;
+        }
+        c->pending = true;
+        c->pending_since_us = now_us;
+        return SC_TOP_TAP_NONE;
+    }
+    if (!c->pending) {
+        return SC_TOP_TAP_NONE;
+    }
+    if (contact_down && contact_down_since_us >= c->pending_since_us &&
+        contact_down_since_us - c->pending_since_us <= SC_TOP_DOUBLE_TAP_GAP_US) {
+        /* A possible second tap is still down: wait for its release,
+         * unless it has already lasted too long to be a tap. */
+        if (now_us - contact_down_since_us <= SC_TOP_TAP_MAX_US) {
+            return SC_TOP_TAP_NONE;
+        }
+    } else if (now_us - c->pending_since_us <= SC_TOP_DOUBLE_TAP_GAP_US) {
+        return SC_TOP_TAP_NONE;
+    }
+    c->pending = false;
+    return SC_TOP_TAP_SINGLE;
+}
+
 bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us)
 {
     int zone = -1, strength = 0;
@@ -432,7 +469,7 @@ bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us)
             return false;
         }
         bool tap = t->samples >= 2 && t->peak >= 2 &&
-                   now_us - t->down_since_us <= 700000 &&
+                   now_us - t->down_since_us <= SC_TOP_TAP_MAX_US &&
                    t->max_zone - t->min_zone <= 1;
         t->down = false;
         t->samples = 0;

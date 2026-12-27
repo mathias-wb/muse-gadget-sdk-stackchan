@@ -37,7 +37,7 @@ This port brings Muse's conversational AI presence into a physical robot with ex
 | **Battery** | 550 mAh 3.7V Lithium Battery (integrated inside the robot base) |
 | **Servos** | 2x Feetech SCS0009 Serial Bus Servos (UART1 @ 1 Mbps, GPIO 6 TX / GPIO 7 RX) |
 | **RGB Lighting** | 12x WS2812C RGB LEDs (controlled via PY32L020 base coprocessor at I2C `0x6F`) |
-| **Head touch** | Three-zone Si12T capacitive panel on top (I2C `0x68`); a short tap clears the notification colour |
+| **Head touch** | Three-zone Si12T capacitive panel on top (I2C `0x68`); a short tap clears the notification colour, a double tap toggles a call (calls builds) |
 | **Camera** | GC0308 0.3 MP (I2C `0x21`); present, not used yet, explicit capture only when it comes |
 | **Proximity / light** | LTR-553ALS-WA (I2C `0x23`); present, not used yet |
 | **IMU** | BMI270 accelerometer/gyroscope (I2C `0x69`) + BMM150 magnetometer behind it; present, not used yet |
@@ -88,8 +88,14 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 - **Speaking:** Purrito orange (#FF7A1A) pulse.
 
 ### 4. Dual-Mode Input
-- Touch-to-talk: hold the on-screen mic.
-- Physical push-to-talk: press the lateral `PWR` button on the CoreS3.
+- Touch-to-talk: hold the on-screen mic (without live calls).
+- Physical push-to-talk: hold the lateral `PWR` button on the CoreS3.
+- Conversation mode, in a calls build (below): a big green call button
+  at the top left of the main screen replaces the mic icon, and a tap on
+  it starts a live call; it turns red in a call, and a tap ends it. A
+  short tap on the `PWR` button also starts a call and the next press
+  hangs up, a double tap on the top panel toggles a call, and holding
+  `PWR` still sends a voice note.
 - Optional wake word: build with `MUSE_WAKEWORD=1` (below), then opt in
   on the device. Push-to-talk is unchanged either way.
 
@@ -183,9 +189,48 @@ curious wake, otherwise the Listening blue pulse; the same colours
 very dim for a quiet wake or quiet push-to-talk, black on a low or
 unread battery). Speak the request
 after the wake word; trailing silence submits it and Muse replies as
-for a voice note. This profile deliberately does not add
-`MUSE_CALLS=1`: a wake-started live call would stream the mic from the
-wake itself, so a false trigger uploads until the call idle limit.
+for a voice note. This wake profile on its own does not add live calls:
+a wake-started live call would stream the mic from the wake itself, so
+a false trigger uploads until the call idle limit.
+
+### 4b. Conversation mode (live call, explicit tap only)
+
+Build the wake and calls profile (its own build directory,
+`build-muse-m5stack-stackchan-wakeword-calls/`):
+
+```bash
+MUSE_WAKEWORD=1 MUSE_CALLS=1 ./tools/muse/board.sh build stackchan
+```
+
+Stack-Chan's calls overlay
+(`devices/sdkconfig.muse-m5stack-stackchan-calls`) loads after the
+shared realtime overlay and turns wake-started calls back off. The
+main screen's top-left mic icon becomes a big green call button (56 px,
+with 10 px more touch around it): a tap starts a hands-free live call
+over the Wi-Fi voice session, the button turns red while the call runs,
+and a tap ends it. A short tap, under the 250 ms hold threshold, on the
+lateral `PWR` talk button also starts a call and the next press hangs
+up, and a double tap on the top touch panel toggles a call either way.
+Holding `PWR` still sends a voice note, and "Hey Muse" still starts a voice note,
+never a call. In the call the turns animate: your turn is Listening
+(centred, blue pulse), Muse thinking is the purple sky-search arc, and
+Muse speaking is the raised Speaking pose with its Purrito orange pulse.
+The call is half-duplex on this board: the microphone
+shuts while Muse is audible and for 300 ms after, so turns are taken
+and a spoken interruption does not barge in. It ends on the next
+press, when Muse ends it, after 45 s with nothing said or played, or
+at the 15-minute length limit. Captions show the call state and the
+words heard and spoken; there is no greeting by default. The Muse VM
+must accept voice calls from the gadget's credentials, or the call
+will not connect.
+
+Voice replies off, or quiet hours without **Speak in quiet hours**,
+refuse a call before the microphone opens and hang one up if either
+starts during it, with the reason on screen once Muse is reachable. With the quiet speak
+override on, a call may run in quiet hours, but the head stays still
+and the LEDs stay dim. Speaker off or volume at zero still leaves a
+caption-only call; the microphone is open while the call is live and
+Muse is not audible, so press again to hang up when finished.
 
 ### 5. Muse control of the head and LEDs
 
@@ -228,7 +273,7 @@ before the screen shows listening) to its end, and on builds with calls while a 
 commands are refused, a move under way or queued ends, and the head's own patterns wait too; the lights still
 work.
 
-### 5a. Top touch: tap to clear the notification
+### 5a. Top touch: tap to clear, double tap to call
 
 The three-zone Si12T capacitive panel on top of the head is polled locally
 by the motion task every 40 ms (I2C `0x68`, low sensitivity as M5Stack's
@@ -239,7 +284,10 @@ happen untouched and do not count), and released within 700 ms without
 travelling across
 all three zones, clears Muse's explicit LED colour: the yellow Feed
 notification, the green build-ready light, or any manual colour, and
-any named animation running over it. A long
+any named animation running over it. In a calls build the single tap
+waits out the 500 ms double-tap gap first: a second tap beginning inside
+it toggles conversation mode instead (start, or end a running call), and
+the notification stays. A long
 pet and a full swipe do not clear it. The tap moves nothing and makes no
 sound, so it works in quiet hours, and no touch data leaves the device.
 The Feed check may light the yellow again at its next run while its

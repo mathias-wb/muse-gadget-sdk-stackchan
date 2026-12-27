@@ -111,6 +111,8 @@ typedef struct {
     const char *aux_button;     /* "bottom" */
     const char *wake_button;    /* wakes it from power off, if not aux_button: "K0" */
     muse_button_hint_t talk_hint;   /* mic icon; the menu's hints follow both */
+    bool talk_hint_call_button;     /* talk_hint draws a big call button instead of the mic icon
+                                     * (realtime-call builds): a tap starts or ends a live call */
     muse_button_hint_t aux_hint;    /* power or menu icon; left out, there's none */
     /* Optional dedicated POWER and speaker controls, independent of AUX. */
     const char *power_button;

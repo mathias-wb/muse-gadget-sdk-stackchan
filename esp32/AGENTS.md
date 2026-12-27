@@ -1082,7 +1082,13 @@ builds, the DevKitC-1 default included, don't have the option and don't change.
   turning listening off (Settings, `wake.off`, Muse's `wakeword.disable`)
   drops the call wherever it waits to start and hangs it up once it runs, as
   for a hands-free note. A wake on a locked gadget starts no note in the call's
-  place. Tested on the SenseCAP Watcher.
+  place. Tested on the SenseCAP Watcher. A board's own
+  `devices/sdkconfig.muse-<profile>-calls` overlay loads after the shared
+  calls overlay; Stack-Chan's turns wake-started calls back off, so its
+  conversation mode starts only from an explicit tap and "Hey Muse" stays a
+  voice note. Voice replies off, or quiet hours without the speak override,
+  refuse a call before the mic opens and hang one up if either starts during
+  it (`call_muted_reason()` in `muse_voice.c`).
   A locked gadget starts no call: the keypad opens with "Unlock to call", as
   for a call press. The call takes the speaker from a client's playback. One that comes while
   the voice task is busy (a voice-note reply, which stops for it as for a

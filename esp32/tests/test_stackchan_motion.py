@@ -64,6 +64,7 @@ HEADER = r"""
 #include <time.h>
 
 typedef int esp_err_t;
+#define CONFIG_MUSE_REALTIME_VOICE 1
 #define ESP_OK 0
 #define ESP_FAIL -1
 #define ESP_ERR_INVALID_STATE 0x103
@@ -129,6 +130,10 @@ static bool g_wake_turn;   /* the seeded wake-word turn */
 static bool muse_state_wake_turn(void) { return g_wake_turn; }
 static bool g_wake_armed;
 static bool muse_wakeword_armed(void) { return g_wake_armed; }
+static int g_call_toggles;
+static bool muse_input_call_toggle(void) { g_call_toggles++; return true; }
+static bool g_in_call;
+static bool muse_voice_in_call(void) { return g_in_call; }
 static bool g_stream_audible;
 static bool muse_voice_stream_audible(void) { return g_stream_audible; }
 static uint32_t g_wake_draw = 1;   /* variant draw: 0 ack, else curious */
@@ -2805,7 +2810,7 @@ static void top_touch_clears(void) {
     loops(2);
     g_top_touch_fail = false;
     g_top_touch = 0x00;
-    loops(2);
+    loops(15);
     /* That release completed a real tap (the contact was seen, then let
      * go), so the colour is gone now. Light it again and tap cleanly. */
     assert(last_led(0) == 0);
@@ -2817,9 +2822,24 @@ static void top_touch_clears(void) {
     g_top_touch = 0x00;
     int at = g_nwrites;
     loops(2);
+    assert(last_led(0) > 0);   /* held for the double-tap gap */
+    loops(15);
     assert(count(at, LED) >= 1 && last_led(at) == 0);
     loops(5);
     assert(last_led(at) == 0);   /* stays cleared */
+    /* A double tap toggles a call instead, and the colour stays. */
+    assert(stackchan_lights(255, 180, 0, 60000, &why) == ESP_OK);
+    loops(2);
+    g_top_touch = 0x08;
+    loops(3);
+    g_top_touch = 0x00;
+    loops(2);
+    g_top_touch = 0x08;
+    loops(3);
+    g_top_touch = 0x00;
+    loops(15);
+    assert(g_call_toggles == 1);
+    assert(last_led(0) > 0);
     /* A tap mid-animation stops the head move too, not only its light. */
     const char *why2 = NULL;
     assert(stackchan_animation_run_id("nod", &why2) == ESP_OK);
@@ -2827,7 +2847,7 @@ static void top_touch_clears(void) {
     g_top_touch = 0x08;
     loops(3);
     g_top_touch = 0x00;
-    loops(2);
+    loops(15);   /* the single tap lands after the double-tap gap */
     loops(40);   /* idle settles at centre */
     at = g_nwrites;
     loops(20);
@@ -2839,11 +2859,40 @@ static void top_touch_clears(void) {
     g_top_touch = 0x08;
     loops(3);
     g_top_touch = 0x00;
-    loops(2);
+    loops(15);
     loops(40);
     at = g_nwrites;
     loops(20);
     assert(count(at, GOAL) == 0 && last_led(0) == 0);
+}
+
+/* A live call's turns: the user's is Listening (centred, blue pulse),
+ * Muse's is Speaking (raised, Purrito orange), even though the mic
+ * ring and own-turn would make an ordinary press lights-only. */
+static void call_turns_animate(void) {
+    g_fake = true;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(40);   /* settled */
+    g_in_call = true;
+    g_own_turn = true;
+    g_ring = true;
+    g_mode = MUSE_MODE_LISTENING;
+    loops(30);
+    assert(last_goal(g_nwrites, SERVO_ID_YAW) == YAW_CENTER);
+    assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);
+    assert((last_led(0) & 0x1f) > 4);   /* listening blue, not black */
+    g_ring = false;
+    g_mode = MUSE_MODE_SPEAKING;
+    loops(40);
+    assert(last_goal(g_nwrites, SERVO_ID_YAW) == YAW_CENTER);
+    assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER + 10);
+    assert(last_led(0) != 0 && (last_led(0) >> 11) > 8);   /* orange */
+    g_mode = MUSE_MODE_LISTENING;
+    g_ring = true;
+    loops(40);
+    assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);
+    assert((last_led(0) & 0x1f) > 4);
 }
 
 int main(int argc, char **argv) {
@@ -2907,6 +2956,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "boot_greet")) boot_greet_waits_for_power();
     else if (!strcmp(argv[1], "animation_sag")) animation_battery_sag();
     else if (!strcmp(argv[1], "top_touch")) top_touch_clears();
+    else if (!strcmp(argv[1], "call_turns")) call_turns_animate();
     else return 2;
     return 0;
 }
@@ -2933,7 +2983,7 @@ class StackChanMotionTest(unittest.TestCase):
                  "stackchan_move_gen", "stackchan_move", "muse_light_level",
                  "stackchan_lights", "stackchan_animation_run", "stackchan_animation_run_id",
                  "animation_ease", "animation_lerp", "animation_pose_target", "hold_present_pose", "animation_light",
-                 "top_touch_poll", "stackchan_motion_task",
+                 "top_tap_single", "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
                  "power_off", "power_off_low_battery")
         # What the board takes from a shared header: the low-battery cut's hysteresis.
@@ -3110,6 +3160,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_top_tap_clears_the_notification_colour(self):
         self.run_case("top_touch")
+
+    def test_a_calls_turns_show_listening_then_speaking(self):
+        self.run_case("call_turns")
 
     def test_the_screen_going_dark_during_a_moves_stall_read_writes_no_goal(self):
         self.run_case("muse_dark_stall")

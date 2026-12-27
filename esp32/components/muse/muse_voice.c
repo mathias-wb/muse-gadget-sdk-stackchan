@@ -2517,8 +2517,20 @@ void muse_voice_set_duplex_gate(bool on)
 #define CALL_END_WAIT_US (20LL * 1000000)   /* hung up: wait this long for the call to wind down */
 #define CALL_RELEASE_US 120000            /* bounded capture lag, as for voice notes */
 
+/* A live call is a spoken conversation, so Voice replies off and quiet
+ * hours without their speak override pause it before the mic opens and
+ * hang it up if either starts during one. The quiet override never
+ * overrides Voice replies off (muse_settings_voice_replies_muted). */
+static const char *call_muted_reason(void)
+{
+    if (!muse_settings_voice_replies()) return "Voice replies off: call paused";
+    if (muse_settings_quiet_speech_muted()) return "Quiet hours: call paused";
+    return NULL;
+}
+
 typedef struct {
     bool ptt, held, live, hung_up, server_hold, awaiting;
+    const char *muted_reason;   /* hung up by Voice replies off or quiet hours */
     unsigned press;
     uint32_t input_epoch;
     int64_t give_up, release_until;
@@ -2546,6 +2558,12 @@ static void finish_release(call_ui_t *c)
 static void call_input(call_ui_t *c)
 {
     muse_input_event_t ev;
+    const char *muted = call_muted_reason();
+    if (!c->hung_up && muted) {
+        ESP_LOGI(TAG, "call: hanging up (%s)", muted);
+        c->muted_reason = muted;
+        c->hung_up = true;
+    }
     if (c->input_epoch != muse_input_call_epoch()) c->hung_up = true;
     while (xQueueReceive(s_queue, &ev, 0) == pdTRUE) {
         muse_state_poke();
@@ -2616,6 +2634,26 @@ static void call_view(muse_voice_view_t view)
 static void run_call(bool ptt, size_t waking_chunks)
 {
     s_call_kept = false;   /* any call answers one asked for */
+    int64_t asked_us = s_call_asked.type == MUSE_PTT_CALL ? s_call_asked.at_us : s_press_at_us;
+    muse_input_call_asked_done(asked_us);   /* entered or refused: a toggle reads the call itself now */
+    if (muse_input_call_cancelled_since(asked_us)) {
+        /* Toggled off before it started, and the end-call edge was
+         * dropped by a drain that kept the ask: never open the mic. */
+        ESP_LOGI(TAG, "call: not starting (toggled off before it began)");
+        s_call_asked = (muse_input_event_t){ .type = MUSE_PTT_DOWN };
+        muse_input_clear_call_pending(s_press_mark);
+        go_idle("Call cancelled");
+        return;
+    }
+    const char *muted = call_muted_reason();
+    if (muted) {
+        /* Refused before the call starts or any captured audio goes up. */
+        ESP_LOGI(TAG, "call: not starting (%s)", muted);
+        s_call_asked = (muse_input_event_t){ .type = MUSE_PTT_DOWN };
+        muse_input_clear_call_pending(s_press_mark);
+        go_idle(muted);
+        return;
+    }
     static int16_t out[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
     char text[96] = "";
@@ -2930,10 +2968,12 @@ static void run_call(bool ptt, size_t waking_chunks)
     muse_state_set_level(0);
     s_monitor_db = -100.0f;
     if (!atomic_load(&s_shutdown)) {
-        const char *caption = ended && text[0] ? text : "Call ended";
+        const char *caption = c.muted_reason ? c.muted_reason :
+                              ended && text[0] ? text : "Call ended";
         /* A local hang-up may time out before the terminal event arrives.
-         * If it did arrive, its reason wins over the button and display text. */
-        bool transient = ended ? local_hangup : c.hung_up;
+         * If it did arrive, its reason wins over the button and display text,
+         * unless Voice replies off or quiet hours hung the call up. */
+        bool transient = c.muted_reason || (ended ? local_hangup : c.hung_up);
         go_idle_for(caption, transient ? CALL_ENDED_HINT_MS : 0);
     }
     atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);

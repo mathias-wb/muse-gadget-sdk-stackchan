@@ -168,6 +168,33 @@ typedef struct {
 /* Feed one OUTPUT1 sample. True once, on the release that completes a tap. */
 bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us);
 
+/* Two taps whose second contact begins within this long of the first tap's
+ * release are a double tap. A single tap is held back for that long (longer
+ * while a possible second contact is still down) so it can be told apart. */
+#define SC_TOP_DOUBLE_TAP_GAP_US 500000
+#define SC_TOP_TAP_MAX_US        700000
+
+typedef enum {
+    SC_TOP_TAP_NONE,
+    SC_TOP_TAP_SINGLE,
+    SC_TOP_TAP_DOUBLE,
+} sc_top_tap_action_t;
+
+typedef struct {
+    bool pending;              /* a first tap waiting out the gap */
+    int64_t pending_since_us;  /* when that tap was released */
+} sc_top_tap_classifier_t;
+
+/* Classify top-panel taps on each good poll. tap: sc_top_touch_tap() just
+ * fired, with tap_down_since_us that contact's start. contact_down and
+ * contact_down_since_us: a contact in progress now. Returns SINGLE once
+ * the gap passes with no second tap, DOUBLE on the second tap, else NONE.
+ * A second contact that turns into a long pet or swipe releases the held
+ * single instead of swallowing it. */
+sc_top_tap_action_t sc_top_tap_classify(sc_top_tap_classifier_t *c, bool tap,
+                                        int64_t tap_down_since_us, bool contact_down,
+                                        int64_t contact_down_since_us, int64_t now_us);
+
 #ifdef __cplusplus
 }
 #endif

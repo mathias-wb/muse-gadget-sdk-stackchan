@@ -27,7 +27,8 @@
  * - Three-zone Si12T touch panel on top of the head at I2C address 0x68
  *   (M5Stack's firmware/main/hal/hal_head_touch.cpp and drivers/Si12T):
  *   polled locally by the motion task, a short tap clears an explicit
- *   notification colour. No touch data leaves the device.
+ *   notification colour and a double tap starts or ends a live call
+ *   (calls builds). No touch data leaves the device.
  * The pitch stall protection (pitch_check_stall()) is adapted from M5Stack's
  * firmware/main/hal/hal_servo.cpp at 28b9f0c8; its MIT notice is retained in
  * devices/licenses/StackChan.txt.
@@ -53,6 +54,7 @@
 #include <string.h>
 
 #include "muse_board.h"
+#include "muse_input.h"   /* muse_input_call_toggle(): a top-panel double tap */
 #include "muse_lcd_touch_read.h"
 #include "muse_audio.h"
 #include "muse_battery_policy.h"   /* MUSE_BATTERY_SHUTDOWN_HYSTERESIS_PCT: the low-battery cut's own check */
@@ -908,34 +910,15 @@ static void si12t_init(i2c_master_bus_handle_t bus)
         s_si12t_dev = NULL;
         return;
     }
-    ESP_LOGI(TAG, "Si12T head touch ready (three zones, tap clears the notification colour)");
+    ESP_LOGI(TAG, "Si12T head touch ready (three zones, tap clears the notification colour, double tap toggles a call)");
 }
 
-/* One poll of the head touch panel (motion task, so the LEDs keep one
- * writer). A tap clears Muse's explicit colour, the yellow notification
- * or the green build-ready light, and nothing else: no head move, no
- * sound, so it is safe in quiet hours too. A failed read is no sample,
- * never a release, so a bus hiccup cannot invent a tap. */
-static void top_touch_poll(int64_t now)
+/* A single top tap: clears Muse's explicit colour, the yellow
+ * notification or the green build-ready light, and stops a named
+ * animation or celebration. No head move of its own and no sound, so it
+ * is safe in quiet hours too. */
+static void top_tap_single(void)
 {
-    static sc_top_touch_t touch;
-    static bool failed_logged;
-    if (!s_si12t_dev) {
-        return;
-    }
-    uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
-    esp_err_t err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 20);
-    if (err != ESP_OK) {
-        if (!failed_logged) {
-            ESP_LOGW(TAG, "Si12T head touch read failed (%s)", esp_err_to_name(err));
-            failed_logged = true;
-        }
-        return;
-    }
-    failed_logged = false;
-    if (!sc_top_touch_tap(&touch, output, now)) {
-        return;
-    }
     taskENTER_CRITICAL(&s_muse_lock);
     bool was_on = s_muse_light.on;
     if (was_on) {
@@ -956,6 +939,52 @@ static void top_touch_poll(int64_t now)
     taskEXIT_CRITICAL(&s_muse_lock);
     ESP_LOGI(TAG, "top touch tap: %s%s", was_on ? "notification colour cleared" : "no notification colour was on",
              animation_was_on ? ", animation stopped" : "");
+}
+
+/* One poll of the head touch panel (motion task, so the LEDs keep one
+ * writer). In a calls build a double tap starts or ends conversation
+ * mode, so a single tap waits out the double-tap gap before clearing;
+ * without live calls a tap clears at once, as before. A failed read is
+ * no sample, never a release, so a bus hiccup cannot invent a tap. */
+static void top_touch_poll(int64_t now)
+{
+    static sc_top_touch_t touch;
+    static sc_top_tap_classifier_t classifier;
+    static bool failed_logged;
+    if (!s_si12t_dev) {
+        return;
+    }
+    uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
+    esp_err_t err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 20);
+    if (err != ESP_OK) {
+        if (!failed_logged) {
+            ESP_LOGW(TAG, "Si12T head touch read failed (%s)", esp_err_to_name(err));
+            failed_logged = true;
+        }
+        return;
+    }
+    failed_logged = false;
+    if (classifier.pending && now - classifier.pending_since_us > 1500000) {
+        /* The screen slept through the gap (this poll does not run
+         * dark): that tap is stale, not a clear on wake. */
+        classifier.pending = false;
+    }
+    bool tap = sc_top_touch_tap(&touch, output, now);
+#if CONFIG_MUSE_REALTIME_VOICE
+    sc_top_tap_action_t action = sc_top_tap_classify(&classifier, tap, touch.down_since_us,
+                                                     touch.down, touch.down_since_us, now);
+    if (action == SC_TOP_TAP_DOUBLE) {
+        bool asked = muse_input_call_toggle();
+        ESP_LOGI(TAG, "top touch double tap: %s", asked ? "call toggled" : "call not toggled");
+    } else if (action == SC_TOP_TAP_SINGLE) {
+        top_tap_single();
+    }
+#else
+    (void)classifier;
+    if (tap) {
+        top_tap_single();
+    }
+#endif
 }
 
 /* One colour per LED: the PY32's LED RAM holds an RGB565 word per LED, so
@@ -1773,7 +1802,9 @@ static void stackchan_motion_task(void *arg)
     int64_t speaking_since_us = 0;
     int speaking_start_yaw = YAW_CENTER, speaking_start_pitch = PITCH_CENTER;
     bool listening_was = false;
+    bool in_call_was = false;
     int64_t listening_since_us = 0;
+    int listening_start_yaw = YAW_CENTER, listening_start_pitch = PITCH_CENTER;
     /* A push-to-talk turn is lights-only from the press until its
      * reply ends: Listening blue, Thinking purple and Speaking
      * orange show, but no state writes a servo goal or changes
@@ -2151,6 +2182,26 @@ static void stackchan_motion_task(void *arg)
          * colours show, their servo poses do not run. It is worked
          * out before the mode-change torque restore so that restore
          * cannot move the servos in the press's first loop. */
+        /* A live call's turns animate: the user's turn is Listening
+         * (centred, blue pulse), Muse's is Speaking (raised, Purrito
+         * orange), Thinking between them. A call is never a
+         * lights-only push-to-talk turn, however it was started. */
+        bool in_call = muse_voice_in_call();
+        if (in_call) {
+            ptt_lights_only = false;
+            ptt_reply_seen = false;
+            ptt_idle_since_us = 0;
+            if (!in_call_was) {
+                /* The call's turns own the head and lights: a dance or
+                 * Developer preview running as it starts ends here. */
+                taskENTER_CRITICAL(&s_muse_lock);
+                bool call_ended = (s_animation.on || sc_head_busy(&s_muse_head)) &&
+                                  muse_cancel_locked(false);
+                taskEXIT_CRITICAL(&s_muse_lock);
+                muse_log_cancel(call_ended, false, "the call takes over");
+            }
+        }
+        in_call_was = in_call;
         bool listening_now = (mic_ring || mode == MUSE_MODE_LISTENING) &&
                              !wake_armed && !wake_turn && !wake_ack_lit &&
                              !wake_curious_lit && !thinking_now && !speaking_now;
@@ -2159,7 +2210,7 @@ static void stackchan_motion_task(void *arg)
             ptt_reply_seen = false;
             ptt_idle_since_us = 0;
         }
-        bool ptt_capture = mic_ring && !wake_armed && !wake_turn &&
+        bool ptt_capture = mic_ring && !in_call && !wake_armed && !wake_turn &&
                            !wake_ack_lit && !wake_curious_lit &&
                            muse_state_own_turn();
         if (ptt_capture && mic_ring_began && ptt_lights_only) {
@@ -2220,7 +2271,9 @@ static void stackchan_motion_task(void *arg)
         }
         if (listening_now && !listening_was) {
             listening_since_us = now;
-            if (!quiet_hours && torque_active && !low_battery) {
+            listening_start_yaw = sent_yaw;
+            listening_start_pitch = sent_pitch;
+            if (!in_call && !quiet_hours && torque_active && !low_battery) {
                 /* Stop travel already under way under the finger.
                  * After this one hold, push-to-talk writes no goals. */
                 hold_present_pose(&sent_yaw, &sent_pitch);
@@ -2543,10 +2596,19 @@ static void stackchan_motion_task(void *arg)
                     leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
             } else if (owner == SC_PRESENTATION_LISTENING) {
-                /* Push-to-talk: pulse the Listening lights only.
-                 * The head stays exactly where it was, quiet hours
-                 * cap the pulse dim, and an explicit colour waits
-                 * underneath and returns afterwards. */
+                /* The user's turn in a call: the Listening animation,
+                 * easing to centre under its blue pulse. Push-to-talk
+                 * outside a call pulses the lights only and the head
+                 * stays exactly where it was. Quiet hours cap the
+                 * pulse dim and hold the pose either way, and an
+                 * explicit colour waits underneath and returns. */
+                if (in_call && !quiet_hours && listening_animation &&
+                    listening_animation->live_pose) {
+                    animation_pose_target(listening_animation,
+                                          (now - listening_since_us) / 1000,
+                                          listening_start_yaw, listening_start_pitch,
+                                          false, &target_yaw, &target_pitch);
+                }
                 uint8_t rgb[3] = { 0, 0, 0 };
                 if (listening_animation && listening_animation->live_rgb) {
                     listening_animation->live_rgb((now - listening_since_us) / 1000,
@@ -2840,12 +2902,15 @@ static void stackchan_motion_task(void *arg)
             muse_log_cancel(ptt_ended, false, "push-to-talk is lights only");
             still = true;
         }
-        /* A wake's curious or ack is the one listening motion: it
-         * finishes the exact Developer travel through capture.
-         * Push-to-talk and every other listen hold the pose. */
+        /* A wake's curious or ack finishes the exact Developer travel
+         * through capture, and a call's Listening animation eases to
+         * centre on the user's turn. Push-to-talk and every other
+         * listen hold the pose. */
         bool wake_motion = owner == SC_PRESENTATION_WAKE && !quiet_hours &&
                            !ptt_lights_only && !low_battery && !unread;
-        if (still && !wake_motion) {
+        bool call_motion = in_call && owner == SC_PRESENTATION_LISTENING &&
+                           !quiet_hours && !low_battery && !unread;
+        if (still && !wake_motion && !call_motion) {
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
         }
@@ -2899,28 +2964,29 @@ static void stackchan_motion_task(void *arg)
             sent_yaw = target_yaw;
             sent_pitch = target_pitch;
         } else if (!quiet_hours && !ptt_lights_only &&
-                   owner != SC_PRESENTATION_LISTENING &&
+                   (owner != SC_PRESENTATION_LISTENING || call_motion) &&
                    !(wake_armed && (wake_suppressed || wake_armed_in_quiet)) &&
                    !unread_masked &&
                    torque_active && !low_battery &&
                    (owner == SC_PRESENTATION_WAKE ||
                     owner == SC_PRESENTATION_THINKING ||
                     owner == SC_PRESENTATION_SPEAKING ||
-                    owner == SC_PRESENTATION_DEVELOPER || tick % 2 == 0)) {
+                    owner == SC_PRESENTATION_DEVELOPER || call_motion ||
+                    tick % 2 == 0)) {
             /* Quiet hours write no servo goals at all: torque state is left
              * as it was (holding if already on, released if already off),
              * and the head does not recenter, nod, tilt or celebrate.
              * Push-to-talk likewise writes no goals: lights only.
              * Named animations write every loop at the queued-move
              * speed, so live and Developer previews travel alike. */
-            if (!still && !wake_motion && muse_cancel_if_still()) {
+            if (!still && !wake_motion && !call_motion && muse_cancel_if_still()) {
                 target_yaw = sent_yaw;   /* a talk began during Muse's servo reads this loop: the head holds */
                 target_pitch = sent_pitch;
             }
             int speed = owner == SC_PRESENTATION_WAKE ||
                                 owner == SC_PRESENTATION_THINKING ||
                                 owner == SC_PRESENTATION_SPEAKING ||
-                                owner == SC_PRESENTATION_DEVELOPER
+                                owner == SC_PRESENTATION_DEVELOPER || call_motion
                             ? 40 : 35;
             scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, speed, 0);
             if (!pitch_check_stall(&target_pitch)) {
@@ -3380,6 +3446,7 @@ static const muse_board_t s_board = {
     .diagonal_in = 2.0f,
     .talk_button = "power",
     .talk_hint = { LV_ALIGN_TOP_LEFT, 8, 8 },
+    .talk_hint_call_button = true,
     .touch_talk = true,
     .frame_ms = 40,
     .init = init,

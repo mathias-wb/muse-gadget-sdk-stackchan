@@ -33,7 +33,8 @@
 # word), then the board's devices/sdkconfig.muse-<profile>-wakeword if it has
 # one, in build-muse-<profile>-wakeword/.
 # MUSE_CALLS=1 adds devices/sdkconfig.muse-realtime-voice (live voice calls,
-# where Muse speaks its replies; with MUSE_WAKEWORD=1 a wake starts one) in
+# where Muse speaks its replies; with MUSE_WAKEWORD=1 a wake starts one),
+# then the board's devices/sdkconfig.muse-<profile>-calls if it has one, in
 # build-muse-<profile>[-wakeword]-calls/. Wi-Fi profiles only.
 # MUSE_AEC=1 adds the board's devices/sdkconfig.muse-<profile>-aec (live calls
 # with software echo cancellation: the mic stays open while Muse talks) in
@@ -192,6 +193,9 @@ if [ -n "${MUSE_CALLS:-}" ]; then
     # Live calls over the Wi-Fi voice session; the BLE profiles have their own (CONFIG_MUSE_GADGET_BLE_LIVE_CALL).
     [ -z "${gadget:-}" ] && [ -z "${extra:-}" ] || { echo "MUSE_CALLS is live calls over Wi-Fi: build $board's Wi-Fi profile" >&2; exit 2; }
     B=$B-calls; defaults="$defaults;devices/sdkconfig.muse-realtime-voice"
+    # A board's own settings for live calls, when it has them
+    # (devices/sdkconfig.muse-m5stack-stackchan-calls).
+    [ -f "devices/sdkconfig.muse-$profile-calls" ] && defaults="$defaults;devices/sdkconfig.muse-$profile-calls"
 fi
 if [ -n "${MUSE_AEC:-}" ]; then
     # Software echo cancellation for live calls over Wi-Fi (docs/software-aec.md): the board's measured settings.

@@ -354,7 +354,7 @@ int main(int argc,char **argv) {
          * the call it would start; once it's settled, blue mutes again. */
         muse_board=&stopwatch_board;
         talk_button(MUSE_BTN_TALK_PRESS);
-        assert(queue.n==1 && queue.items[0].type==MUSE_PTT_DOWN && (atomic_load(&s_call_pending)!=0)==(bool)stopwatch);
+        assert(queue.n==1 && queue.items[0].type==MUSE_PTT_DOWN && (atomic_load(&s_call_pending)!=0)==(stopwatch || CONFIG_MUSE_REALTIME_VOICE));
         blue();
         assert(stopwatch ? (ends()==1 && speaker_toggles==0) : (!ends() && speaker_toggles==1));
         muse_input_clear_call_pending(queue.items[0].mark); polls(DOUBLE_TICKS); blue();
@@ -364,7 +364,7 @@ int main(int argc,char **argv) {
         muse_board=&stopwatch_board;
         asleep=true; talk_button(MUSE_BTN_TALK_PRESS);
         assert(!asleep && queue.n==1 && queue.items[0].wake);
-        assert((atomic_load(&s_call_pending)!=0)==(bool)stopwatch);
+        assert((atomic_load(&s_call_pending)!=0)==(stopwatch || CONFIG_MUSE_REALTIME_VOICE));
         blue(); assert(stopwatch ? (ends()==1 && speaker_toggles==0) : speaker_toggles==1);
     } else if(scenario==7) {
         asleep=true; talk_button(MUSE_BTN_TALK_PRESS|MUSE_BTN_TALK_RELEASE);
@@ -647,9 +647,9 @@ int main(int argc,char **argv) {
         uint32_t first=queue.items[0].mark;
         talk_button(MUSE_BTN_TALK_PRESS);
         uint32_t second=queue.items[2].mark;
-        assert(stopwatch ? (first && second && first!=second) : (!first && !second));
+        assert((stopwatch || CONFIG_MUSE_REALTIME_VOICE) ? (first && second && first!=second) : (!first && !second));
         muse_input_clear_call_pending(first);
-        assert((atomic_load(&s_call_pending)!=0)==(bool)stopwatch);
+        assert((atomic_load(&s_call_pending)!=0)==(stopwatch || CONFIG_MUSE_REALTIME_VOICE));
         blue(); assert(stopwatch ? (ends()==1 && !speaker_toggles) : speaker_toggles==1);
         muse_input_clear_call_pending(second); assert(!atomic_load(&s_call_pending));
         muse_input_clear_call_pending(0); assert(!atomic_load(&s_call_pending));
@@ -821,6 +821,24 @@ int main(int argc,char **argv) {
         /* Locked: "Unlock to call" on a woken screen, as a call press, and nothing asked. */
         queue_full=false; locked=true; asleep=true;
         assert(!muse_input_call() && queue.n==1 && keypads==1 && !asleep);
+        /* muse_input_call_toggle(): the ask above is still on its way, so a
+         * toggle ends the call it starts; the next toggle asks again, and
+         * once a call runs a toggle ends that. */
+        locked=false;
+#if CONFIG_MUSE_REALTIME_VOICE
+        assert(muse_input_call_toggle());
+        assert(queue.n==2 && queue.items[1].type==MUSE_PTT_END_CALL);
+        assert(muse_input_call_toggle());
+        assert(queue.n==3 && queue.items[2].type==MUSE_PTT_CALL);
+        muse_input_call_asked_done(queue.items[2].at_us);   /* the voice task entered it */
+        assert(muse_input_call_cancelled_since(-1));   /* the toggle-off stuck */
+        call=true;
+        assert(muse_input_call_toggle());
+        assert(queue.n==4 && queue.items[3].type==MUSE_PTT_END_CALL);
+        call=false;
+        assert(muse_input_call_toggle());
+        assert(queue.n==5 && queue.items[4].type==MUSE_PTT_CALL);
+#endif
     } else if(scenario==60) {
         /* A confirmed low battery (muse_input_request_low_battery_off): the board's own cut where it has one,
          * only while a fresh reading before the goodbye and after it is still low. */

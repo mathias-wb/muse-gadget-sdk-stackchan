@@ -283,6 +283,35 @@ static void top_touch(void) {
     assert(!sc_top_touch_tap(&t, 0x08, 0));
     assert(!sc_top_touch_tap(&t, 0x21, 80 * MS));    /* strongest zone wins: right */
     assert(sc_top_touch_tap(&t, 0x00, 160 * MS));    /* neighbour drift still taps */
+
+    /* Single against double: a lone tap is held for the gap, then single. */
+    sc_top_tap_classifier_t c;
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 600 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 640 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 700 * MS) == SC_TOP_TAP_NONE);
+
+    /* A second tap beginning inside the gap is a double, even released
+     * after it; the held single never fires. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 500 * MS, 640 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, true, 500 * MS, false, 500 * MS, 900 * MS) == SC_TOP_TAP_DOUBLE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1500 * MS) == SC_TOP_TAP_NONE);
+
+    /* A second contact that becomes a long pet releases the held single. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 300 * MS, 900 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 300 * MS, 1040 * MS) == SC_TOP_TAP_SINGLE);
+
+    /* Two taps further apart are two singles. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 800 * MS, 840 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, true, 800 * MS, false, 800 * MS, 920 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1460 * MS) == SC_TOP_TAP_SINGLE);
 }
 
 

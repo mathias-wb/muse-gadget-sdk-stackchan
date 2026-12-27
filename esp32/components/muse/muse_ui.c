@@ -1396,9 +1396,76 @@ static void color_mic(lv_obj_t *icon, uint32_t color)
     }
 }
 
+/* Stack-Chan's top-left call button in place of the mic icon
+ * (muse_board_t.talk_hint_call_button), in realtime-call builds only:
+ * without live calls the mic icon and its hold-to-talk stay. */
+static bool call_button(void)
+{
+#if CONFIG_MUSE_REALTIME_VOICE
+    return muse_board->talk_hint_call_button;
+#else
+    return false;
+#endif
+}
+
+static lv_obj_t *s_call_btn_icon;
+static int s_call_btn_shown = -1;   /* -1 unshown, else in-call or not */
+
+static void show_call_button(void)
+{
+    if (!s_mic_icon || !call_button()) {
+        return;
+    }
+    int in_call = muse_voice_in_call() ? 1 : 0;
+    if (in_call == s_call_btn_shown) {
+        return;
+    }
+    s_call_btn_shown = in_call;
+    muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(in_call ? 0xe0393b : 0x2fbf71), 0);
+    if (s_call_btn_icon) {
+        /* Idle: a normal phone. In a call: the phone turned down to
+         * hang up (135 degrees), on the red disc. */
+        lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
+        lv_obj_set_style_transform_rotation(s_call_btn_icon, in_call ? 1350 : 0, 0);
+    }
+}
+
 static void set_mic_color(uint32_t color)
 {
+    if (call_button()) {
+        show_call_button();
+        return;
+    }
     color_mic(s_mic_icon, color);   /* legacy face icon only */
+}
+
+static void on_call_button(lv_event_t *e)
+{
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_PRESSED:
+        s_touch_talk_down = true;   /* no page swipe from the button */
+        update_tileview_swipe();
+        break;
+    case LV_EVENT_CLICKED:   /* a slow deliberate press counts too */
+        if (!muse_input_talk_ok(touch_real())) {
+            ESP_LOGW(TAG, "call button: a bench press: real press needed");
+            break;
+        }
+        if (touch_real()) {
+            muse_input_press(MUSE_PRESS_PANEL);   /* a finger's press, as the mic's */
+        }
+        ESP_LOGI(TAG, "call button: %s", muse_input_call_toggle() ? "call toggled" : "call not toggled");
+        s_call_btn_shown = -1;
+        show_call_button();
+        break;
+    case LV_EVENT_RELEASED:
+    case LV_EVENT_PRESS_LOST:
+        s_touch_talk_down = false;
+        update_tileview_swipe();
+        break;
+    default:
+        break;
+    }
 }
 
 static void on_touch_mic(lv_event_t *e)
@@ -1432,10 +1499,34 @@ static void build_button_icons(lv_obj_t *face)
 {
     if (muse_board->rim_controls) return;   /* dedicated rim hints below */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
-    s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
-    lv_obj_align(s_mic_icon, t->align, t->x, t->y);
-    set_mic_color(COLOR_DIM);
-    if (muse_board->touch_talk) {
+    if (call_button()) {
+        /* A big disc, easy to press: 56 px with 10 px more of touch
+         * around it, green to start a call and red to end one. */
+        int d = 56;   /* big, easy to press, on every panel that shows it */
+        s_mic_icon = lv_obj_create(face);
+        lv_obj_remove_style_all(s_mic_icon);
+        lv_obj_set_size(s_mic_icon, d, d);
+        lv_obj_set_style_radius(s_mic_icon, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(s_mic_icon, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(s_mic_icon, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(s_mic_icon, 10);
+        lv_obj_align(s_mic_icon, t->align, t->x, t->y);
+        s_call_btn_icon = make_label(s_mic_icon, &lv_font_montserrat_28, 0xffffff);
+        lv_obj_set_style_transform_pivot_x(s_call_btn_icon, lv_pct(50), 0);
+        lv_obj_set_style_transform_pivot_y(s_call_btn_icon, lv_pct(50), 0);
+        lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
+        lv_obj_center(s_call_btn_icon);
+        lv_obj_remove_flag(s_call_btn_icon, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_mic_icon, on_call_button, LV_EVENT_ALL, NULL);
+        s_call_btn_shown = -1;
+        show_call_button();
+    } else {
+        s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
+        lv_obj_align(s_mic_icon, t->align, t->x, t->y);
+        set_mic_color(COLOR_DIM);
+    }
+    if (!call_button() && muse_board->touch_talk) {
         lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(s_mic_icon, 12);
         for (uint32_t i = 0; i < lv_obj_get_child_count(s_mic_icon); i++) {
@@ -4489,6 +4580,7 @@ static void update_chrome(float now)
     /* Unpaired, a press only says "SET UP MUSE FIRST", so the mic goes too.
      * While a reply's layout is up it decides; that's only ever paired. A
      * microphone without a speaker (mic_init) still talks. */
+    show_call_button();   /* green to start, red while a call runs */
     bool mic = talks && (muse_board->audio_init || muse_board->mic_init);
     if (s_mic_icon && !muse_board->rim_controls && s_answer < 0 && mic == lv_obj_has_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_set_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN, !mic);
