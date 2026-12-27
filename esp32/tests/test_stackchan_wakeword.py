@@ -106,7 +106,7 @@ int main(void) {
         self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
 
     def test_wake_ack_variants_one_in_four(self):
-        header = read("components", "muse", "boards", "stackchan_wake_ack.h")
+        header = read("components", "muse", "boards", "stackchan_animations", "wake.h")
         harness = header.replace("#pragma once", "") + r"""
 #include <assert.h>
 int main(void) {
@@ -195,7 +195,7 @@ int main(void) {
         for phrase in ["sc_wake_variant_choose(draw)", "esp_random()",
                        "sc_wake_variant_bucket(draw)", "wake_armed_was",
                        "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
-                       "sc_wake_ack_rgb", "sc_animation_curious_rgb", "sc_animation_listening_rgb",
+                       "sc_wake_ack_rgb", "curious_animation->live_rgb", "ack_animation->live_rgb",
                        "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",
                        "wake_ack_lit", "wake_curious_lit", "wake_ack_fading",
                        "wake_ack_count", "unread_masked",

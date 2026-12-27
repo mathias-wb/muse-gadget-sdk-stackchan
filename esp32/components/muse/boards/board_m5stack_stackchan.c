@@ -63,10 +63,11 @@
 #include "muse_state.h"
 #include "muse_voice.h"   /* muse_voice_stream_audible(): a streamed reply outlives SPEAKING */
 #include "muse_wakeword_glue.h"
-#include "stackchan_animations.h"
+#include "stackchan_animations/presentation.h"
+#include "stackchan_animations/registry.h"
+#include "stackchan_animations/wake.h"
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
-#include "stackchan_wake_ack.h"
 
 #define TAG "stackchan"
 
@@ -218,13 +219,13 @@ static sc_head_plan_t s_muse_head = {
     .win = { .yaw = { YAW_MIN, YAW_CENTER, YAW_MAX }, .pitch = { PITCH_MIN, PITCH_CENTER, PITCH_MAX } },
 };
 static sc_light_t s_muse_light;
-/* The named animation running (Developer > Animations, greet at boot):
- * its LED timeline overlays the mode patterns while its head move runs.
+/* The registered animation running (Developer > Animations, greet
+ * at boot, or any caller by ID): its LED timeline and head steps.
  * Under s_muse_lock; s_animation_ended tells the motion task to restore
  * an explicit colour or go dark once, whoever ended it. */
 static struct {
     bool on;
-    sc_animation_t kind;
+    const sc_animation_descriptor_t *descriptor;
     int64_t start_us;
 } s_animation;
 static atomic_bool s_animation_ended;
@@ -1178,7 +1179,7 @@ static void leds_pattern(uint8_t r, uint8_t g, uint8_t b)
  * fails. Once it's off (ended or cancelled), LEDs still showing it go dark, written again each loop until the
  * write goes, unless the patterns draw their own this loop (others_draw). SC_LIGHT_SHOW and SC_LIGHT_HOLD: the
  * patterns leave the LEDs alone. */
-static sc_light_step_t muse_light(int64_t now, bool others_draw)
+static sc_light_step_t muse_light(int64_t now, bool others_draw, bool suppress_show)
 {
     static bool quiet_was;
     bool quiet = muse_settings_quiet_hours_active();
@@ -1191,6 +1192,12 @@ static sc_light_step_t muse_light(int64_t now, bool others_draw)
     sc_light_step_t step = sc_light_step(&s_muse_light, now, rgb);
     taskEXIT_CRITICAL(&s_muse_lock);
     static bool failed_logged;
+    if ((step == SC_LIGHT_SHOW || step == SC_LIGHT_HOLD) && suppress_show) {
+        /* A named or state animation owns the LEDs. Hold the explicit
+         * colour underneath it and show it when that owner ends. */
+        muse_light_redraw();
+        return SC_LIGHT_HOLD;
+    }
     if (step == SC_LIGHT_SHOW) {
         s_muse_lit = true;   /* some of it may show, whatever the write says */
         quiet_dim_rgb(&rgb[0], &rgb[1], &rgb[2]);
@@ -1311,7 +1318,7 @@ static void muse_wake(void)
 
 static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg, int move_ms,
                                     int hold_ms, int count, stackchan_move_result_t *out, const char **why,
-                                    unsigned gen, bool check_gen)
+                                    unsigned gen, bool check_gen, bool replace_animation)
 {
     static const sc_move_kind_t kinds[] = {
         [STACKCHAN_LOOK] = SC_MOVE_LOOK, [STACKCHAN_NOD] = SC_MOVE_NOD,
@@ -1344,7 +1351,7 @@ static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int
         .count = clamp_int(count, 1, 5),
     };
     taskENTER_CRITICAL(&s_muse_lock);
-    bool full = !sc_head_has_room(&s_muse_head);
+    bool full = !(replace_animation && s_animation.on) && !sc_head_has_room(&s_muse_head);
     taskEXIT_CRITICAL(&s_muse_lock);
     if (full) {
         *why = "busy: four moves are waiting already";
@@ -1369,7 +1376,14 @@ static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int
      * here, inside the lock at push time, so the cancel cannot land
      * between the check and the push. */
     bool cancelled = check_gen && atomic_load(&s_muse_gen) != gen;
-    bool queued = !low && !off && !listening && !quiet && !cancelled &&
+    bool can_queue = !low && !off && !listening && !quiet && !cancelled;
+    if (can_queue && replace_animation && s_animation.on) {
+        /* An explicit move is the next animation: it replaces a
+         * Developer preview instead of queueing behind it while the
+         * preview's LED timeline keeps drawing. */
+        (void)muse_cancel_locked(false);
+    }
+    bool queued = can_queue &&
                   sc_head_push(&s_muse_head, m, esp_timer_get_time(), &starts);
     taskEXIT_CRITICAL(&s_muse_lock);
     if (cancelled) {
@@ -1401,7 +1415,7 @@ static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int
 esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg, int move_ms, int hold_ms, int count,
                          stackchan_move_result_t *out, const char **why)
 {
-    return stackchan_move_gen(kind, yaw_deg, pitch_deg, move_ms, hold_ms, count, out, why, 0, false);
+    return stackchan_move_gen(kind, yaw_deg, pitch_deg, move_ms, hold_ms, count, out, why, 0, false, true);
 }
 
 /* A colour level scaled to MUSE_LIGHT_MAX, and a dim one no dimmer than the LEDs' RGB565 step (least). */
@@ -1445,19 +1459,33 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
     return ESP_OK;
 }
 
-/* One named animation: cancel what the head was doing, start its LED
- * timeline, then queue its move. Celebration's rainbow is the dance's
- * own, so it needs no timeline state. */
-esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
+/* One registered animation: cancel what the head was doing, start
+ * its LED timeline, then queue the descriptor's head steps. There is
+ * no per-animation switch here: registry.c declares the steps, the
+ * LED timeline and whether it returns to the default pose. */
+esp_err_t stackchan_animation_run(const sc_animation_descriptor_t *animation,
+                                  const char **why)
 {
-    static const char *const names[SC_ANIMATION_COUNT] = {
-        "default pose", "greet", "nod", "shake", "curious", "celebration", "ack",
-        "listening", "thinking", "speaking",
-    };
     *why = NULL;
-    if ((unsigned)kind >= SC_ANIMATION_COUNT) {
+    /* Only registry descriptors run: the motion task dereferences the
+     * descriptor later, so a caller's stack descriptor must never be
+     * stored. Add the animation to registry.c and run it by ID. */
+    bool registered = false;
+    for (int i = 0; animation && i < sc_animation_registry_count(); i++) {
+        registered |= sc_animation_registry_at(i) == animation;
+    }
+    if (!registered || !animation->id || !animation->steps ||
+        animation->duration_ms <= 0 || animation->step_count < 1 ||
+        animation->step_count > SC_MOVES_MAX ||
+        (animation->return_to_default && animation->step_count >= SC_MOVES_MAX)) {
         *why = "no such animation";
         return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < animation->step_count; i++) {
+        if ((unsigned)animation->steps[i].kind > SC_ANIMATION_STEP_CELEBRATE) {
+            *why = "no such animation step";
+            return ESP_ERR_INVALID_ARG;
+        }
     }
     const char *no = muse_refusal(true);
     if (!no && !s_body_5v) {
@@ -1471,67 +1499,53 @@ esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
     taskENTER_CRITICAL(&s_muse_lock);
     bool ended = muse_cancel_locked(false);
     s_animation.on = true;
-    s_animation.kind = kind;
+    s_animation.descriptor = animation;
     s_animation.start_us = esp_timer_get_time();
     atomic_store(&s_animation_ended, false);
     unsigned gen = atomic_load(&s_muse_gen);
     taskEXIT_CRITICAL(&s_muse_lock);
     muse_log_cancel(ended, false, "an animation replaces it");
 
+    static const stackchan_move_kind_t kinds[] = {
+        [SC_ANIMATION_STEP_LOOK] = STACKCHAN_LOOK,
+        [SC_ANIMATION_STEP_NOD] = STACKCHAN_NOD,
+        [SC_ANIMATION_STEP_SHAKE] = STACKCHAN_SHAKE,
+        [SC_ANIMATION_STEP_CELEBRATE] = STACKCHAN_CELEBRATE,
+    };
     esp_err_t err = ESP_OK;
-    switch (kind) {
-    case SC_ANIMATION_DEFAULT_POSE:
-        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 0, 1, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_GREET:
-        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 500, 0, 1, NULL, why, gen, true);
-        if (err == ESP_OK) {
-            err = stackchan_move_gen(STACKCHAN_NOD, 0, 0, 0, 0, 1, NULL, why, gen, true);
-        }
-        break;
-    case SC_ANIMATION_NOD:
-        err = stackchan_move_gen(STACKCHAN_NOD, 0, 0, 0, 0, 2, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_SHAKE:
-        err = stackchan_move_gen(STACKCHAN_SHAKE, 0, 0, 0, 0, 2, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_CURIOUS:
-        err = stackchan_move_gen(STACKCHAN_LOOK, -25, 10, 700, 700, 1, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_CELEBRATION:
-        err = stackchan_move_gen(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 3, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_ACK:
-        err = stackchan_move_gen(STACKCHAN_LOOK, -18, 8, 120, 1680, 1, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_LISTENING:
-        /* The live state holds its pose; the preview centres and holds. */
-        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 1200, 1, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_THINKING:
-        err = stackchan_move_gen(STACKCHAN_LOOK, 8, 10, 700, 700, 1, NULL, why, gen, true);
-        break;
-    case SC_ANIMATION_SPEAKING:
-        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 3, 600, 1200, 1, NULL, why, gen, true);
-        break;
-    default:
-        err = ESP_ERR_INVALID_ARG;
-        *why = "no such animation";
-        break;
+    for (int i = 0; err == ESP_OK && i < animation->step_count; i++) {
+        const sc_animation_step_t *step = &animation->steps[i];
+        err = stackchan_move_gen(kinds[step->kind], step->yaw_deg, step->pitch_deg,
+                                 step->move_ms, step->hold_ms, step->count,
+                                 NULL, why, gen, true, false);
     }
-    if (err == ESP_OK && kind != SC_ANIMATION_DEFAULT_POSE && kind != SC_ANIMATION_GREET) {
-        /* Every animation finishes back at the default pose. */
-        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 0, 1, NULL, why, gen, true);
+    if (err == ESP_OK && animation->return_to_default) {
+        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 0, 1,
+                                 NULL, why, gen, true, false);
     }
     if (err != ESP_OK) {
         taskENTER_CRITICAL(&s_muse_lock);
-        bool cancelled = muse_cancel_locked(false);
+        /* A successor may have replaced this animation while it was
+         * queueing; never cancel the successor for this failure. */
+        bool cancelled = atomic_load(&s_muse_gen) == gen && s_animation.on &&
+                         s_animation.descriptor == animation &&
+                         muse_cancel_locked(false);
         taskEXIT_CRITICAL(&s_muse_lock);
         muse_log_cancel(cancelled, false, "the animation could not queue");
         return err;
     }
-    ESP_LOGI(TAG, "animation %s running", names[kind]);
+    ESP_LOGI(TAG, "animation %s running", animation->id);
     return ESP_OK;
+}
+
+esp_err_t stackchan_animation_run_id(const char *id, const char **why)
+{
+    const sc_animation_descriptor_t *animation = sc_animation_registry_find(id);
+    if (!animation) {
+        *why = "no such animation";
+        return ESP_ERR_INVALID_ARG;
+    }
+    return stackchan_animation_run(animation, why);
 }
 
 /* The running animation's LEDs for this loop, over the mode patterns
@@ -1545,10 +1559,10 @@ static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_
 {
     taskENTER_CRITICAL(&s_muse_lock);
     bool on = s_animation.on;
-    sc_animation_t kind = s_animation.kind;
+    const sc_animation_descriptor_t *animation = s_animation.descriptor;
     int64_t elapsed_ms = on ? (now - s_animation.start_us) / 1000 : 0;
-    if (on && (quiet_hours || low_battery ||
-               elapsed_ms >= sc_animation_duration_ms(kind))) {
+    if (on && (quiet_hours || low_battery || !animation ||
+               elapsed_ms >= animation->duration_ms)) {
         s_animation.on = false;
         on = false;
         atomic_store(&s_animation_ended, true);
@@ -1563,7 +1577,7 @@ static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_
     if (on) {
         atomic_store(&s_animation_ended, false);
         uint8_t rgb[3];
-        if (sc_animation_rgb(kind, elapsed_ms, rgb)) {
+        if (sc_animation_descriptor_rgb(animation, elapsed_ms, rgb)) {
             leds_pattern(rgb[0], rgb[1], rgb[2]);
         }
         return;
@@ -1636,6 +1650,26 @@ static void stackchan_motion_task(void *arg)
     int64_t wake_ack_since_us = 0;
     int64_t wake_ack_fade_since_us = 0;
     int wake_ack_fade_from = 0;     /* level percent the fade starts from */
+    /* Presentation transitions: a live state that begins after a
+     * Developer preview replaces it. A preview tapped while that
+     * state is already running owns the presentation until it ends,
+     * then the state resumes. */
+    muse_mode_t prev_presentation_mode = MUSE_MODE_BOOT;
+    bool prev_wake_armed = false, prev_stream_speaking = false;
+    bool thinking_was = false;
+    int64_t thinking_since_us = 0;
+    int thinking_start_yaw = YAW_CENTER, thinking_start_pitch = PITCH_CENTER;
+    /* Live-state descriptors, declared in the registry. The board
+     * supplies elapsed time and voice level; it does not restate
+     * their colours or poses. */
+    const sc_animation_descriptor_t *curious_animation =
+        sc_animation_registry_find("curious");
+    const sc_animation_descriptor_t *ack_animation =
+        sc_animation_registry_find("ack");
+    const sc_animation_descriptor_t *thinking_animation =
+        sc_animation_registry_find("thinking");
+    const sc_animation_descriptor_t *speaking_animation =
+        sc_animation_registry_find("speaking");
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
@@ -1715,6 +1749,28 @@ static void stackchan_motion_task(void *arg)
          * reply plays with no speaking light at all. */
         bool stream_speaking = muse_voice_stream_audible() &&
                                (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING);
+        bool speaking_now = mode == MUSE_MODE_SPEAKING || stream_speaking;
+        bool thinking_now = mode == MUSE_MODE_THINKING && !stream_speaking;
+        bool state_began = (wake_armed && !prev_wake_armed) ||
+                           (stream_speaking && !prev_stream_speaking) ||
+                           (mode != prev_presentation_mode &&
+                            (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_THINKING ||
+                             mode == MUSE_MODE_SPEAKING));
+        if (state_began) {
+            taskENTER_CRITICAL(&s_muse_lock);
+            bool preview_ended = s_animation.on && muse_cancel_locked(false);
+            taskEXIT_CRITICAL(&s_muse_lock);
+            muse_log_cancel(preview_ended, false, "the next animation takes over");
+        }
+        prev_presentation_mode = mode;
+        prev_wake_armed = wake_armed;
+        prev_stream_speaking = stream_speaking;
+        if (thinking_now && !thinking_was) {
+            thinking_since_us = now;
+            thinking_start_yaw = sent_yaw;
+            thinking_start_pitch = sent_pitch;
+        }
+        thinking_was = thinking_now;
 
         /* The boot greet, once the first power reading is in: green,
          * centre and nod, in BOOT or the first IDLE after it. Quiet
@@ -1733,7 +1789,7 @@ static void stackchan_motion_task(void *arg)
                         (power.battery_mv <= 0 && power.battery_pct > 20))) {
                 const char *greet_why = NULL;
                 boot_greet_pending = false;
-                if (stackchan_animation_run(SC_ANIMATION_GREET, &greet_why) == ESP_OK) {
+                if (stackchan_animation_run_id("greet", &greet_why) == ESP_OK) {
                     ESP_LOGI(TAG, "boot greet: green, centre and nod");
                 } else {
                     ESP_LOGW(TAG, "boot greet skipped: %s", greet_why ? greet_why : "not now");
@@ -1774,13 +1830,41 @@ static void stackchan_motion_task(void *arg)
               !low_battery && !unread && !wake_suppressed)) {
             wake_eligible_was = false;
         }
+        /* Choose and latch the wake variant as soon as the wake arms,
+         * even while a Developer preview still owns this loop. Speech
+         * may start before the preview ends, and curious/ack, not a
+         * generic listening pattern, is the listening presentation. */
+        if (wake_armed && !wake_armed_was && mode == MUSE_MODE_IDLE &&
+            !muse_state_asleep() &&
+            !quiet_hours && !low_battery && !unread && !wake_suppressed) {
+            wake_armed_was = true;
+            uint32_t draw = esp_random();
+            wake_variant = sc_wake_variant_choose(draw);
+            wake_armed_since_us = now;
+            wake_start_yaw = sent_yaw;
+            wake_start_pitch = sent_pitch;
+            wake_ack_lit = wake_variant == SC_WAKE_ACK;
+            wake_curious_lit = wake_variant == SC_WAKE_CURIOUS;
+            wake_ack_fading = false;
+            wake_ack_since_us = now;
+            if (wake_variant == SC_WAKE_ACK) {
+                wake_ack_count++;
+            } else {
+                wake_curious_count++;
+            }
+            ESP_LOGI(TAG, "wake acknowledgement: %s (bucket %u, ack %u curious %u)",
+                     wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)",
+                     (unsigned)sc_wake_variant_bucket(draw),
+                     wake_ack_count, wake_curious_count);
+        }
         /* An unread gauge masks idle (armed or not) and listening the
          * way a low battery masks listening: the pose held and no
          * servo goals (the write below), black LEDs where those
          * branches draw them, until USB or a reading returns. Other
          * modes keep their unread behaviour. */
         bool unread_masked = unread &&
-                             (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_LISTENING);
+                             (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_LISTENING ||
+                              mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING);
 
         /* Ack afterglow lifecycle. It holds at 30% while armed or
          * listening, masked (not ended) by quiet/low/unread while the
@@ -1852,6 +1936,13 @@ static void stackchan_motion_task(void *arg)
         }
         bool woke = quiet;   /* as on a mode change: the mode takes torque back */
         quiet = false;
+        if (woke && thinking_now) {
+            /* Thinking began while dark: its pondering entry starts
+             * when it becomes visible, not while asleep. */
+            thinking_since_us = now;
+            thinking_start_yaw = sent_yaw;
+            thinking_start_pitch = sent_pitch;
+        }
         bool torque_was_on = torque_active;   /* a Muse move this loop starts from where the servos say, if not */
         float level = muse_state_level();
         float t = (float)(esp_timer_get_time() % 31415926) / 1000000.0f;
@@ -1889,10 +1980,39 @@ static void stackchan_motion_task(void *arg)
          * draws it again. */
         top_touch_poll(now);
 
-        /* Muse's colour, while it's on, takes the LEDs from the patterns below; its end gives them back (idle's
-         * dark). */
-        sc_light_step_t light = muse_light(now, mode != MUSE_MODE_IDLE);
+        /* One owner for this loop's head and LEDs
+         * (stackchan_animations/presentation.h). Only that owner renders below;
+         * legacy patterns and an explicit colour wait underneath a
+         * named or state animation instead of overwriting it. */
+        taskENTER_CRITICAL(&s_muse_lock);
+        sc_presentation_inputs_t presentation_in = {
+            .safety = low_battery,
+            .celebration = s_muse_head.running &&
+                           s_muse_head.cur.kind == SC_MOVE_CELEBRATE,
+            .developer_animation = s_animation.on && s_animation.descriptor &&
+                                   s_animation.descriptor->led_rgb,
+            .speaking = speaking_now,
+            .thinking = thinking_now,
+            .wake_animation = (wake_armed && !wake_suppressed && mode == MUSE_MODE_IDLE) ||
+                              (wake_ack_fading && mode == MUSE_MODE_IDLE) ||
+                              ((wake_ack_lit || wake_curious_lit) &&
+                               mode == MUSE_MODE_LISTENING),
+            .explicit_colour = s_muse_light.on,
+        };
+        taskEXIT_CRITICAL(&s_muse_lock);
+        sc_presentation_owner_t owner = sc_presentation_owner(&presentation_in);
+        bool animation_owner = sc_presentation_is_animation(owner);
+
+        /* Muse's explicit colour shows only when it owns the loop.
+         * Under an animation it is held and redrawn afterwards. */
+        sc_light_step_t light = muse_light(now, mode != MUSE_MODE_IDLE || animation_owner,
+                                           animation_owner);
         bool lit = light == SC_LIGHT_SHOW || light == SC_LIGHT_HOLD;
+        if (lit && owner == SC_PRESENTATION_LEGACY) {
+            /* The colour landed after the owner was sampled: it owns
+             * this loop, so no legacy pattern draws over it. */
+            owner = SC_PRESENTATION_EXPLICIT;
+        }
 
         int target_yaw = YAW_CENTER;
         int target_pitch = PITCH_CENTER;
@@ -1905,13 +2025,23 @@ static void stackchan_motion_task(void *arg)
             if (low_battery || unread) {
                 pulse = 0.0f;   /* dark, as in the other modes */
             }
-            if (!lit) {
+            if (owner == SC_PRESENTATION_LEGACY || owner == SC_PRESENTATION_SAFETY) {
                 leds_pattern((uint8_t)(40 * pulse), (uint8_t)(30 * pulse), (uint8_t)(5 * pulse));
             }
             break;
         }
 
         case MUSE_MODE_IDLE: {
+            if (animation_owner && owner != SC_PRESENTATION_WAKE) {
+                /* A Developer, celebration or streamed-speaking owner
+                 * renders below. Idle's settle must not release torque
+                 * or black the LEDs underneath it. */
+                target_yaw = YAW_CENTER;
+                target_pitch = PITCH_CENTER;
+                idle_settle_ticks = 0;
+                idle_led_ticks = 0;
+                break;
+            }
             if (wake_armed && quiet_hours && !low_battery && !unread) {
                 /* Quiet tiny acknowledgement only: screen caption plus a dim
                  * steady cyan LED. No tilt, no nod, no torque change, and
@@ -1921,12 +2051,12 @@ static void stackchan_motion_task(void *arg)
                 target_pitch = sent_pitch;
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
-                if (!lit) {
+                if (owner == SC_PRESENTATION_WAKE || owner == SC_PRESENTATION_LEGACY) {
                     leds_pattern(0, 6, QUIET_LED_MAX);
                 }
                 break;
             }
-            if (wake_armed && !low_battery && !unread && !wake_suppressed) {
+            if (owner == SC_PRESENTATION_WAKE && wake_armed && !low_battery && !unread && !wake_suppressed) {
                 /* "Hey Muse" heard, waiting for speech. One wake in
                  * four: the fast ack snap up-left, its bright blue
                  * pulse decaying to a 30% afterglow hold. The rest:
@@ -1935,27 +2065,7 @@ static void stackchan_motion_task(void *arg)
                  * before capture opens. The screen already says
                  * HEY MUSE HEARD - SPEAK NOW. Quiet hours never reach
                  * here: the branch above holds the head. */
-                if (!wake_armed_was) {
-                    wake_armed_was = true;
-                    uint32_t draw = esp_random();
-                    wake_variant = sc_wake_variant_choose(draw);
-                    wake_armed_since_us = now;
-                    wake_start_yaw = sent_yaw;
-                    wake_start_pitch = sent_pitch;
-                    wake_ack_lit = wake_variant == SC_WAKE_ACK;
-                    wake_curious_lit = wake_variant == SC_WAKE_CURIOUS;
-                    wake_ack_fading = false;
-                    wake_ack_since_us = now;
-                    if (wake_variant == SC_WAKE_ACK) {
-                        wake_ack_count++;
-                    } else {
-                        wake_curious_count++;
-                    }
-                    ESP_LOGI(TAG, "wake acknowledgement: %s (bucket %u, ack %u curious %u)",
-                             wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)",
-                             (unsigned)sc_wake_variant_bucket(draw),
-                             wake_ack_count, wake_curious_count);
-                } else if (!wake_eligible_was) {
+                if (!wake_eligible_was) {
                     /* Quiet/low interrupted the variant mid-travel:
                      * resume from here, never snap to the final pose.
                      * The ack's LED timeline runs on underneath, so
@@ -1987,20 +2097,26 @@ static void stackchan_motion_task(void *arg)
                 }
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
-                if (!lit) {
+                {
                     uint8_t r, g, b;
                     if (wake_variant == SC_WAKE_ACK) {
                         /* Bright pulse decaying to the 30% afterglow
                          * hold; the timeline, not a repeating pulse,
                          * so quiet/low/unread masking resumes where it left. */
-                        int level = sc_wake_ack_level_percent((now - wake_ack_since_us) / 1000);
-                        sc_wake_ack_rgb(level, &r, &g, &b);
+                        uint8_t rgb[3] = { 0, 0, 0 };
+                        if (ack_animation && ack_animation->live_rgb) {
+                            ack_animation->live_rgb((now - wake_ack_since_us) / 1000,
+                                                    0, rgb);
+                        }
+                        r = rgb[0]; g = rgb[1]; b = rgb[2];
                     } else {
-                        /* The Developer curious wave, from when the
-                         * tilt started, eased in with it. */
-                        uint8_t rgb[3];
+                        /* The curious wave, from when the tilt
+                         * started, eased in with it. */
+                        uint8_t rgb[3] = { 0, 0, 0 };
                         int64_t elapsed_ms = (now - wake_armed_since_us) / 1000;
-                        sc_animation_curious_rgb(elapsed_ms, rgb);
+                        if (curious_animation && curious_animation->live_rgb) {
+                            curious_animation->live_rgb(elapsed_ms, 0, rgb);
+                        }
                         int level = (int)(100.0f * sc_wake_smoothstep(
                                               (float)elapsed_ms / 250.0f) + 0.5f);
                         r = (uint8_t)sc_animation_scale(rgb[0], level);
@@ -2011,7 +2127,7 @@ static void stackchan_motion_task(void *arg)
                 }
                 break;
             }
-            if (wake_armed && unread) {
+            if (wake_armed && unread && owner != SC_PRESENTATION_EXPLICIT) {
                 /* USB went mid-wake and the gauge is unread (or the
                  * wake armed suppressed under an unread gauge): mask
                  * the ack/curious variant and any afterglow with an
@@ -2024,9 +2140,7 @@ static void stackchan_motion_task(void *arg)
                 target_pitch = sent_pitch;
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
-                if (!lit) {
-                    leds_pattern(0, 0, 0);
-                }
+                leds_pattern(0, 0, 0);
                 break;
             }
             /* A suppressed wake holds its pose even if quiet ends
@@ -2068,7 +2182,7 @@ static void stackchan_motion_task(void *arg)
                  * lit, owns the LEDs meanwhile and the timeline runs
                  * on underneath it. */
                 int64_t fade_ms = (now - wake_ack_fade_since_us) / 1000;
-                if (!lit) {
+                {
                     uint8_t r, g, b;
                     sc_wake_ack_rgb(sc_wake_ack_fade_percent(wake_ack_fade_from, fade_ms),
                                     &r, &g, &b);
@@ -2078,7 +2192,8 @@ static void stackchan_motion_task(void *arg)
                     wake_ack_lit = false;
                     wake_ack_fading = false;
                 }
-            } else if (!lit && (led_settle || (s_leds_black_unsent && idle_led_ticks > IDLE_SETTLE_LOOPS))) {
+            } else if ((owner == SC_PRESENTATION_LEGACY || owner == SC_PRESENTATION_SAFETY) &&
+                       (led_settle || (s_leds_black_unsent && idle_led_ticks > IDLE_SETTLE_LOOPS))) {
                 (void)leds_black(); /* LEDs off in idle saves ~80mA; again while that didn't go */
             }
             break;
@@ -2093,7 +2208,7 @@ static void stackchan_motion_task(void *arg)
                  * resumes when USB or a not-low reading returns. */
                 target_yaw = sent_yaw;
                 target_pitch = sent_pitch;
-                if (!lit) {
+                if (owner != SC_PRESENTATION_EXPLICIT) {
                     leds_pattern(0, 0, 0);
                 }
                 break;
@@ -2103,7 +2218,7 @@ static void stackchan_motion_task(void *arg)
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
 
-            if (!lit && wake_ack_lit && !wake_ack_fading) {
+            if (owner == SC_PRESENTATION_WAKE && wake_ack_lit && !wake_ack_fading) {
                 /* Speech after an ack wake: the afterglow holds at
                  * 30% through capture (decaying to it first if speech
                  * came quickly), instead of the listening pulse.
@@ -2112,12 +2227,14 @@ static void stackchan_motion_task(void *arg)
                 if (quiet_hours) {
                     leds_pattern(0, 6, QUIET_LED_MAX);
                 } else {
-                    uint8_t r, g, b;
-                    int level = sc_wake_ack_level_percent((now - wake_ack_since_us) / 1000);
-                    sc_wake_ack_rgb(level, &r, &g, &b);
-                    leds_pattern(r, g, b);
+                    uint8_t rgb[3] = { 0, 0, 0 };
+                    if (ack_animation && ack_animation->live_rgb) {
+                        ack_animation->live_rgb((now - wake_ack_since_us) / 1000,
+                                                0, rgb);
+                    }
+                    leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
-            } else if (!lit && wake_curious_lit) {
+            } else if (owner == SC_PRESENTATION_WAKE && wake_curious_lit) {
                 /* Speech after a curious wake: its peaceful wave
                  * carries through capture, as the ack afterglow
                  * does, so the two stay tellable apart while
@@ -2125,96 +2242,130 @@ static void stackchan_motion_task(void *arg)
                 if (quiet_hours) {
                     leds_pattern(0, 6, QUIET_LED_MAX);
                 } else {
-                    uint8_t rgb[3];
-                    sc_animation_curious_rgb((now - wake_armed_since_us) / 1000, rgb);
+                    uint8_t rgb[3] = { 0, 0, 0 };
+                    if (curious_animation && curious_animation->live_rgb) {
+                        curious_animation->live_rgb((now - wake_armed_since_us) / 1000,
+                                                    0, rgb);
+                    }
                     leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
-            } else if (!lit) {
-                /* Active listening: the Developer listening timeline. */
-                uint8_t rgb[3];
-                sc_animation_listening_rgb(now / 1000, rgb);
-                leds_pattern(rgb[0], rgb[1], rgb[2]);
+            } else if (owner == SC_PRESENTATION_LEGACY) {
+                /* No wake variant latched (push-to-talk): there is no
+                 * generic listening animation in the normal flow.
+                 * Curious and ack are the listening presentation;
+                 * Listening remains a Developer preview only. An
+                 * explicit colour, if one is on, owns this loop. */
+                leds_pattern(0, 0, 0);
             }
             break;
         }
 
         case MUSE_MODE_THINKING: {
-            if (low_battery) {
-                if (!lit) {
-                    leds_pattern(0, 0, 0);
-                }
+            if (low_battery || unread) {
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+                leds_pattern(0, 0, 0);
                 break;
             }
-            /* Curious tilted posture while reasoning / thinking; quiet
-             * hours hold the current pose instead. */
-            float tilt = sinf(t * 2.8f) * 25.0f;
-            float nod = cosf(t * 2.8f) * 12.0f;
-            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
-            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 20 + (int)nod;
-
-            /* The Developer thinking timeline: soft purple shimmer. */
-            if (!lit) {
-                uint8_t rgb[3];
-                sc_animation_thinking_rgb(now / 1000, rgb);
-                leds_pattern(rgb[0], rgb[1], rgb[2]);
+            if (owner != SC_PRESENTATION_THINKING) {
+                /* A Developer preview or streamed speaking owns this
+                 * loop; thinking resumes when it ends. */
+                target_yaw = YAW_CENTER;
+                target_pitch = PITCH_CENTER;
+                break;
             }
+            /* Pondering: up and to Stack-Chan's left, swinging side
+             * to side repeatedly until the next animation. Entry
+             * eases from the pose thinking started in. Quiet hours
+             * hold the current pose instead. */
+            if (quiet_hours) {
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+            } else {
+                float yaw_deg = 0.0f, pitch_deg = 0.0f;
+                if (thinking_animation && thinking_animation->live_pose) {
+                    thinking_animation->live_pose((now - thinking_since_us) / 1000,
+                                                  &yaw_deg, &pitch_deg);
+                }
+                int pose_yaw = YAW_CENTER +
+                               (int)(yaw_deg * (float)SC_STEPS_PER_5_DEG / 5.0f);
+                int pose_pitch = PITCH_CENTER +
+                                 (int)(pitch_deg * (float)SC_STEPS_PER_5_DEG / 5.0f);
+                float ease = sc_wake_ease((now - thinking_since_us) / 1000, 700);
+                target_yaw = sc_wake_lerp(thinking_start_yaw, pose_yaw, ease);
+                target_pitch = sc_wake_lerp(thinking_start_pitch, pose_pitch, ease);
+            }
+            uint8_t rgb[3] = { 0, 0, 0 };
+            if (thinking_animation && thinking_animation->live_rgb) {
+                thinking_animation->live_rgb((now - thinking_since_us) / 1000,
+                                             0, rgb);
+            }
+            leds_pattern(rgb[0], rgb[1], rgb[2]);
             break;
         }
 
         case MUSE_MODE_SPEAKING: {
-            if (low_battery) {
-                if (!lit) {
-                    leds_pattern(0, 0, 0);
-                }
+            if (low_battery || unread) {
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+                leds_pattern(0, 0, 0);
                 break;
             }
-            /* Expressive conversational micro-movements synced with voice level */
-            float nod = sinf(t * 7.5f) * (10.0f + 22.0f * level);
-            float tilt = sinf(t * 3.2f) * (12.0f + 28.0f * level);
-            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 10 + (int)nod;
-            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
-
+            if (owner != SC_PRESENTATION_SPEAKING) {
+                target_yaw = YAW_CENTER;
+                target_pitch = PITCH_CENTER;
+                break;
+            }
+            /* The canonical speaking pose, shared with the Developer
+             * preview. No legacy conversational sway underneath. */
+            target_yaw = quiet_hours ? sent_yaw
+                                     : YAW_CENTER + sc_deg_to_steps(SC_SPEAKING_YAW_DEG);
+            target_pitch = quiet_hours ? sent_pitch
+                                       : PITCH_CENTER + sc_deg_to_steps(SC_SPEAKING_PITCH_DEG);
             /* Purrito orange reacting to speech level; quiet is a
              * fixed dim level, never voice-reactive. */
-            if (!lit) {
-                uint8_t rgb[3];
-                int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
-                sc_animation_speaking_rgb(percent, rgb);
-                leds_pattern(rgb[0], rgb[1], rgb[2]);
+            uint8_t rgb[3] = { 0, 0, 0 };
+            int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
+            if (speaking_animation && speaking_animation->live_rgb) {
+                speaking_animation->live_rgb(0, percent, rgb);
             }
+            leds_pattern(rgb[0], rgb[1], rgb[2]);
             break;
         }
 
         default:
             target_yaw = quiet_hours ? sent_yaw : YAW_CENTER;
             target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER;
-            if (!lit) {
+            if (owner == SC_PRESENTATION_LEGACY || owner == SC_PRESENTATION_SAFETY) {
                 leds_pattern(0, 0, 0);
             }
             break;
         }
 
-        if (stream_speaking && !low_battery && !unread) {
+        if (stream_speaking && owner == SC_PRESENTATION_SPEAKING && !low_battery) {
             /* The streamed reply is audible while the mode has moved on:
-             * the speaking head and Purrito orange follow the audio.
-             * An explicit colour still owns the LEDs, and a Developer
-             * animation or celebration below still overrides both. */
-            float nod = sinf(t * 7.5f) * (10.0f + 22.0f * level);
-            float tilt = sinf(t * 3.2f) * (12.0f + 28.0f * level);
-            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 10 + (int)nod;
-            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
+             * the canonical speaking pose and Purrito orange follow
+             * the audio, over an explicit colour, which returns after. */
+            target_yaw = quiet_hours || unread ? sent_yaw
+                                               : YAW_CENTER + sc_deg_to_steps(SC_SPEAKING_YAW_DEG);
+            target_pitch = quiet_hours || unread ? sent_pitch
+                                                 : PITCH_CENTER + sc_deg_to_steps(SC_SPEAKING_PITCH_DEG);
             idle_settle_ticks = 0;
             idle_led_ticks = 0;
-            if (!quiet_hours && !torque_active) {
+            if (!quiet_hours && !unread && !torque_active) {
                 scs_set_torque(SERVO_ID_YAW, true);
                 scs_set_torque(SERVO_ID_PITCH, true);
                 pitch_stall_reset();
                 torque_active = true;
             }
-            if (!lit) {
-                uint8_t rgb[3];
+            if (unread) {
+                leds_pattern(0, 0, 0);   /* masked, as other animations are */
+            } else {
+                uint8_t rgb[3] = { 0, 0, 0 };
                 int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
-                sc_animation_speaking_rgb(percent, rgb);
+                if (speaking_animation && speaking_animation->live_rgb) {
+                    speaking_animation->live_rgb(0, percent, rgb);
+                }
                 leds_pattern(rgb[0], rgb[1], rgb[2]);
             }
         }
@@ -2331,8 +2482,18 @@ static void stackchan_motion_task(void *arg)
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
         }
+        /* A Developer or celebration plan blends back to the default
+         * pose, never to a legacy state target underneath it. An
+         * explicit move during thinking or speaking blends back to
+         * that state's canonical pose. */
+        int auto_yaw = owner == SC_PRESENTATION_DEVELOPER ||
+                               owner == SC_PRESENTATION_CELEBRATION
+                           ? YAW_CENTER : target_yaw;
+        int auto_pitch = owner == SC_PRESENTATION_DEVELOPER ||
+                                 owner == SC_PRESENTATION_CELEBRATION
+                             ? PITCH_CENTER : target_pitch;
         bool muse = !low_battery && !still && !quiet_hours &&
-                    muse_head(now, torque_was_on, sent_yaw, sent_pitch, target_yaw, target_pitch, &muse_yaw,
+                    muse_head(now, torque_was_on, sent_yaw, sent_pitch, auto_yaw, auto_pitch, &muse_yaw,
                               &muse_pitch, &gen);
         if (muse && muse_stale(gen)) {
             continue;   /* it came while the servos were asked where they are */

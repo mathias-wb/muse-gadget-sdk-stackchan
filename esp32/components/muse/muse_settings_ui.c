@@ -3343,7 +3343,11 @@ static void on_restart_row(lv_event_t *e)
 static lv_obj_t *s_dev_heap, *s_dev_up, *s_dev_restart_lbl, *s_dev_sw, *s_dev_tests, *s_tests_vib;
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
 static lv_obj_t *s_dev_animations, *s_animation_status;
-static lv_obj_t *s_animation_rows[SC_ANIMATION_COUNT];
+/* Rows by registry index, sized from the registry. The registry is
+ * the declaration; adding a developer-visible descriptor there adds
+ * its row here, with no cap to raise. */
+static lv_obj_t **s_animation_rows;
+static int s_animation_row_count;
 #endif
 /* Developer > Tests > Ask Muse for an image (muse_link_image_*): its button
  * and the line under it. */
@@ -3415,26 +3419,20 @@ static void on_dev_sw(lv_event_t *e)
 }
 
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
-/* Developer > Animations: the named Stack-Chan animations, run on
- * the spot so each can be judged in the situation it is meant for. */
-static const char *const ANIMATION_NAMES[SC_ANIMATION_COUNT] = {
-    "Default pose", "Greet", "Nod", "Shake", "Curious", "Celebration", "Ack",
-    "Listening", "Thinking", "Speaking",
-};
-static const char *const ANIMATION_VALUES[SC_ANIMATION_COUNT] = {
-    "Centre", "Green, at boot", "#FF7A1A", "Red, rests 30%", "#1A2CFF", "Rainbow", "#1A2CFF",
-    "#1A2CFF", "Purple", "#FF7A1A",
-};
-
+/* Developer > Animations: built entirely from the animation
+ * registry (boards/stackchan_animations/registry.c). A new
+ * developer-visible descriptor appears here with no list to edit. */
 static void on_animation(lv_event_t *e)
 {
-    int kind = (int)(intptr_t)lv_event_get_user_data(e);
+    const sc_animation_descriptor_t *animation =
+        (const sc_animation_descriptor_t *)lv_event_get_user_data(e);
     const char *why = NULL;
     char line[128];
-    if (stackchan_animation_run((sc_animation_t)kind, &why) == ESP_OK) {
-        snprintf(line, sizeof(line), "Running %s.", ANIMATION_NAMES[kind]);
+    const char *name = animation->name ? animation->name : animation->id;
+    if (stackchan_animation_run(animation, &why) == ESP_OK) {
+        snprintf(line, sizeof(line), "Running %s.", name);
     } else {
-        snprintf(line, sizeof(line), "Could not run %s: %s.", ANIMATION_NAMES[kind],
+        snprintf(line, sizeof(line), "Could not run %s: %s.", name,
                  why ? why : "not now");
     }
     set_text(s_animation_status, line);
@@ -3444,11 +3442,25 @@ static void build_animations_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_animations = page(tile, "Animations", true, &list);
-    for (int i = 0; i < SC_ANIMATION_COUNT; i++) {
+    int count = sc_animation_registry_count();
+    lv_obj_t **rows = count > 0 ? realloc(s_animation_rows,
+                                          (size_t)count * sizeof(*rows)) : NULL;
+    if (rows) {
+        s_animation_rows = rows;
+        s_animation_row_count = count;
+        memset(s_animation_rows, 0, (size_t)count * sizeof(*rows));
+    } else {
+        s_animation_row_count = 0;   /* rows still run; bench lookup only is lost */
+    }
+    for (int i = 0; i < count; i++) {
+        const sc_animation_descriptor_t *animation = sc_animation_registry_at(i);
+        if (!animation || !animation->developer_visible) continue;
         lv_obj_t *value;
-        s_animation_rows[i] = row(list, NULL, ANIMATION_NAMES[i], &value,
-                                  on_animation, (void *)(intptr_t)i);
-        set_text(value, ANIMATION_VALUES[i]);
+        lv_obj_t *r = row(list, NULL,
+                          animation->name ? animation->name : animation->id,
+                          &value, on_animation, (void *)animation);
+        if (s_animation_rows && i < s_animation_row_count) s_animation_rows[i] = r;
+        set_text(value, animation->detail ? animation->detail : "");
     }
     s_animation_status = note(list, "Tap one to run it now. Greet also runs when Stack-Chan turns on.");
 }
@@ -3477,8 +3489,10 @@ static void build_dev_page(lv_obj_t *tile)
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
     {
         lv_obj_t *v;
+        char count[16];
         s_dev_animations = row(list, NULL, "Animations", &v, on_nav, (void *)&ANIMATIONS);
-        set_text(v, "10");
+        snprintf(count, sizeof(count), "%d", sc_animation_registry_visible_count());
+        set_text(v, count);
     }
 #endif
     if (muse_board->audio_init) {
@@ -3720,7 +3734,10 @@ static void forget_controls(lv_obj_t *p)
 #endif
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
     } else if (p == s_animations) {
-        memset(s_animation_rows, 0, sizeof(s_animation_rows));
+        if (s_animation_rows) {
+            memset(s_animation_rows, 0,
+                   (size_t)s_animation_row_count * sizeof(*s_animation_rows));
+        }
         s_animation_status = NULL;
 #endif
     } else if (p == s_passp) {
@@ -4833,12 +4850,12 @@ static lv_obj_t *named(const char *what)
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
     if (!strcmp(what, "dev.animations")) return s_dev_animations;
     if (!strncmp(what, "animation.", 10)) {
-        static const char *const names[SC_ANIMATION_COUNT] = {
-            "default", "greet", "nod", "shake", "curious", "celebration", "ack",
-            "listening", "thinking", "speaking",
-        };
-        for (int i = 0; i < SC_ANIMATION_COUNT; i++) {
-            if (!strcmp(what + 10, names[i])) return s_animation_rows[i];
+        int count = s_animation_row_count;
+        for (int i = 0; i < count; i++) {
+            const sc_animation_descriptor_t *animation = sc_animation_registry_at(i);
+            if (animation && !strcmp(what + 10, animation->id)) {
+                return s_animation_rows[i];
+            }
         }
         return NULL;
     }

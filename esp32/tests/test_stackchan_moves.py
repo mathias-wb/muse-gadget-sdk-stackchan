@@ -37,8 +37,9 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "stackchan_animations.h"
+#include "stackchan_animations/registry.h"
 #include "stackchan_moves.h"
+#include "stackchan_animations/presentation.h"
 
 /* board_m5stack_stackchan.c's window */
 static const sc_window_t WIN = { .yaw = { 200, 460, 720 }, .pitch = { 636, 690, 880 } };
@@ -285,49 +286,103 @@ static void top_touch(void) {
 }
 
 
-/* The named animations: durations, greet green, nod Purrito orange
- * #FF7A1A, shake's double red pulse resting at 30%, curious and ack in
- * listening blue #1A2CFF, celebration's rainbow left to the dance.
- * Listening blue, thinking purple, speaking Purrito orange. */
+/* The registered animations: one descriptor each, with durations,
+ * colours, head steps and live-state functions. Developer settings
+ * and callers by ID both read this same registry. */
+static const sc_animation_descriptor_t *animation(const char *id) {
+    const sc_animation_descriptor_t *a = sc_animation_registry_find(id);
+    assert(a);
+    return a;
+}
 static void animations(void) {
     uint8_t rgb[3];
-    assert(sc_animation_duration_ms(SC_ANIMATION_DEFAULT_POSE) == 600);
-    assert(sc_animation_duration_ms(SC_ANIMATION_GREET) == 1200);
-    assert(sc_animation_duration_ms(SC_ANIMATION_NOD) == 2000);
-    assert(sc_animation_duration_ms(SC_ANIMATION_SHAKE) == 2400);
-    assert(sc_animation_duration_ms(SC_ANIMATION_CURIOUS) == 2000);
-    assert(sc_animation_duration_ms(SC_ANIMATION_CELEBRATION) == 4200);
-    assert(sc_animation_duration_ms(SC_ANIMATION_ACK) == 2400);
-    assert(sc_animation_duration_ms(SC_ANIMATION_LISTENING) == 2400);
-    assert(sc_animation_duration_ms(SC_ANIMATION_THINKING) == 2400);
-    assert(sc_animation_duration_ms(SC_ANIMATION_SPEAKING) == 2400);
-    assert(sc_animation_rgb(SC_ANIMATION_GREET, 600, rgb));
+    assert(sc_animation_registry_count() == 10);
+    assert(sc_animation_registry_visible_count() == 10);
+    assert(!sc_animation_registry_find("nope"));
+    assert(!sc_animation_registry_at(-1));
+    assert(!sc_animation_registry_at(sc_animation_registry_count()));
+    for (int i = 0; i < sc_animation_registry_count(); i++) {
+        const sc_animation_descriptor_t *a = sc_animation_registry_at(i);
+        assert(a && a->id && a->name && a->detail && a->developer_visible);
+        assert(a->duration_ms > 0 && a->steps && a->step_count >= 1);
+        assert(a->step_count <= 4);
+        assert(!a->return_to_default || a->step_count < 4);
+        for (int j = i + 1; j < sc_animation_registry_count(); j++) {
+            assert(strcmp(a->id, sc_animation_registry_at(j)->id));
+        }
+    }
+    assert(animation("default")->duration_ms == 600);
+    assert(animation("greet")->duration_ms == 1200);
+    assert(animation("nod")->duration_ms == 2000);
+    assert(animation("shake")->duration_ms == 2400);
+    assert(animation("curious")->duration_ms == 2000);
+    assert(animation("celebration")->duration_ms == 4200);
+    assert(animation("ack")->duration_ms == 2400);
+    assert(animation("listening")->duration_ms == 2400);
+    assert(animation("thinking")->duration_ms == 3800);
+    assert(animation("speaking")->duration_ms == 2400);
+    assert(sc_animation_descriptor_rgb(animation("greet"), 600, rgb));
     assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
-    assert(sc_animation_rgb(SC_ANIMATION_NOD, 700, rgb));
+    assert(sc_animation_descriptor_rgb(animation("nod"), 700, rgb));
     assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* #FF7A1A */
-    assert(sc_animation_shake_percent(0) == 30);
-    assert(sc_animation_shake_percent(450) == 100);
-    assert(sc_animation_shake_percent(900) == 30);
-    assert(sc_animation_shake_percent(1350) == 100);
-    assert(sc_animation_shake_percent(1800) == 30);
-    assert(sc_animation_shake_percent(2399) == 30);
-    assert(sc_animation_rgb(SC_ANIMATION_SHAKE, 2000, rgb));
+    assert(sc_animation_descriptor_rgb(animation("shake"), 450, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0);
+    assert(sc_animation_descriptor_rgb(animation("shake"), 2000, rgb));
     assert(rgb[0] == 77 && rgb[1] == 0 && rgb[2] == 0);   /* 30% red rest */
-    assert(sc_animation_rgb(SC_ANIMATION_ACK, 0, rgb));
+    assert(sc_animation_descriptor_rgb(animation("ack"), 0, rgb));
     assert(rgb[0] == 26 && rgb[1] == 44 && rgb[2] == 255);   /* #1A2CFF */
-    assert(sc_animation_rgb(SC_ANIMATION_ACK, 1200, rgb));
+    assert(sc_animation_descriptor_rgb(animation("ack"), 1200, rgb));
     assert(rgb[0] == 8 && rgb[1] == 13 && rgb[2] == 77);   /* 30% hold */
-    assert(sc_animation_rgb(SC_ANIMATION_CURIOUS, 700, rgb));
+    assert(sc_animation_descriptor_rgb(animation("curious"), 700, rgb));
     assert(rgb[2] > rgb[1] && rgb[1] > rgb[0] && rgb[2] <= 130);
-    assert(sc_animation_rgb(SC_ANIMATION_LISTENING, 900, rgb));
-    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* listening blue swell */
-    assert(sc_animation_rgb(SC_ANIMATION_THINKING, 800, rgb));
+    assert(sc_animation_descriptor_rgb(animation("listening"), 900, rgb));
+    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* Developer-only blue swell */
+    assert(!animation("listening")->live_rgb);    /* never the normal flow */
+    assert(sc_animation_descriptor_rgb(animation("thinking"), 800, rgb));
     assert(rgb[0] == 70 && rgb[1] == 15 && rgb[2] == 75);   /* purple peak */
-    assert(sc_animation_rgb(SC_ANIMATION_SPEAKING, 450, rgb));
+    assert(sc_animation_descriptor_rgb(animation("speaking"), 450, rgb));
     assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* Purrito orange peak */
-    assert(!sc_animation_rgb(SC_ANIMATION_CELEBRATION, 100, rgb));
-    assert(!sc_animation_rgb(SC_ANIMATION_NOD, 2000, rgb));
-    assert(!sc_animation_rgb(SC_ANIMATION_NOD, -1, rgb));
+    assert(!sc_animation_descriptor_rgb(animation("celebration"), 100, rgb));
+    assert(!sc_animation_descriptor_rgb(animation("nod"), 2000, rgb));
+    assert(!sc_animation_descriptor_rgb(animation("nod"), -1, rgb));
+
+    /* Thinking ponders up-left, side to side, repeating. */
+    float yaw_deg, pitch_deg;
+    animation("thinking")->live_pose(0, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(800, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -10.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(1600, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(2400, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -10.0f && pitch_deg == 10.0f);
+}
+
+/* One presentation owner: safety, celebration, Developer preview,
+ * speaking, thinking, wake curious/ack, explicit colour, then legacy.
+ * Legacy and explicit colour never overwrite an animation owner. */
+static void presentation(void) {
+    sc_presentation_inputs_t in = { 0 };
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_LEGACY);
+    in.explicit_colour = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_EXPLICIT);
+    in.wake_animation = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_WAKE);
+    in.thinking = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_THINKING);
+    in.speaking = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_SPEAKING);
+    in.developer_animation = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_DEVELOPER);
+    in.celebration = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_CELEBRATION);
+    in.safety = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_SAFETY);
+    assert(sc_presentation_is_animation(SC_PRESENTATION_WAKE));
+    assert(sc_presentation_is_animation(SC_PRESENTATION_THINKING));
+    assert(sc_presentation_is_animation(SC_PRESENTATION_SPEAKING));
+    assert(!sc_presentation_is_animation(SC_PRESENTATION_EXPLICIT));
+    assert(!sc_presentation_is_animation(SC_PRESENTATION_LEGACY));
 }
 
 int main(int argc, char **argv) {
@@ -342,6 +397,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "celebration")) celebration();
     else if (!strcmp(argv[1], "top_touch")) top_touch();
     else if (!strcmp(argv[1], "animations")) animations();
+    else if (!strcmp(argv[1], "presentation")) presentation();
     else return 2;
     return 0;
 }
@@ -360,7 +416,8 @@ class StackChanMovesTest(unittest.TestCase):
         (out / "harness.c").write_text(HARNESS)
         cls.exe = out / "moves"
         subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", *sanitizer_flags(), "-I", str(BOARDS),
-                        str(out / "harness.c"), str(BOARDS / "stackchan_moves.c"), "-o", str(cls.exe), "-lm"],
+                        str(out / "harness.c"), str(BOARDS / "stackchan_moves.c"),
+                        str(BOARDS / "stackchan_animations" / "registry.c"), "-o", str(cls.exe), "-lm"],
                        check=True)
 
     def run_case(self, case):
@@ -396,6 +453,9 @@ class StackChanMovesTest(unittest.TestCase):
 
     def test_the_named_animations_have_their_colours_and_durations(self):
         self.run_case("animations")
+
+    def test_one_presentation_owner_wins_over_legacy_and_explicit_colour(self):
+        self.run_case("presentation")
 
 
 if __name__ == "__main__":

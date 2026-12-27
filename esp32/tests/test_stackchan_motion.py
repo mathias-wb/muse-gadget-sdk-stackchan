@@ -137,9 +137,10 @@ typedef pthread_mutex_t portMUX_TYPE;
 #define portMUX_INITIALIZER_UNLOCKED PTHREAD_MUTEX_INITIALIZER
 #define taskENTER_CRITICAL(m) pthread_mutex_lock(m)
 #define taskEXIT_CRITICAL(m) pthread_mutex_unlock(m)
+#include "stackchan_animations/presentation.h"
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
-#include "stackchan_wake_ack.h"
+#include "stackchan_animations/wake.h"
 
 /* The bus: every servo frame and LED write, and whether the motion task sent it. */
 enum { TORQUE, GOAL, READ, LED };
@@ -516,24 +517,21 @@ static int last_goal(int before, int id) {
 }
 
 /* A listen of `n` loops from write `at`, held on `yaw` and `pitch`: each servo keeps getting goals, every one of
- * them its held one, with no torque-off, and the LEDs pulse blue on every loop. Returns its torque writes (all
+ * them its held one, with no torque-off, and no generic listening LED animation. Returns its torque writes (all
  * torque-on). */
 static int held_still(int at, int n, int yaw, int pitch) {
     int yaws = count_of(at, GOAL, SERVO_ID_YAW, yaw), pitches = count_of(at, GOAL, SERVO_ID_PITCH, pitch);
-    int leds = 0, first = -1;
-    bool pulsing = false;
+    int leds = 0;
     assert(yaws >= n / 2 && pitches >= n / 2 && yaws + pitches == count(at, GOAL));
     for (int i = at; i < g_nwrites; i++) {
         const write_t *w = &g_writes[i];
         assert(w->kind != TORQUE || w->value == 1);
         if (w->kind == LED) {
-            assert((w->value >> 11) <= 1 && (w->value & 0x1F) != 0);   /* listening blue #1A2CFF, dimmed */
-            if (first < 0) first = w->value;
-            pulsing |= w->value != first;
+            assert(w->value == 0);   /* no wake variant: no listening animation */
             leds++;
         }
     }
-    assert(leds == n && pulsing);
+    assert(leds == n);
     return count(at, TORQUE);
 }
 
@@ -554,7 +552,7 @@ static void listening_holds_still(void) {
     loops(30);
     do { at = g_nwrites; loops(1); } while (count(at, GOAL));   /* end on a loop whose goal wasn't sent */
     int yaw = last_goal(g_nwrites, SERVO_ID_YAW), pitch = last_goal(g_nwrites, SERVO_ID_PITCH);
-    assert(yaw != YAW_CENTER && pitch != PITCH_CENTER);   /* the reply left the head off the centre */
+    assert(yaw == YAW_CENTER && pitch == PITCH_CENTER + 10);   /* canonical speaking pose */
     g_mode = MUSE_MODE_LISTENING;
     at = g_nwrites;
     loops(100);
@@ -635,7 +633,9 @@ static void boot_unread_battery(void) {
     g_pct = 80;
     g_mv = 4000;
     at = g_nwrites;
-    loops(3);
+    loops(1);   /* the boot greet starts once the reading is healthy */
+    g_fixed_us += 400000;
+    loops(2);
     bool lit = false;
     for (int i = at; i < g_nwrites; i++) lit |= g_writes[i].kind == LED && g_writes[i].value != 0;
     assert(lit);
@@ -2201,8 +2201,9 @@ static void wake_afterglow_idle_black(void) {
     assert(count(at, LED) >= 1 && count_of(at, LED, 0, 0) == count(at, LED));
     loops(1);
     assert(count(at, GOAL) == 0 && last_led(at) == 0);
-    /* Muse's colour lit over the hold: unread idle writes no black over
-     * it and no goals, and the colour's end goes dark. */
+    /* Muse's colour set under the ack hold: ack owns listening, then
+     * unread idle ends the ack and the colour returns with no goals;
+     * the colour's end goes dark. */
     ack_scenario_reset();
     ack_at_hold();
     g_wake_armed = false;
@@ -2211,14 +2212,14 @@ static void wake_afterglow_idle_black(void) {
     const char *why = NULL;
     assert(stackchan_lights(255, 0, 0, 60000, &why) == ESP_OK);
     loops(2);
-    assert(last_led(0) > 0);
+    assert(last_led(0) == led565(8, 13, 77));   /* ack still owns */
     g_usb = false;
     g_pct = -1;
     g_mv = 0;
     g_mode = MUSE_MODE_IDLE;
     at = g_nwrites;
     loops(2);
-    assert(count(at, LED) == 0 && count(at, GOAL) == 0);
+    assert(count(at, GOAL) == 0 && last_led(at) == led565(168, 0, 0));
     assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
     at = g_nwrites;
     loops(2);
@@ -2245,10 +2246,10 @@ static void developer_animations(void) {
     const int yellow = led565(168, 118, 0);   /* scaled to the LED maximum */
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_DEFAULT_POSE, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("default", &why) == ESP_OK);
     loops(20);
     assert(last_led(0) == yellow);
-    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("nod", &why) == ESP_OK);
     int at = g_nwrites;
     loops(20);   /* 800 ms: full Purrito orange, head dipping */
     assert(last_led(at) == led565(255, 122, 26));
@@ -2256,7 +2257,7 @@ static void developer_animations(void) {
     loops(35);   /* past the return to centre: yellow returns */
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_SHAKE, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("shake", &why) == ESP_OK);
     at = g_nwrites;
     loops(12);   /* near the first red pulse's peak */
     int peak = 0;
@@ -2271,13 +2272,13 @@ static void developer_animations(void) {
     loops(20);   /* past 2.4 s: yellow returns, not seconds later */
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_GREET, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("greet", &why) == ESP_OK);
     loops(10);
     assert(last_led(0) == led565(0, 255, 0));
     loops(30);
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_ACK, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("ack", &why) == ESP_OK);
     loops(2);
     assert(last_led(0) == led565(26, 44, 255));
     loops(25);   /* decayed to the 30% afterglow hold */
@@ -2285,7 +2286,7 @@ static void developer_animations(void) {
     loops(40);
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_CURIOUS, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("curious", &why) == ESP_OK);
     at = g_nwrites;
     loops(55);
     bool blue = false;
@@ -2295,7 +2296,7 @@ static void developer_animations(void) {
     assert(blue);
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_LISTENING, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("listening", &why) == ESP_OK);
     at = g_nwrites;
     loops(60);
     blue = false;
@@ -2306,13 +2307,13 @@ static void developer_animations(void) {
     loops(5);
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_THINKING, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("thinking", &why) == ESP_OK);
     loops(20);   /* purple shimmer at its peak */
     assert(last_led(0) == led565(70, 15, 75));
-    loops(45);
+    loops(80);   /* two pondering swings, blend to centre, yellow back */
     assert(last_led(0) == yellow);
 
-    assert(stackchan_animation_run(SC_ANIMATION_SPEAKING, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("speaking", &why) == ESP_OK);
     at = g_nwrites;
     loops(15);   /* through the orange pulse peak */
     bool orange_peak = false;
@@ -2328,19 +2329,189 @@ static void developer_animations(void) {
      * when the audio ends. */
     g_stream_audible = true;
     loops(3);
-    assert(last_led(0) == yellow);   /* explicit colour still owns the LEDs */
-    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
-    loops(3);
     int orange = led565(158, 76, 17);
-    assert(last_led(0) == orange);
+    assert(last_led(0) == orange);   /* speaking owns over the yellow */
     g_stream_audible = false;
+    loops(3);
+    assert(last_led(0) == yellow);   /* and gives it back afterwards */
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
     loops(45);   /* idle settles dark again */
     assert(last_led(0) == 0);
 
     /* Quiet hours refuse, like every head move. */
     g_quiet_hours = true;
-    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) != ESP_OK && why);
+    assert(stackchan_animation_run_id("nod", &why) != ESP_OK && why);
     g_quiet_hours = false;
+}
+
+
+/* One presentation owner: curious/ack, thinking and speaking own
+ * over an explicit colour and legacy patterns, then give the colour
+ * back. Push-to-talk has no generic listening animation. A live
+ * state beginning replaces a Developer preview, while a preview
+ * tapped during a state owns until it ends and the state resumes. */
+static void animation_priority(void) {
+    g_fake = true;
+    g_now = 1000000;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(50);   /* settled, torque released */
+    const char *why = NULL;
+    const int yellow = led565(168, 118, 0);
+    assert(stackchan_lights(255, 180, 0, 600000, &why) == ESP_OK);
+    loops(2);
+    assert(last_led(0) == yellow);
+
+    /* Idle settle does not release torque underneath a preview. */
+    int at = g_nwrites;
+    assert(stackchan_animation_run_id("curious", &why) == ESP_OK);
+    loops(20);
+    assert(count_of(at, TORQUE, SERVO_ID_YAW, 0) == 0);
+    assert(count_of(at, TORQUE, SERVO_ID_PITCH, 0) == 0);
+    assert((last_led(0) & 0x1f) >= 8);   /* curious blue over yellow */
+    loops(40);
+    assert(last_led(0) == yellow);
+
+    /* Push-to-talk: no generic listening swell. The explicit colour
+     * owns, and without one the LEDs are black. */
+    g_ring = true;
+    g_mode = MUSE_MODE_LISTENING;
+    at = g_nwrites;
+    loops(10);
+    for (int i = at; i < g_nwrites; i++) {
+        assert(g_writes[i].kind != LED || g_writes[i].value == yellow);
+    }
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
+    loops(5);
+    assert(last_led(0) == 0);
+    g_ring = false;
+
+    /* Thinking ponders up-left, side to side, in purple. */
+    g_mode = MUSE_MODE_THINKING;
+    loops(20);   /* entry ease up-left */
+    at = g_nwrites;
+    loops(35);
+    int min_yaw = 10000, max_yaw = 0, min_pitch = 10000;
+    bool purple = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == GOAL && g_writes[i].id == SERVO_ID_YAW) {
+            if (g_writes[i].value < min_yaw) min_yaw = g_writes[i].value;
+            if (g_writes[i].value > max_yaw) max_yaw = g_writes[i].value;
+        }
+        if (g_writes[i].kind == GOAL && g_writes[i].id == SERVO_ID_PITCH &&
+            g_writes[i].value < min_pitch) {
+            min_pitch = g_writes[i].value;
+        }
+        if (g_writes[i].kind == LED) {
+            int v = g_writes[i].value;
+            purple |= (v >> 11) >= 4 && ((v >> 5) & 0x3f) <= 4 && (v & 0x1f) >= 4;
+        }
+    }
+    assert(purple && min_yaw < YAW_CENTER - 50 && max_yaw > min_yaw + 30);
+    assert(max_yaw < YAW_CENTER && min_pitch > PITCH_CENTER);
+    assert(stackchan_lights(255, 180, 0, 600000, &why) == ESP_OK);
+    loops(10);
+    assert(last_led(0) != yellow);   /* thinking still owns */
+    g_mode = MUSE_MODE_IDLE;
+    loops(5);
+    assert(last_led(0) == yellow);   /* then the colour returns */
+
+    /* Speaking holds the canonical pose in Purrito orange. */
+    g_mode = MUSE_MODE_SPEAKING;
+    at = g_nwrites;
+    loops(15);
+    assert(last_led(0) == led565(158, 76, 17));
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == GOAL && g_writes[i].id == SERVO_ID_YAW) {
+            assert(g_writes[i].value == YAW_CENTER);
+        }
+        if (g_writes[i].kind == GOAL && g_writes[i].id == SERVO_ID_PITCH) {
+            assert(g_writes[i].value == PITCH_CENTER + 10);
+        }
+    }
+
+    /* A preview tapped during speaking owns, then speaking resumes. */
+    assert(stackchan_animation_run_id("curious", &why) == ESP_OK);
+    loops(20);
+    assert((last_led(0) & 0x1f) >= 8 && last_led(0) != led565(158, 76, 17));
+    loops(45);
+    assert(last_led(0) == led565(158, 76, 17));
+    g_mode = MUSE_MODE_IDLE;
+    loops(5);
+    assert(last_led(0) == yellow);
+
+    /* A live state beginning replaces a Developer preview. */
+    assert(stackchan_animation_run_id("curious", &why) == ESP_OK);
+    loops(10);
+    g_mode = MUSE_MODE_THINKING;
+    at = g_nwrites;
+    loops(25);
+    purple = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED) {
+            int v = g_writes[i].value;
+            purple |= (v >> 11) >= 4 && ((v >> 5) & 0x3f) <= 4 && (v & 0x1f) >= 4;
+        }
+    }
+    assert(purple);
+    g_mode = MUSE_MODE_IDLE;
+    loops(5);
+    assert(last_led(0) == yellow);
+
+    /* Wake curious owns over yellow and carries through listening. */
+    g_wake_draw = 1;
+    g_wake_armed = true;
+    loops(25);
+    assert((last_led(0) & 0x1f) >= 8 && last_led(0) != yellow);
+    g_wake_armed = false;
+    g_mode = MUSE_MODE_LISTENING;
+    at = g_nwrites;
+    loops(15);
+    bool blue = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED) blue |= (g_writes[i].value & 0x1f) >= 8;
+    }
+    assert(blue);
+    g_mode = MUSE_MODE_IDLE;
+    loops(50);
+    assert(last_led(0) == yellow);
+
+    /* An unread gauge masks thinking and speaking like the other
+     * animations: black, held pose, no goals; yellow returns after. */
+    g_usb = false;
+    g_pct = -1;
+    g_mv = 0;
+    g_mode = MUSE_MODE_THINKING;
+    at = g_nwrites;
+    loops(10);
+    assert(count(at, GOAL) == 0 && last_led(at) == 0);
+    g_mode = MUSE_MODE_SPEAKING;
+    at = g_nwrites;
+    loops(10);
+    assert(count(at, GOAL) == 0 && last_led(at) == 0);
+    g_usb = true;
+    g_mode = MUSE_MODE_IDLE;
+    loops(5);
+    assert(last_led(0) == yellow);
+
+    /* A wake suppressed by quiet does not freeze the LEDs or hold
+     * the explicit colour underneath after quiet ends. */
+    g_quiet_hours = true;
+    g_wake_armed = true;
+    loops(5);
+    assert(last_led(0) > 0 && last_led(0) != led565(0, 6, 12));   /* dim yellow, not cyan */
+    g_quiet_hours = false;
+    at = g_nwrites;
+    loops(5);
+    assert(count(at, GOAL) == 0 && last_led(0) == yellow);
+    g_wake_armed = false;
+    loops(5);
+
+    /* Celebration gives the explicit colour back as the dance ends,
+     * not only after the return-to-centre step and timeline end. */
+    assert(stackchan_animation_run_id("celebration", &why) == ESP_OK);
+    loops(95);
+    assert(last_led(0) == yellow);
 }
 
 /* The boot greet waits for the first power reading: unread at start-up
@@ -2385,7 +2556,7 @@ static void animation_battery_sag(void) {
     g_mv = 4000;
     loops(2);
     const char *why = NULL;
-    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("nod", &why) == ESP_OK);
     int at = g_nwrites;
     g_mv = 3400;   /* one sagging sample, held for its sample period */
     loops(10);
@@ -2394,7 +2565,7 @@ static void animation_battery_sag(void) {
     g_mv = 4000;
     loops(30);   /* the nod finishes */
     /* Sustained low voltage: the guard still ends it. */
-    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why) == ESP_OK);
+    assert(stackchan_animation_run_id("nod", &why) == ESP_OK);
     loops(2);
     g_mv = 3400;
     at = g_nwrites;
@@ -2443,7 +2614,7 @@ static void top_touch_clears(void) {
     assert(last_led(at) == 0);   /* stays cleared */
     /* A tap mid-animation stops the head move too, not only its light. */
     const char *why2 = NULL;
-    assert(stackchan_animation_run(SC_ANIMATION_NOD, &why2) == ESP_OK);
+    assert(stackchan_animation_run_id("nod", &why2) == ESP_OK);
     loops(5);
     g_top_touch = 0x08;
     loops(3);
@@ -2454,7 +2625,7 @@ static void top_touch_clears(void) {
     loops(20);
     assert(count(at, GOAL) == 0 && last_led(0) == 0);
     /* And a tap stops the celebration dance and its rainbow. */
-    assert(stackchan_animation_run(SC_ANIMATION_CELEBRATION, &why2) == ESP_OK);
+    assert(stackchan_animation_run_id("celebration", &why2) == ESP_OK);
     loops(10);
     assert(last_led(0) != 0);
     g_top_touch = 0x08;
@@ -2524,6 +2695,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "wake_afterglow_idle_black")) wake_afterglow_idle_black();
     else if (!strcmp(argv[1], "celebration")) celebration_rainbow();
     else if (!strcmp(argv[1], "developer_animations")) developer_animations();
+    else if (!strcmp(argv[1], "animation_priority")) animation_priority();
     else if (!strcmp(argv[1], "boot_greet")) boot_greet_waits_for_power();
     else if (!strcmp(argv[1], "animation_sag")) animation_battery_sag();
     else if (!strcmp(argv[1], "top_touch")) top_touch_clears();
@@ -2551,7 +2723,7 @@ class StackChanMotionTest(unittest.TestCase):
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move_gen", "stackchan_move", "muse_light_level",
-                 "stackchan_lights", "stackchan_animation_run", "animation_light",
+                 "stackchan_lights", "stackchan_animation_run", "stackchan_animation_run_id", "animation_light",
                  "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
                  "power_off", "power_off_low_battery")
@@ -2567,7 +2739,8 @@ class StackChanMotionTest(unittest.TestCase):
         subprocess.run([*cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-Wno-unused-parameter", "-g", *sanitizer_flags(), "-pthread",
                         "-I", str(out), "-I", str(BOARDS), str(out / "stackchan.c"),
-                        str(BOARDS / "stackchan_moves.c"), "-o", str(cls.exe), "-lm"], check=True)
+                        str(BOARDS / "stackchan_moves.c"),
+                        str(BOARDS / "stackchan_animations" / "registry.c"), "-o", str(cls.exe), "-lm"], check=True)
 
     def run_case(self, case):
         result = subprocess.run([str(self.exe), case], capture_output=True, text=True, timeout=60)
@@ -2716,6 +2889,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_developer_animations_run_over_a_notification_and_restore_it(self):
         self.run_case("developer_animations")
+
+    def test_animation_priority_thinking_speaking_wake_and_no_generic_listening(self):
+        self.run_case("animation_priority")
 
     def test_the_boot_greet_waits_for_the_first_power_reading(self):
         self.run_case("boot_greet")
