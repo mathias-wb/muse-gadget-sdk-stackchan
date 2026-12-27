@@ -61,6 +61,7 @@
 #include "muse_pmu.h"
 #include "muse_settings.h"
 #include "muse_state.h"
+#include "muse_voice.h"   /* muse_voice_stream_audible(): a streamed reply outlives SPEAKING */
 #include "muse_wakeword_glue.h"
 #include "stackchan_animations.h"
 #include "stackchan_commands.h"
@@ -1451,6 +1452,7 @@ esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
 {
     static const char *const names[SC_ANIMATION_COUNT] = {
         "default pose", "greet", "nod", "shake", "curious", "celebration", "ack",
+        "listening", "thinking", "speaking",
     };
     *why = NULL;
     if ((unsigned)kind >= SC_ANIMATION_COUNT) {
@@ -1501,6 +1503,16 @@ esp_err_t stackchan_animation_run(sc_animation_t kind, const char **why)
         break;
     case SC_ANIMATION_ACK:
         err = stackchan_move_gen(STACKCHAN_LOOK, -18, 8, 120, 1680, 1, NULL, why, gen, true);
+        break;
+    case SC_ANIMATION_LISTENING:
+        /* The live state holds its pose; the preview centres and holds. */
+        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 0, 600, 1200, 1, NULL, why, gen, true);
+        break;
+    case SC_ANIMATION_THINKING:
+        err = stackchan_move_gen(STACKCHAN_LOOK, 8, 10, 700, 700, 1, NULL, why, gen, true);
+        break;
+    case SC_ANIMATION_SPEAKING:
+        err = stackchan_move_gen(STACKCHAN_LOOK, 0, 3, 600, 1200, 1, NULL, why, gen, true);
         break;
     default:
         err = ESP_ERR_INVALID_ARG;
@@ -1697,6 +1709,12 @@ static void stackchan_motion_task(void *arg)
         }
         quiet_hours_was = quiet_hours;
         bool wake_armed = muse_wakeword_armed();   /* one read a loop: every branch below agrees */
+        /* A streamed spoken reply can still be audible after the native
+         * turn has left SPEAKING (it pre-empts the native wait): the
+         * speaking pattern follows the audio, not only the mode, or the
+         * reply plays with no speaking light at all. */
+        bool stream_speaking = muse_voice_stream_audible() &&
+                               (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING);
 
         /* The boot greet, once the first power reading is in: green,
          * centre and nod, in BOOT or the first IDLE after it. Quiet
@@ -1746,7 +1764,7 @@ static void stackchan_motion_task(void *arg)
          * returning to unarmed idle (cancel or timeout); quiet,
          * low and unread only mask it in the branches below. */
         if (wake_curious_lit &&
-            (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+            (stream_speaking || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
              mode == MUSE_MODE_BOOT || mode == MUSE_MODE_ERROR ||
              mode == MUSE_MODE_OFF ||
              (mode == MUSE_MODE_IDLE && !wake_armed))) {
@@ -1783,8 +1801,8 @@ static void stackchan_motion_task(void *arg)
          * it below. */
         bool wake_ack_ended_dark = false;   /* quiet/unread ended it in unarmed idle this loop */
         if (wake_ack_lit && !wake_ack_fading) {
-            if (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING || mode == MUSE_MODE_BOOT ||
-                mode == MUSE_MODE_ERROR || mode == MUSE_MODE_OFF) {
+            if (stream_speaking || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+                mode == MUSE_MODE_BOOT || mode == MUSE_MODE_ERROR || mode == MUSE_MODE_OFF) {
                 wake_ack_lit = false;
             } else if (mode == MUSE_MODE_IDLE && !wake_armed) {
                 if (quiet_hours || low_battery || unread) {
@@ -2112,12 +2130,10 @@ static void stackchan_motion_task(void *arg)
                     leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
             } else if (!lit) {
-                /* Active listening in the same listening blue,
-                 * swelling gently. */
-                uint8_t r, g, b;
-                float wave = 0.5f + 0.5f * sinf(t * 3.5f);
-                sc_wake_curious_rgb(wave, &r, &g, &b);
-                leds_pattern(r, g, b);
+                /* Active listening: the Developer listening timeline. */
+                uint8_t rgb[3];
+                sc_animation_listening_rgb(now / 1000, rgb);
+                leds_pattern(rgb[0], rgb[1], rgb[2]);
             }
             break;
         }
@@ -2136,10 +2152,11 @@ static void stackchan_motion_task(void *arg)
             target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
             target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 20 + (int)nod;
 
-            /* Soft purple / magenta shimmer */
-            float pulse = 0.5f + 0.5f * sinf(t * 4.0f);
+            /* The Developer thinking timeline: soft purple shimmer. */
             if (!lit) {
-                leds_pattern((uint8_t)(70 * pulse), (uint8_t)(15 * pulse), (uint8_t)(75 * pulse));
+                uint8_t rgb[3];
+                sc_animation_thinking_rgb(now / 1000, rgb);
+                leds_pattern(rgb[0], rgb[1], rgb[2]);
             }
             break;
         }
@@ -2157,11 +2174,13 @@ static void stackchan_motion_task(void *arg)
             target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 10 + (int)nod;
             target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
 
-            /* Cheerful friendly turquoise LEDs reacting to speech level;
-             * quiet is a fixed dim level, never voice-reactive. */
-            uint8_t brightness = quiet_hours ? QUIET_LED_MAX : (uint8_t)(35 + 75.0f * level);
+            /* Purrito orange reacting to speech level; quiet is a
+             * fixed dim level, never voice-reactive. */
             if (!lit) {
-                leds_pattern(0, brightness, (uint8_t)(brightness * 0.75f));
+                uint8_t rgb[3];
+                int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
+                sc_animation_speaking_rgb(percent, rgb);
+                leds_pattern(rgb[0], rgb[1], rgb[2]);
             }
             break;
         }
@@ -2173,6 +2192,31 @@ static void stackchan_motion_task(void *arg)
                 leds_pattern(0, 0, 0);
             }
             break;
+        }
+
+        if (stream_speaking && !low_battery && !unread) {
+            /* The streamed reply is audible while the mode has moved on:
+             * the speaking head and Purrito orange follow the audio.
+             * An explicit colour still owns the LEDs, and a Developer
+             * animation or celebration below still overrides both. */
+            float nod = sinf(t * 7.5f) * (10.0f + 22.0f * level);
+            float tilt = sinf(t * 3.2f) * (12.0f + 28.0f * level);
+            target_pitch = quiet_hours ? sent_pitch : PITCH_CENTER + 10 + (int)nod;
+            target_yaw = quiet_hours ? sent_yaw : YAW_CENTER + (int)tilt;
+            idle_settle_ticks = 0;
+            idle_led_ticks = 0;
+            if (!quiet_hours && !torque_active) {
+                scs_set_torque(SERVO_ID_YAW, true);
+                scs_set_torque(SERVO_ID_PITCH, true);
+                pitch_stall_reset();
+                torque_active = true;
+            }
+            if (!lit) {
+                uint8_t rgb[3];
+                int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
+                sc_animation_speaking_rgb(percent, rgb);
+                leds_pattern(rgb[0], rgb[1], rgb[2]);
+            }
         }
 
         animation_light(now, lit, mode, quiet_hours, low_battery, unread);

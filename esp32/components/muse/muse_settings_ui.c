@@ -3419,9 +3419,11 @@ static void on_dev_sw(lv_event_t *e)
  * the spot so each can be judged in the situation it is meant for. */
 static const char *const ANIMATION_NAMES[SC_ANIMATION_COUNT] = {
     "Default pose", "Greet", "Nod", "Shake", "Curious", "Celebration", "Ack",
+    "Listening", "Thinking", "Speaking",
 };
 static const char *const ANIMATION_VALUES[SC_ANIMATION_COUNT] = {
     "Centre", "Green, at boot", "#FF7A1A", "Red, rests 30%", "#1A2CFF", "Rainbow", "#1A2CFF",
+    "#1A2CFF", "Purple", "#FF7A1A",
 };
 
 static void on_animation(lv_event_t *e)
@@ -3476,7 +3478,7 @@ static void build_dev_page(lv_obj_t *tile)
     {
         lv_obj_t *v;
         s_dev_animations = row(list, NULL, "Animations", &v, on_nav, (void *)&ANIMATIONS);
-        set_text(v, "7");
+        set_text(v, "10");
     }
 #endif
     if (muse_board->audio_init) {
@@ -4833,6 +4835,7 @@ static lv_obj_t *named(const char *what)
     if (!strncmp(what, "animation.", 10)) {
         static const char *const names[SC_ANIMATION_COUNT] = {
             "default", "greet", "nod", "shake", "curious", "celebration", "ack",
+            "listening", "thinking", "speaking",
         };
         for (int i = 0; i < SC_ANIMATION_COUNT; i++) {
             if (!strcmp(what + 10, names[i])) return s_animation_rows[i];

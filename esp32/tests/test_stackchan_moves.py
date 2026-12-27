@@ -287,7 +287,8 @@ static void top_touch(void) {
 
 /* The named animations: durations, greet green, nod Purrito orange
  * #FF7A1A, shake's double red pulse resting at 30%, curious and ack in
- * listening blue #1A2CFF, celebration's rainbow left to the dance. */
+ * listening blue #1A2CFF, celebration's rainbow left to the dance.
+ * Listening blue, thinking purple, speaking Purrito orange. */
 static void animations(void) {
     uint8_t rgb[3];
     assert(sc_animation_duration_ms(SC_ANIMATION_DEFAULT_POSE) == 600);
@@ -297,6 +298,9 @@ static void animations(void) {
     assert(sc_animation_duration_ms(SC_ANIMATION_CURIOUS) == 2000);
     assert(sc_animation_duration_ms(SC_ANIMATION_CELEBRATION) == 4200);
     assert(sc_animation_duration_ms(SC_ANIMATION_ACK) == 2400);
+    assert(sc_animation_duration_ms(SC_ANIMATION_LISTENING) == 2400);
+    assert(sc_animation_duration_ms(SC_ANIMATION_THINKING) == 2400);
+    assert(sc_animation_duration_ms(SC_ANIMATION_SPEAKING) == 2400);
     assert(sc_animation_rgb(SC_ANIMATION_GREET, 600, rgb));
     assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
     assert(sc_animation_rgb(SC_ANIMATION_NOD, 700, rgb));
@@ -315,6 +319,12 @@ static void animations(void) {
     assert(rgb[0] == 8 && rgb[1] == 13 && rgb[2] == 77);   /* 30% hold */
     assert(sc_animation_rgb(SC_ANIMATION_CURIOUS, 700, rgb));
     assert(rgb[2] > rgb[1] && rgb[1] > rgb[0] && rgb[2] <= 130);
+    assert(sc_animation_rgb(SC_ANIMATION_LISTENING, 900, rgb));
+    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* listening blue swell */
+    assert(sc_animation_rgb(SC_ANIMATION_THINKING, 800, rgb));
+    assert(rgb[0] == 70 && rgb[1] == 15 && rgb[2] == 75);   /* purple peak */
+    assert(sc_animation_rgb(SC_ANIMATION_SPEAKING, 450, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* Purrito orange peak */
     assert(!sc_animation_rgb(SC_ANIMATION_CELEBRATION, 100, rgb));
     assert(!sc_animation_rgb(SC_ANIMATION_NOD, 2000, rgb));
     assert(!sc_animation_rgb(SC_ANIMATION_NOD, -1, rgb));
@@ -384,7 +394,7 @@ class StackChanMovesTest(unittest.TestCase):
     def test_top_touch_tap(self):
         self.run_case("top_touch")
 
-    def test_the_six_named_animations_have_their_colours_and_durations(self):
+    def test_the_named_animations_have_their_colours_and_durations(self):
         self.run_case("animations")
 
 

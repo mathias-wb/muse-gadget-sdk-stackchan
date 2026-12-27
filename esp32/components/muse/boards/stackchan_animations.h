@@ -36,7 +36,10 @@ extern "C" {
  * Greet is green and runs once when Stack-Chan first turns on. Nod is
  * Purrito orange, #FF7A1A. Shake is the no/error sign: two red pulses
  * that settle to a 30% red rest before the previous colour returns.
- * Curious and ack are the wake variants, on demand.
+ * Curious and ack are the wake variants, on demand. Listening,
+ * thinking and speaking are the conversation states, on demand: the
+ * same timelines the board draws while those states run. Speaking is
+ * Purrito orange too.
  */
 typedef enum {
     SC_ANIMATION_DEFAULT_POSE,
@@ -46,6 +49,9 @@ typedef enum {
     SC_ANIMATION_CURIOUS,
     SC_ANIMATION_CELEBRATION,
     SC_ANIMATION_ACK,
+    SC_ANIMATION_LISTENING,
+    SC_ANIMATION_THINKING,
+    SC_ANIMATION_SPEAKING,
     SC_ANIMATION_COUNT,
 } sc_animation_t;
 
@@ -64,6 +70,9 @@ static inline int sc_animation_duration_ms(sc_animation_t kind)
     case SC_ANIMATION_CURIOUS: return 2000;      /* ease up-left, hold, back to centre */
     case SC_ANIMATION_CELEBRATION: return 4200;  /* three dance repeats, then centre */
     case SC_ANIMATION_ACK: return 2400;          /* pulse, afterglow hold, fade, centre */
+    case SC_ANIMATION_LISTENING: return 2400;    /* blue swell, hold, centre */
+    case SC_ANIMATION_THINKING: return 2400;     /* purple shimmer, hold, centre */
+    case SC_ANIMATION_SPEAKING: return 2400;     /* orange pulse, hold, centre */
     default: return 0;
     }
 }
@@ -108,6 +117,43 @@ static inline void sc_animation_curious_rgb(int64_t elapsed_ms, uint8_t rgb[3])
     int64_t phase = elapsed_ms < 0 ? 0 : elapsed_ms % 1400;
     float x = phase <= 700 ? (float)phase / 700.0f : (float)(1400 - phase) / 700.0f;
     sc_wake_curious_rgb(sc_wake_smoothstep(x), &rgb[0], &rgb[1], &rgb[2]);
+}
+
+/* A 0..1 swell over period_ms, smooth at both ends, from elapsed_ms.
+ * The state patterns below share it, so a Developer preview and the
+ * live state draw the same timeline. */
+static inline float sc_animation_swell(int64_t elapsed_ms, int period_ms)
+{
+    int64_t phase = elapsed_ms < 0 ? 0 : elapsed_ms % period_ms;
+    int64_t half = period_ms / 2;
+    float x = phase <= half ? (float)phase / (float)half
+                            : (float)(period_ms - phase) / (float)half;
+    return sc_wake_smoothstep(x);
+}
+
+/* Generic listening (no wake variant latched): the listening blue
+ * #1A2CFF swelling gently, as the board draws it while capturing. */
+static inline void sc_animation_listening_rgb(int64_t elapsed_ms, uint8_t rgb[3])
+{
+    sc_wake_curious_rgb(sc_animation_swell(elapsed_ms, 1800), &rgb[0], &rgb[1], &rgb[2]);
+}
+
+/* Thinking: the soft purple shimmer. */
+static inline void sc_animation_thinking_rgb(int64_t elapsed_ms, uint8_t rgb[3])
+{
+    float pulse = sc_animation_swell(elapsed_ms, 1600);
+    rgb[0] = (uint8_t)(70.0f * pulse + 0.5f);
+    rgb[1] = (uint8_t)(15.0f * pulse + 0.5f);
+    rgb[2] = (uint8_t)(75.0f * pulse + 0.5f);
+}
+
+/* Speaking: Purrito orange #FF7A1A at a level percent (the voice level
+ * while a reply is audible, an envelope in the Developer preview). */
+static inline void sc_animation_speaking_rgb(int level_percent, uint8_t rgb[3])
+{
+    rgb[0] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_R, level_percent);
+    rgb[1] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_G, level_percent);
+    rgb[2] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_B, level_percent);
 }
 
 /* The animation's LED colour elapsed_ms in. False when it is over, and
@@ -158,6 +204,32 @@ static inline bool sc_animation_rgb(sc_animation_t kind, int64_t elapsed_ms, uin
                         : sc_wake_ack_fade_percent(SC_WAKE_ACK_AFTERGLOW_PERCENT,
                                                    elapsed_ms - 1800);
         sc_wake_ack_rgb(level, &rgb[0], &rgb[1], &rgb[2]);
+        return true;
+    }
+    case SC_ANIMATION_LISTENING: {
+        uint8_t state_rgb[3];
+        sc_animation_listening_rgb(elapsed_ms, state_rgb);
+        int level = sc_animation_envelope(elapsed_ms, duration, 250);
+        rgb[0] = (uint8_t)sc_animation_scale(state_rgb[0], level);
+        rgb[1] = (uint8_t)sc_animation_scale(state_rgb[1], level);
+        rgb[2] = (uint8_t)sc_animation_scale(state_rgb[2], level);
+        return true;
+    }
+    case SC_ANIMATION_THINKING: {
+        uint8_t state_rgb[3];
+        sc_animation_thinking_rgb(elapsed_ms, state_rgb);
+        int level = sc_animation_envelope(elapsed_ms, duration, 250);
+        rgb[0] = (uint8_t)sc_animation_scale(state_rgb[0], level);
+        rgb[1] = (uint8_t)sc_animation_scale(state_rgb[1], level);
+        rgb[2] = (uint8_t)sc_animation_scale(state_rgb[2], level);
+        return true;
+    }
+    case SC_ANIMATION_SPEAKING: {
+        /* A speaking pulse: never fully dark mid-preview, swelling
+         * with the envelope as a voice level would drive it live. */
+        int swell = (int)(100.0f * sc_animation_swell(elapsed_ms, 900) + 0.5f);
+        int level = sc_animation_envelope(elapsed_ms, duration, 250);
+        sc_animation_speaking_rgb(sc_animation_scale(35 + 65 * swell / 100, level), rgb);
         return true;
     }
     default:

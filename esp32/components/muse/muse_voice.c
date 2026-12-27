@@ -546,6 +546,15 @@ bool muse_voice_sound_audible(void)
 #endif
 }
 
+bool muse_voice_stream_audible(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    return s_stream_progress > 0.0f;
+#else
+    return false;
+#endif
+}
+
 uint32_t muse_voice_clip_segment(void)
 {
 #if CONFIG_MUSE_SOUND_PLAY

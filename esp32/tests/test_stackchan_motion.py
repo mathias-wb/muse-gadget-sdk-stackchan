@@ -125,6 +125,8 @@ static bool g_ring;   /* the mic ring: on from a talk press */
 static bool muse_mic_ring_on(void) { return g_ring; }
 static bool g_wake_armed;
 static bool muse_wakeword_armed(void) { return g_wake_armed; }
+static bool g_stream_audible;
+static bool muse_voice_stream_audible(void) { return g_stream_audible; }
 static uint32_t g_wake_draw = 1;   /* variant draw: 0 ack, else curious */
 static uint32_t esp_random(void) { return g_wake_draw; }
 static bool g_quiet_hours;
@@ -2292,6 +2294,48 @@ static void developer_animations(void) {
     }
     assert(blue);
     assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_LISTENING, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(60);
+    blue = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED && (g_writes[i].value & 0x1f) >= 8) blue = true;
+    }
+    assert(blue);
+    loops(5);
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_THINKING, &why) == ESP_OK);
+    loops(20);   /* purple shimmer at its peak */
+    assert(last_led(0) == led565(70, 15, 75));
+    loops(45);
+    assert(last_led(0) == yellow);
+
+    assert(stackchan_animation_run(SC_ANIMATION_SPEAKING, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(15);   /* through the orange pulse peak */
+    bool orange_peak = false;
+    for (int i = at; i < g_nwrites; i++) {
+        orange_peak |= g_writes[i].kind == LED && g_writes[i].value == led565(255, 122, 26);
+    }
+    assert(orange_peak);
+    loops(55);
+    assert(last_led(0) == yellow);
+
+    /* A streamed reply audible after the native mode moved on still
+     * shows the speaking orange over idle, and gives the yellow back
+     * when the audio ends. */
+    g_stream_audible = true;
+    loops(3);
+    assert(last_led(0) == yellow);   /* explicit colour still owns the LEDs */
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
+    loops(3);
+    int orange = led565(158, 76, 17);
+    assert(last_led(0) == orange);
+    g_stream_audible = false;
+    loops(45);   /* idle settles dark again */
+    assert(last_led(0) == 0);
 
     /* Quiet hours refuse, like every head move. */
     g_quiet_hours = true;
