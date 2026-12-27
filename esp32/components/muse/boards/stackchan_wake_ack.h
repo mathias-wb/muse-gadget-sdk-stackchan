@@ -22,16 +22,28 @@
 /* "Hey Muse" acknowledgement variants, outside quiet hours only.
  * One wake in four gets the fast ack snap; the other three get the
  * slower curious tilt. Both go up and to Stack-Chan's left. The choice
- * is made once, when the wake arms, from one random draw: a uniform
- * 32-bit draw modulo 4 is exactly 25/75, and tests can pin the draw. */
+ * is made once, when the wake arms, from one random draw. The draw
+ * is mixed (a splitmix-style finaliser) and the top two bits taken,
+ * so the choice never rests on the hardware RNG's low bits alone:
+ * exactly one mixed bucket in four is ack, and tests can pin the draw
+ * (0 is ack, 1 is curious). */
 typedef enum {
     SC_WAKE_ACK = 0,      /* fast snap, bright blue pulse decaying to a 30% afterglow */
     SC_WAKE_CURIOUS = 1,  /* slower smooth tilt, peaceful blue wave */
 } sc_wake_variant_t;
 
+static inline uint32_t sc_wake_variant_bucket(uint32_t draw)
+{
+    uint32_t x = draw;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    return x >> 30;
+}
+
 static inline sc_wake_variant_t sc_wake_variant_choose(uint32_t draw)
 {
-    return (draw & 3u) == 0 ? SC_WAKE_ACK : SC_WAKE_CURIOUS;
+    return sc_wake_variant_bucket(draw) == 0 ? SC_WAKE_ACK : SC_WAKE_CURIOUS;
 }
 
 /* Servo raw-step offsets from centre (0.3125 degrees a step).

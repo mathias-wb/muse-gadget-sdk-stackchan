@@ -110,19 +110,19 @@ int main(void) {
         harness = header.replace("#pragma once", "") + r"""
 #include <assert.h>
 int main(void) {
-    /* Exactly one draw in four is ack, for any aligned block of four. */
-    for (uint32_t base = 0; base < 4096; base += 4) {
-        int acks = 0;
-        for (uint32_t d = base; d < base + 4; d++) {
-            acks += sc_wake_variant_choose(d) == SC_WAKE_ACK;
-        }
-        assert(acks == 1);
+    /* The mixed bucket is uniform: about one draw in four is ack,
+     * and the choice does not rest on the draw's low bits (draws
+     * sharing low bits land in different buckets). */
+    int acks = 0;
+    for (uint32_t d = 0; d < 100000; d++) {
+        acks += sc_wake_variant_choose(d) == SC_WAKE_ACK;
     }
+    assert(acks > 23000 && acks < 27000);
+    assert(sc_wake_variant_bucket(0) != sc_wake_variant_bucket(4));
     assert(sc_wake_variant_choose(0) == SC_WAKE_ACK);
     assert(sc_wake_variant_choose(1) == SC_WAKE_CURIOUS);
     assert(sc_wake_variant_choose(2) == SC_WAKE_CURIOUS);
     assert(sc_wake_variant_choose(3) == SC_WAKE_CURIOUS);
-    assert(sc_wake_variant_choose(0xffffffffu) == SC_WAKE_CURIOUS);
     /* Both up-left; curious further, yaw -25/pitch +10 in raw steps. */
     assert(SC_WAKE_ACK_YAW_STEPS == -58 && SC_WAKE_ACK_PITCH_STEPS == 26);
     assert(SC_WAKE_CURIOUS_YAW_STEPS == -80 && SC_WAKE_CURIOUS_PITCH_STEPS == 32);
@@ -192,11 +192,13 @@ int main(void) {
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
-        for phrase in ["sc_wake_variant_choose(esp_random())", "wake_armed_was",
+        for phrase in ["sc_wake_variant_choose(draw)", "esp_random()",
+                       "sc_wake_variant_bucket(draw)", "wake_armed_was",
                        "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
                        "sc_wake_ack_rgb", "sc_wake_curious_rgb",
                        "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",
-                       "wake_ack_lit", "wake_ack_fading", "unread_masked",
+                       "wake_ack_lit", "wake_curious_lit", "wake_ack_fading",
+                       "wake_ack_count", "unread_masked",
                        "wake_armed && unread", "low_battery || unread",
                        "MUSE_MODE_ERROR || mode == MUSE_MODE_OFF",
                        "wake_armed && quiet_hours", "leds_pattern(0, 6, QUIET_LED_MAX)"]:

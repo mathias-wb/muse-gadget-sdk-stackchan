@@ -1710,6 +1710,43 @@ static void wake_ack_variants(void) {
     assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 80);
     assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER + 32);
     assert(count_of(at, LED, 0, ack_peak) == 0);   /* wave may cross the hold colour, never the peak */
+    /* Speech starts: the curious wave carries through Listening,
+     * varying like a wave, not the ack's steady 30% hold and not
+     * the generic listening pulse. */
+    g_wake_armed = false;
+    g_mode = MUSE_MODE_LISTENING;
+    at = g_nwrites;
+    loops(80);   /* a full wave period, so phase can't hide the crest */
+    assert(count(at, LED) >= 1 && count_of(at, LED, 0, ack_peak) == 0);
+    int distinct = 0, max_green = 0;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind != LED) continue;
+        int green = (g_writes[i].value >> 5) & 0x3f;   /* RGB565 green field */
+        if (green > max_green) max_green = green;
+        bool seen = false;
+        for (int j = at; j < i; j++) {
+            if (g_writes[j].kind == LED && g_writes[j].value == g_writes[i].value) seen = true;
+        }
+        if (!seen) distinct++;
+    }
+    assert(distinct >= 3);   /* a wave, not a steady hold */
+    /* The crest's green (50) is outside the generic listening
+     * pulse's range (green 25 at most): this pins the curious
+     * branch itself, not just any varying blue. */
+    assert(max_green >= 10);
+    g_mode = MUSE_MODE_IDLE;
+    loops(45);   /* wave ends with the wake; idle settles dark */
+    assert(last_led(0) == 0);
+    /* Listening again with no wake: generic pulse only, no leaked wave. */
+    g_mode = MUSE_MODE_LISTENING;
+    at = g_nwrites;
+    loops(80);
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind != LED) continue;
+        assert(((g_writes[i].value >> 5) & 0x3f) <= 7);
+    }
+    g_mode = MUSE_MODE_IDLE;
+    loops(5);
     /* Quiet interrupting curious mid-ease: resume eases, never snaps. */
     g_wake_armed = false;
     loops(2);

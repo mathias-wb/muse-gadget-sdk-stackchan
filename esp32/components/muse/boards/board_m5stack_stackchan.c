@@ -1332,7 +1332,9 @@ static void stackchan_motion_task(void *arg)
     int64_t wake_armed_since_us = 0;
     int wake_start_yaw = YAW_CENTER, wake_start_pitch = PITCH_CENTER;
     bool wake_ack_lit = false;      /* ack pulse/afterglow timeline running */
+    bool wake_curious_lit = false;  /* curious wave latched through Listening */
     bool wake_ack_fading = false;   /* wake ended: fading to dark */
+    unsigned wake_ack_count = 0, wake_curious_count = 0;   /* for the log */
     int64_t wake_ack_since_us = 0;
     int64_t wake_ack_fade_since_us = 0;
     int wake_ack_fade_from = 0;     /* level percent the fade starts from */
@@ -1399,7 +1401,22 @@ static void stackchan_motion_task(void *arg)
             wake_armed_was = true;
             wake_suppressed = true;
             wake_ack_lit = false;
+            wake_curious_lit = false;
             wake_ack_fading = false;
+        }
+        /* Curious wave lifecycle, mirroring the ack afterglow: it
+         * latches through Listening so the variant stays readable
+         * once speech starts (the generic listening pulse is nearly
+         * the ack's 30% hold, which made curious wakes read as
+         * acks). Thinking/speaking/boot/error/off end it, as does
+         * returning to unarmed idle (cancel or timeout); quiet,
+         * low and unread only mask it in the branches below. */
+        if (wake_curious_lit &&
+            (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+             mode == MUSE_MODE_BOOT || mode == MUSE_MODE_ERROR ||
+             mode == MUSE_MODE_OFF ||
+             (mode == MUSE_MODE_IDLE && !wake_armed))) {
+            wake_curious_lit = false;
         }
         if (!(wake_armed && mode == MUSE_MODE_IDLE && !quiet_hours &&
               !low_battery && !unread && !wake_suppressed)) {
@@ -1477,6 +1494,7 @@ static void stackchan_motion_task(void *arg)
             }
             muse_light_dark();
             wake_ack_lit = false;   /* dark ends the afterglow: no fade on wake */
+            wake_curious_lit = false;
             wake_ack_fading = false;
             continue;
         }
@@ -1563,15 +1581,24 @@ static void stackchan_motion_task(void *arg)
                  * here: the branch above holds the head. */
                 if (!wake_armed_was) {
                     wake_armed_was = true;
-                    wake_variant = sc_wake_variant_choose(esp_random());
+                    uint32_t draw = esp_random();
+                    wake_variant = sc_wake_variant_choose(draw);
                     wake_armed_since_us = now;
                     wake_start_yaw = sent_yaw;
                     wake_start_pitch = sent_pitch;
                     wake_ack_lit = wake_variant == SC_WAKE_ACK;
+                    wake_curious_lit = wake_variant == SC_WAKE_CURIOUS;
                     wake_ack_fading = false;
                     wake_ack_since_us = now;
-                    ESP_LOGI(TAG, "wake acknowledgement: %s",
-                             wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)");
+                    if (wake_variant == SC_WAKE_ACK) {
+                        wake_ack_count++;
+                    } else {
+                        wake_curious_count++;
+                    }
+                    ESP_LOGI(TAG, "wake acknowledgement: %s (bucket %u, ack %u curious %u)",
+                             wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)",
+                             (unsigned)sc_wake_variant_bucket(draw),
+                             wake_ack_count, wake_curious_count);
                 } else if (!wake_eligible_was && wake_variant == SC_WAKE_CURIOUS) {
                     /* Quiet/low interrupted curious mid-ease: resume the
                      * ease from here, never snap to the final pose. */
@@ -1719,6 +1746,19 @@ static void stackchan_motion_task(void *arg)
                     uint8_t r, g, b;
                     int level = sc_wake_ack_level_percent((now - wake_ack_since_us) / 1000);
                     sc_wake_ack_rgb(level, &r, &g, &b);
+                    leds_pattern(r, g, b);
+                }
+            } else if (!lit && wake_curious_lit) {
+                /* Speech after a curious wake: its peaceful wave
+                 * carries through capture, as the ack afterglow
+                 * does, so the two stay tellable apart while
+                 * listening. Quiet masks it dim, as the ack. */
+                if (quiet_hours) {
+                    leds_pattern(0, 6, QUIET_LED_MAX);
+                } else {
+                    uint8_t r, g, b;
+                    float wave = 0.5f + 0.5f * sinf(t * 2.2f);
+                    sc_wake_curious_rgb(wave, &r, &g, &b);
                     leds_pattern(r, g, b);
                 }
             } else if (!lit) {
