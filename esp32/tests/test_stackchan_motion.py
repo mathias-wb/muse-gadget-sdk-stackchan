@@ -2756,8 +2756,12 @@ static void boot_greet_waits_for_power(void) {
     assert(green && count(at, GOAL) > 0);
 }
 
-/* On battery, a brief voltage sag under the servos and LEDs does not
- * cancel an animation; a sustained low voltage still does. */
+/* On battery, voltage sag under the servos and LEDs does not cancel
+ * an animation or refuse a celebration while the gauge reads healthy:
+ * this cell sits near 3.64 V at over 90%, so a celebration's own load
+ * can sag through 3.5 V. The healthy verdict is kept while the gauge
+ * is unread. A sustained critical voltage still ends it, and a
+ * celebration is then refused as low until the reading recovers. */
 static void animation_battery_sag(void) {
     g_fake = true;
     g_now = 1000000;
@@ -2765,26 +2769,37 @@ static void animation_battery_sag(void) {
     start();
     loops(40);   /* settled */
     g_usb = false;
-    g_pct = 70;
-    g_mv = 4000;
+    g_pct = 94;
+    g_mv = 3638;
     loops(2);
     const char *why = NULL;
-    assert(stackchan_animation_run_id("nod", &why) == ESP_OK);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 5, NULL, &why) == ESP_OK);
     int at = g_nwrites;
-    g_mv = 3400;   /* one sagging sample, held for its sample period */
-    loops(10);
+    g_mv = 3400;   /* sustained sag across samples, healthy percentage */
+    loops(50);
+    assert(led_distinct(at) >= 10);   /* the rainbow kept dancing */
     assert(count(at, GOAL) > 0);
-    assert(last_led(at) == led565(255, 122, 26));
-    g_mv = 4000;
-    loops(30);   /* the nod finishes */
-    /* Sustained low voltage: the guard still ends it. */
-    assert(stackchan_animation_run_id("nod", &why) == ESP_OK);
-    loops(2);
-    g_mv = 3400;
+    g_pct = -1;   /* the gauge goes unread mid-sag: the verdict stands */
     at = g_nwrites;
-    loops(90);   /* sustained across samples: the guard trips */
+    loops(80);   /* past the old 75-loop trip, had the guard come back */
+    assert(led_distinct(at) >= 3);
+    g_pct = 94;
+    g_mv = 3638;
+    loops(30);   /* the dance ends */
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 5, NULL, &why) == ESP_OK);
+    loops(2);
+    g_mv = 3200;   /* sustained critical voltage: the guard still trips */
+    at = g_nwrites;
+    loops(90);
     assert(last_led(at) == 0);
     assert(count_of(at, TORQUE, SERVO_ID_YAW, 0) >= 1);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 1, NULL, &why) != ESP_OK && why &&
+           strstr(why, "battery is low"));
+    g_pct = 94;   /* the reading recovers: celebrations are allowed again */
+    g_mv = 3638;
+    loops(5);
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 1, NULL, &why) == ESP_OK);
+    loops(40);
 }
 
 static void top_touch_clears(void) {
@@ -3155,7 +3170,7 @@ class StackChanMotionTest(unittest.TestCase):
     def test_the_boot_greet_waits_for_the_first_power_reading(self):
         self.run_case("boot_greet")
 
-    def test_a_brief_battery_sag_does_not_cancel_an_animation(self):
+    def test_a_healthy_percentage_outweighs_voltage_sag_until_a_critical_voltage(self):
         self.run_case("animation_sag")
 
     def test_a_top_tap_clears_the_notification_colour(self):

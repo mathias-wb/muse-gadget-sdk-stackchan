@@ -61,7 +61,7 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 - When the robot enters `MUSE_MODE_IDLE`, servos settle in center for ~1.4 seconds before **automatically releasing holding torque** (`scs_set_torque(false)`).
 - Released servos stop drawing holding current (servo power stays on).
 - Active torque instantly re-engages the moment the user initiates listening, thinking, or speaking, except in quiet hours or a lights-only push-to-talk turn.
-- On low battery (≤ 20% or ≤ 3500 mV on battery power), servo torque is released and the LEDs turn off automatically. A reading with no percentage (the fuel gauge off, or its control not read) keeps the last percentage's verdict until a reading with one, or USB.
+- On low battery (≤ 20%, or a sustained voltage at or under its guard, on battery power), servo torque is released and the LEDs turn off automatically. The voltage guard is 3500 mV while no healthy percentage is known, and a critical 3300 mV once the gauge has read over 20%: this cell sits near 3.64 V at over 90%, so loaded sag through 3.5 V is not a low battery by itself. A reading with no percentage (the fuel gauge off, or its control not read) keeps the last percentage's verdict, healthy or low, until a reading with one, or USB.
 - While the screen is asleep (or the robot is powering off), torque is released and the LEDs are off, and nothing is written to the servos or LEDs until it wakes (but a black that didn't go, written again until it goes).
 
 ### 3. RGB LEDs (12x WS2812C, two rows of 6)
@@ -266,7 +266,7 @@ A refused command answers `ok: false` with the reason as its error (for example 
 already" or "Stack-Chan is listening"). A dark screen wakes for a move or a colour (not for a colour's `hold_s` 0),
 and what was planned before it went dark ends first. The screen going dark (on battery the screen's own timeout,
 5 minutes unless set otherwise, so a hold longer than that ends with it), a power-off (from its goodbye on), a low
-battery (20 % or less, or 3.5 V or less, on battery) or a missing base ends or refuses them. Colours are refused
+battery (20 % or less, or a sustained voltage at or under its guard (3.5 V with no healthy percentage known, a critical 3.3 V once the gauge has read over 20 %), on battery) or a missing base ends or refuses them. Colours are refused
 when the body's 5 V didn't come on at boot (see the LEDs, above), and both commands when the body's power couldn't
 be confirmed. While it listens the head holds still where it is, from the talk press itself (the mic capturing,
 before the screen shows listening) to its end, and on builds with calls while a call's microphone is open: head

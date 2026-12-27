@@ -1765,7 +1765,8 @@ static void stackchan_motion_task(void *arg)
     bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
     bool quiet_hours_was = quiet_start;   /* programmable quiet hours, output only */
     bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
-    int low_mv_loops = 0;   /* consecutive loops at or under 3.5 V on battery */
+    bool pct_healthy = false;   /* the last percentage read was over 20 %, kept across a reading without one */
+    int low_mv_loops = 0;   /* consecutive loops at or under the voltage guard on battery */
     int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
     /* Wake acknowledgement variant, chosen once when a wake arms:
      * 1 in 4 fast ack, 3 in 4 curious. Quiet hours show the same
@@ -1858,18 +1859,31 @@ static void stackchan_motion_task(void *arg)
          * dark still keeps torque off when it wakes. */
         muse_power_t power = muse_state_power();
         bool on_battery = !power.usb;
-        if (!on_battery || power.battery_pct >= 0) {
+        if (power.battery_pct >= 0) {
             low_pct = on_battery && power.battery_pct <= 20;
+            pct_healthy = power.battery_pct > 20;
+        } else if (!on_battery) {
+            low_pct = false;
         }   /* else no percentage (the gauge off, or its control unread): the last one's verdict stands */
         /* A percentage at or under 20% is low at once. Voltage alone
-         * must stay at or under 3.5 V for three seconds of loops:
+         * must stay at or under its guard for three seconds of loops:
          * the power reading is a cached sample refreshed every two
          * seconds, so the window must outlast one sample, or a
          * single sagging sample (the servos and LEDs starting
          * together on battery) would be re-counted and cancel an
          * animation outright. A genuinely flat cell stays under
-         * the line across samples and still trips the guard. */
-        if (on_battery && power.battery_mv > 0 && power.battery_mv <= 3500) {
+         * the line across samples and still trips the guard.
+         * The guard is 3.5 V while no healthy percentage is known.
+         * Once the gauge has read over 20% (94%, say), loaded voltage
+         * sagging through 3.5 V is not a low battery by itself: this
+         * cell sits near 3.64 V at over 90%, so a celebration's own
+         * servos and LEDs could otherwise trip the guard and then be
+         * refused as low. Only a critical 3.3 V, sustained the same
+         * way, overrides a healthy percentage. The healthy verdict
+         * is kept while the gauge is unread, so a percentage that
+         * drops out mid-sag does not restore the 3.5 V guard. */
+        int low_mv_guard = pct_healthy ? 3300 : 3500;
+        if (on_battery && power.battery_mv > 0 && power.battery_mv <= low_mv_guard) {
             if (low_mv_loops < 75) {
                 low_mv_loops++;
             }
@@ -1978,7 +1992,7 @@ static void stackchan_motion_task(void *arg)
                 boot_greet_pending = false;   /* something else has the head: no greet over it */
             } else if (!low_battery && !unread && !muse_state_asleep() &&
                        (power.usb || power.battery_mv > 3500 ||
-                        (power.battery_mv <= 0 && power.battery_pct > 20))) {
+                        (pct_healthy && (power.battery_mv <= 0 || power.battery_mv > 3300)))) {
                 const char *greet_why = NULL;
                 boot_greet_pending = false;
                 if (stackchan_animation_run_id("greet", &greet_why) == ESP_OK) {
