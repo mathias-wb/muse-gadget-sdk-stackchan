@@ -12,15 +12,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "esp_heap_caps.h"
 
 /* Used by temporary image downloads; callers own the result.
  * Encode VM paths as paths, never as URLs or query parameters. */
-static inline char *vm_file_request_path(const char *path) {
+static inline char *vm_file_request_path_caps(const char *path, int caps) {
     if (!path) return NULL;
     while (*path == '/') path++;
     size_t len = strlen(path), prefix = sizeof("/fs/raw/") - 1;
     if (len > (SIZE_MAX - prefix - 1) / 3) return NULL;
-    char *out = malloc(prefix + len * 3 + 1);
+    char *out = heap_caps_malloc(prefix + len * 3 + 1, caps);
     if (!out) return NULL;
     memcpy(out, "/fs/raw/", prefix);
     char *p = out + prefix;
@@ -33,4 +34,8 @@ static inline char *vm_file_request_path(const char *path) {
     }
     *p = 0;
     return out;
+}
+
+static inline char *vm_file_request_path(const char *path) {
+    return vm_file_request_path_caps(path, MALLOC_CAP_8BIT);
 }

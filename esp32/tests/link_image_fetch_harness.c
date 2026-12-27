@@ -77,7 +77,9 @@ static size_t g_largest_block = 100000;
 static size_t g_min_dma_free;
 static unsigned g_alloc_calls, g_fail_alloc;
 static bool g_fail_task;
-static size_t g_body_bytes, g_pressure_after_body;
+static size_t g_body_bytes, g_pressure_after_body, g_pressure_restore;
+static bool g_pressure_persistent;
+static unsigned g_heap_caps_calls;
 static int g_width = WIDTH;
 
 static void record_dma(void) {
@@ -93,7 +95,9 @@ static void reset_memory(void) {
     g_min_dma_free = 200000;
     g_alloc_calls = g_fail_alloc = 0;
     g_fail_task = false;
-    g_body_bytes = g_pressure_after_body = 0;
+    g_body_bytes = g_pressure_after_body = g_pressure_restore = 0;
+    g_pressure_persistent = false;
+    g_heap_caps_calls = 0;
     g_width = WIDTH;
 }
 
@@ -446,23 +450,53 @@ static void vm_tick(void) {
 // ---- Board -------------------------------------------------------------------
 
 static unsigned g_stack;
+static bool g_task_external, g_task_deleted;
 
-BaseType_t xTaskCreate(TaskFunction_t task, const char *name, unsigned stack_depth,
-                       void *params, unsigned priority, TaskHandle_t *out_handle) {
+BaseType_t xTaskCreateWithCaps(TaskFunction_t task, const char *name, unsigned stack_depth,
+                               void *params, unsigned priority, TaskHandle_t *out_handle, int caps) {
     (void)name;
     (void)priority;
     (void)out_handle;
     if (g_fail_task) return pdFALSE;
     g_stack = stack_depth;
-    g_internal_used += stack_depth;
+    bool external = (caps & MALLOC_CAP_SPIRAM) != 0;
+    g_task_external = external;
+    g_task_deleted = false;
+    if (external) g_external_used += stack_depth;
+    else g_internal_used += stack_depth;
     record_dma();
-    task(params);   // runs to completion; vTaskDelete returns
-    g_internal_used -= stack_depth;
+    task(params);   // runs to completion; delete semantics modelled below
+    if (!g_task_deleted && !external) g_internal_used -= stack_depth;
+    /* External stack not reaped WithCaps stays held: leak checks catch it. */
     return pdPASS;
+}
+
+BaseType_t xTaskCreate(TaskFunction_t task, const char *name, unsigned stack_depth,
+                       void *params, unsigned priority, TaskHandle_t *out_handle) {
+    return xTaskCreateWithCaps(task, name, stack_depth, params, priority, out_handle,
+                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
 void vTaskDelete(TaskHandle_t task) {
     (void)task;
+    /* Plain delete of a WithCaps task leaks in production: model that by
+     * leaving external stack accounting held, so leak checks catch it. */
+    if (!g_task_external) { g_internal_used -= g_stack; g_task_deleted = true; }
+}
+
+void vTaskDeleteWithCaps(void *task) {
+    (void)task;
+    if (g_task_external) g_external_used -= g_stack;
+    else g_internal_used -= g_stack;
+    g_task_deleted = true;
+}
+
+void vTaskSuspend(void *task) { (void)task; }
+
+BaseType_t xTimerPendFunctionCall(void (*fn)(void *, uint32_t), void *arg, uint32_t value, TickType_t wait) {
+    (void)wait;
+    fn(arg, value);
+    return pdPASS;
 }
 
 static void vm_tick(void);
@@ -471,6 +505,10 @@ static void vm_tick(void);
 // session task, which may deliver the next scripted frame.
 void vTaskDelay(int ticks) {
     g_now_us += (int64_t)ticks * 1000;
+    if (g_pressure_restore && !g_pressure_persistent) {   // speech/wake buffers drain during the retry wait
+        g_dma_free += g_pressure_restore;
+        g_pressure_restore = 0;
+    }
     vm_tick();
 }
 
@@ -510,11 +548,20 @@ size_t heap_caps_get_largest_free_block(int caps) {
 void *heap_caps_malloc(size_t size, int caps) {
     if (g_alloc_limit && size > g_alloc_limit) return NULL;
     void *ptr = image_alloc(size, (caps & MALLOC_CAP_SPIRAM) != 0);
-    if (ptr) {
+    if (ptr && ++g_heap_caps_calls == 3) {   // fetch_t, path, then range body
         g_body_bytes = size;
         g_dma_free -= g_pressure_after_body;
+        g_pressure_restore = g_pressure_after_body;
+        g_pressure_after_body = 0;   // transient speech/wake pressure: retry can recover
         record_dma();
     }
+    return ptr;
+}
+
+void *heap_caps_calloc(size_t count, size_t size, int caps) {
+    g_heap_caps_calls++;
+    void *ptr = image_alloc(count * size, (caps & MALLOC_CAP_SPIRAM) != 0);
+    if (ptr) memset(ptr, 0, count * size);
     return ptr;
 }
 
@@ -869,12 +916,23 @@ static void test_vm_image_over_a_ble_session_at_22k(void) {
     fetch_vm("workspace/devices/gadget-43a0e4/face.raw");
     CHECK(g_result.ok && g_rows_drawn == 5, "BLE session at 22 K: %s", g_result.message);
 
+#if CONFIG_SPIRAM
     reset_server();
     reset_vm(5 * ROW_BYTES);
     g_internal_free = g_dma_free = 22 * 1024;
+    fetch_vm("workspace/devices/gadget-43a0e4/face.raw");
+    CHECK(g_result.ok && g_rows_drawn == 5, "Wi-Fi PSRAM session at 22 K: %s", g_result.message);
+#endif
+    reset_server();
+    reset_vm(5 * ROW_BYTES);
+#if CONFIG_SPIRAM
+    g_internal_free = g_dma_free = 19 * 1024;   // PSRAM stack/body/decoder: below TX reserve + floor
+#else
+    g_internal_free = g_dma_free = 22 * 1024;
+#endif
     const char *code = NULL, *message = NULL;
     CHECK(!image_fetch_start_vm("workspace/devices/gadget-43a0e4/face.raw", 0, on_done, NULL, &code, &message),
-          "a Wi-Fi session at 22 K must keep its send reserve");
+          "a Wi-Fi session below its send reserve must refuse");
     CHECK(strcmp(code, "out_of_memory") == 0 && strcmp(message, "not enough internal RAM to start the download") == 0,
           "refusal %s: %s", code, message);
     CHECK(g_requests == 0 && !g_internal_used && !g_external_used, "nothing requested or held");
@@ -952,7 +1010,7 @@ static void test_daily_wake_draws(void) {
 
 static void test_vm_missing_file(void) {
     reset_server();
-    reset_vm(100);
+    reset_vm(5 * ROW_BYTES);
     g_error_status = 404;
     fetch_vm("nope.jpg");
     CHECK(strcmp(g_vm_path, "/fs/raw/nope.jpg") == 0, "path %s", g_vm_path);
@@ -1125,16 +1183,16 @@ static void test_vm_minimum_range_and_immediate_refusal(void) {
           "must refuse below the minimum range");
     CHECK(!g_body_bytes && !g_requests, "refusal must not allocate a body or open a request");
 #endif
-    // The original stall: internal RAM is plentiful, but only 26 KiB is DMA
-    // capable. Refuse before starting a task, on PSRAM boards as well.
+    // The original stall: internal RAM is plentiful, but DMA RAM is below the
+    // reserve. Refuse before starting a task, on PSRAM boards as well.
     reset_server();
     reset_vm(5 * ROW_BYTES);
-    g_dma_free = 26 * 1024;
+    g_dma_free = 19 * 1024;
     int64_t start = esp_timer_get_time();
     CHECK(!image_fetch_start_vm("big.raw", 0, on_done, NULL, &code, &message),
           "must preserve the DMA reserve");
     CHECK(strcmp(code, "out_of_memory") == 0 && !g_requests, "expected immediate refusal");
-    CHECK(esp_timer_get_time() == start, "refusal waited for the download timeout");
+    CHECK(esp_timer_get_time() - start <= 300000, "refusal waited past the one retry");
     CHECK(!g_internal_used && !g_external_used, "refusal leaked memory");
     reset_vm(5 * ROW_BYTES);
     fetch_vm("big.raw");
@@ -1144,13 +1202,25 @@ static void test_vm_minimum_range_and_immediate_refusal(void) {
 static void test_vm_post_allocation_budget(void) {
     const char *code = NULL, *message = NULL;
     reset_server();
-    reset_vm(100);
+    reset_vm(5 * ROW_BYTES);
     // Another task consumes DMA RAM between the sample and body allocation.
     g_pressure_after_body = 180000;
+    g_done = false;
+    g_rows_drawn = 0;
+    g_next_byte = 0;
+    CHECK(image_fetch_start_vm("big.raw", 0, on_done, NULL, &code, &message),
+          "one retry after transient pressure should recover: %s", message);
+    CHECK(g_result.ok && g_requests, "retry should download");
+    CHECK(!g_internal_used && !g_external_used, "retry leaked memory");
+
+    reset_server();
+    reset_vm(5 * ROW_BYTES);
+    g_pressure_after_body = 180000;
+    g_pressure_persistent = true;
     CHECK(!image_fetch_start_vm("big.raw", 0, on_done, NULL, &code, &message),
-          "must recheck the actual remaining memory");
-    CHECK(g_body_bytes && !g_requests, "expected refusal after allocating the body");
-    CHECK(!g_internal_used && !g_external_used, "post-allocation refusal leaked the body");
+          "persistent pressure must refuse after one retry");
+    CHECK(!g_requests && !g_internal_used && !g_external_used,
+          "persistent refusal leaked or requested");
 }
 
 static void test_vm_startup_failures_release_memory(void) {
@@ -1212,7 +1282,7 @@ static void test_vm_timeout_drops_late_frames(void) {
 static void test_vm_refusals(void) {
     // A session that can't take the request (down, or its queue full).
     reset_server();
-    reset_vm(100);
+    reset_vm(5 * ROW_BYTES);
     g_connected = false;
     fetch_vm("a.jpg");
     expect_failure("could not send the request to the VM");

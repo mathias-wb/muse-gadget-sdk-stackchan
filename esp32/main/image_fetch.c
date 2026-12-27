@@ -52,6 +52,8 @@
 #define IMAGE_FETCH_HTTP 1
 #endif
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/timers.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 // The P4's ROM has no TJpgDec; it decodes with the JPEG peripheral instead.
@@ -106,6 +108,14 @@ static const char *TAG = "link.image";
 #else
 #define VM_CAPS             MALLOC_CAP_8BIT
 #endif
+/* A PSRAM stack needs external-memory task creation and cache-safe code/rodata,
+ * as helper_task.h requires; buffers alone need only PSRAM. */
+#if CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && \
+    (CONFIG_SPI_FLASH_AUTO_SUSPEND || (CONFIG_SPIRAM_FETCH_INSTRUCTIONS && CONFIG_SPIRAM_RODATA))
+#define VM_STACK_IN_PSRAM 1
+#else
+#define VM_STACK_IN_PSRAM 0
+#endif
 #define VM_POLL_MS          20
 #define VM_PATH_PREFIX      "/fs/raw/"
 // Smaller ranges cost round trips: only shrink without PSRAM when the maximum
@@ -136,6 +146,7 @@ static const char *TAG = "link.image";
 typedef struct {
     char *url;  // or, for a file from the VM, the request path
     bool vm;
+    bool stack_psram;
     int row;
     int gray_levels;
     bool gray_started;
@@ -272,7 +283,7 @@ static int fetch_read(fetch_t *f, uint8_t *buf, size_t len) {
 
 static const char *draw_raw(fetch_t *f, int *rows_drawn) {
     const size_t row_bytes = (size_t)f->width * sizeof(uint16_t);
-    uint8_t *buf = malloc(RAW_ROWS * row_bytes);
+    uint8_t *buf = f->vm ? heap_caps_malloc(RAW_ROWS * row_bytes, VM_CAPS) : malloc(RAW_ROWS * row_bytes);
     if (!buf) return "out of memory";
     const char *err = NULL;
     int y = TOP_ROW(f);
@@ -339,7 +350,7 @@ static UINT jpeg_out(JDEC *jd, void *bitmap, JRECT *rect) {
 }
 
 static const char *draw_jpeg(fetch_t *f, int *out_w, int *out_h, int *out_scale) {
-    void *pool = malloc(JPEG_POOL_BYTES);
+    void *pool = f->vm ? heap_caps_malloc(JPEG_POOL_BYTES, VM_CAPS) : malloc(JPEG_POOL_BYTES);
     if (!pool) return "out of memory";
     const char *err = NULL;
     // The ROM decoder doesn't clear this, and a JPEG with no SOF0 would
@@ -546,7 +557,7 @@ static const char *draw_jpeg(fetch_t *f, int *out_w, int *out_h, int *out_scale)
         const jpeg_decode_memory_alloc_cfg_t mem = { .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER };
         size_t px_cap = 0;
         px = jpeg_alloc_decoder_mem((size_t)stride * rows * (grey ? 1 : 2), &mem, &px_cap);
-        band = malloc((size_t)*out_w * JPEG_BAND_ROWS * sizeof(uint16_t));
+        band = f->vm ? heap_caps_malloc((size_t)*out_w * JPEG_BAND_ROWS * sizeof(uint16_t), VM_CAPS) : malloc((size_t)*out_w * JPEG_BAND_ROWS * sizeof(uint16_t));
         esp_err_t e = px && band ? jpeg_new_decoder_engine(&eng, &dec) : ESP_ERR_NO_MEM;
         if (e != ESP_OK) {
             f->low_memory = e == ESP_ERR_NO_MEM;
@@ -844,6 +855,11 @@ static bool http_open(fetch_t *f, image_fetch_result_t *result, char *msg, size_
 }
 #endif  // IMAGE_FETCH_HTTP
 
+static void image_task_reap(void *task, uint32_t unused) {
+    (void)unused;
+    vTaskDeleteWithCaps((TaskHandle_t)task);
+}
+
 static void fetch_task(void *arg) {
     fetch_t *f = arg;
     int64_t start = esp_timer_get_time();
@@ -973,14 +989,24 @@ static void fetch_task(void *arg) {
 #endif
     f->done(&result, f->user);
     free(f->url);
+    bool stack_psram = f->stack_psram;
     free(f);
     atomic_store(&s_busy, false);
+    if (stack_psram) {
+        /* Plain vTaskDelete leaks a WithCaps stack/TCB; self-delete WithCaps
+         * allocates a cleanup task. Hand reaping to the timer service, as
+         * helper_task.h does, then park. */
+        while (xTimerPendFunctionCall(image_task_reap, xTaskGetCurrentTaskHandle(), 0,
+                                      portMAX_DELAY) != pdPASS) {
+        }
+        vTaskSuspend(NULL);
+    }
     vTaskDelete(NULL);
 }
 
 // GET /fs/raw/ and the path, without its leading slashes, percent-encoded
 // but for its slashes. NULL if out of memory.
-static char *vm_request_path(const char *path) { return vm_file_request_path(path); }
+static char *vm_request_path(const char *path) { return vm_file_request_path_caps(path, VM_CAPS); }
 
 // Allocate the largest safe range once. Future allocations must leave Noise's
 // TX margin: the task stack, either decoder or raw rows, and the queued GET.
@@ -996,7 +1022,21 @@ static bool vm_allocate_body(fetch_t *f, size_t stack, int width, const char **w
     // The session's send reserve only when its sends need one: a Wi-Fi (TLS) session sends from internal DMA RAM;
     // the device session over BLE doesn't, and with it kept the reserve alone left no image room on a BLE gadget.
     size_t reserve = noise_ctrl_tx_needs_dma_reserve() ? NOISE_TX_DMA_RESERVE_BYTES : 0;
+#if CONFIG_SPIRAM
+    /* StackChan wake/speech leaves internal RAM tight while PSRAM is ample:
+     * range body and decoder/raw buffer live in PSRAM, and the task stack too
+     * where VM_STACK_IN_PSRAM. Counting those pieces here caused intermittent
+     * draw_file refusals after speech, though the image itself streamed. */
+    (void)draw_bytes;
+#if VM_STACK_IN_PSRAM
+    (void)stack;
+    size_t keep = reserve + request_bytes + FETCH_RESERVE_BYTES;
+#else
+    size_t keep = reserve + stack + request_bytes + FETCH_RESERVE_BYTES;
+#endif
+#else
     size_t keep = reserve + stack + draw_bytes + request_bytes + FETCH_RESERVE_BYTES;
+#endif
     size_t available = internal_free();
     size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_DMA);
     if (available > dma_free) available = dma_free;
@@ -1019,11 +1059,24 @@ static bool vm_allocate_body(fetch_t *f, size_t stack, int width, const char **w
 
     // Recheck after the actual allocations, including their heap overhead.
     // A concurrent allocation may also have consumed the sampled headroom.
+#if VM_STACK_IN_PSRAM
+    size_t block_need = request_bytes;
+#elif CONFIG_SPIRAM
+    size_t block_need = stack > request_bytes ? stack : request_bytes;
+#else
     size_t block_need = stack > draw_bytes ? stack : draw_bytes;
     if (block_need < request_bytes) block_need = request_bytes;
-    return internal_free() >= keep
+#endif
+    bool ok = internal_free() >= keep
         && heap_caps_get_free_size(MALLOC_CAP_DMA) >= keep
         && heap_caps_get_largest_free_block(BYTE_CAPS) >= block_need;
+    if (!ok) {
+        free(f->body);
+        f->body = NULL;
+        f->chunk = 0;
+        *why = "not enough internal RAM to start the download";
+    }
+    return ok;
 }
 
 static bool start(const char *target, bool vm, int row, int gray_levels,
@@ -1080,11 +1133,21 @@ static bool start(const char *target, bool vm, int row, int gray_levels,
         return false;
     }
 
-    fetch_t *f = calloc(1, sizeof(*f));
+    fetch_t *f = vm ? heap_caps_calloc(1, sizeof(*f), VM_CAPS) : calloc(1, sizeof(*f));
     if (f) f->url = vm ? vm_request_path(target) : strdup(target);
     bool allocated = f && f->url;
     const char *why = "failed to allocate";
-    if (allocated && vm) allocated = vm_allocate_body(f, stack, width, &why);
+    if (allocated && vm) {
+        allocated = vm_allocate_body(f, stack, width, &why);
+        if (!allocated && strcmp(why, "not enough internal RAM to start the download") == 0) {
+            /* Speech/wake buffers are transient: give them one short chance
+             * to drain, with heap diagnostics either side, then retry once. */
+            log_memory("image download refused, retrying once");
+            vTaskDelay(pdMS_TO_TICKS(300));
+            allocated = vm_allocate_body(f, stack, width, &why);
+            log_memory(allocated ? "image download retry admitted" : "image download retry refused");
+        }
+    }
     if (!allocated) {
         if (f) {
             free(f->body);
@@ -1103,7 +1166,11 @@ static bool start(const char *target, bool vm, int row, int gray_levels,
     f->user = user;
     f->width = width;
     f->height = height;
-    if (xTaskCreate(fetch_task, "image", stack, f, 4, NULL) != pdPASS) {
+    f->stack_psram = vm && VM_STACK_IN_PSRAM;
+    BaseType_t created = f->stack_psram
+        ? xTaskCreateWithCaps(fetch_task, "image", stack, f, 4, NULL, VM_CAPS)
+        : xTaskCreate(fetch_task, "image", stack, f, 4, NULL);
+    if (created != pdPASS) {
         free(f->body);
         free(f->url);
         free(f);
