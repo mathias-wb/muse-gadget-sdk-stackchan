@@ -245,6 +245,44 @@ static void celebration(void) {
     assert(!sc_celebration_shows(false, false, true));   /* unread gauge */
 }
 
+/* The top touch panel: a short tap in one zone (or drifting to its
+ * neighbour) counts once, on release; one stray sample, a long pet and a
+ * swipe across all three zones do not. OUTPUT1: two bits a zone. */
+static void top_touch(void) {
+    sc_top_touch_t t;
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x00, 0));
+    assert(!sc_top_touch_tap(&t, 0x04, 0));          /* middle zone, strength 1 */
+    assert(!sc_top_touch_tap(&t, 0x08, 40 * MS));    /* middle, strength 2 */
+    assert(sc_top_touch_tap(&t, 0x00, 120 * MS));    /* released: a tap */
+    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS));   /* once only */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x02, 0));
+    assert(!sc_top_touch_tap(&t, 0x00, 40 * MS));    /* one sample: noise, not a tap */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x04, 0));          /* weak burst, strength 1 */
+    assert(!sc_top_touch_tap(&t, 0x04, 80 * MS));
+    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS));   /* untouched noise: no tap */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x20, 0));          /* right zone, strength 2 */
+    assert(!sc_top_touch_tap(&t, 0x20, 400 * MS));
+    assert(!sc_top_touch_tap(&t, 0x00, 900 * MS));   /* a long pet */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x02, 0));          /* left, strength 2 */
+    assert(!sc_top_touch_tap(&t, 0x08, 80 * MS));    /* middle */
+    assert(!sc_top_touch_tap(&t, 0x20, 160 * MS));   /* right: a swipe */
+    assert(!sc_top_touch_tap(&t, 0x00, 240 * MS));
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x08, 0));
+    assert(!sc_top_touch_tap(&t, 0x21, 80 * MS));    /* strongest zone wins: right */
+    assert(sc_top_touch_tap(&t, 0x00, 160 * MS));    /* neighbour drift still taps */
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "queue")) queue_and_start_times();
@@ -255,6 +293,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "fuzz")) anything_stays_inside();
     else if (!strcmp(argv[1], "light")) light();
     else if (!strcmp(argv[1], "celebration")) celebration();
+    else if (!strcmp(argv[1], "top_touch")) top_touch();
     else return 2;
     return 0;
 }
@@ -303,6 +342,9 @@ class StackChanMovesTest(unittest.TestCase):
 
     def test_celebration_dance_and_rainbow(self):
         self.run_case("celebration")
+
+    def test_top_touch_tap(self):
+        self.run_case("top_touch")
 
 
 if __name__ == "__main__":

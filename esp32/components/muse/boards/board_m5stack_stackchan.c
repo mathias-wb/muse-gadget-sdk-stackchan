@@ -24,6 +24,10 @@
  *   GPIO 6 TX, GPIO 7 RX), with safe pitch limits and runtime stall protection.
  * - 12x WS2812C RGB LEDs (two rows of 6) driven by the base PY32L020 MCU at I2C address 0x6F, powered from the
  *   CoreS3's 5 V bus (body_power_on()).
+ * - Three-zone Si12T touch panel on top of the head at I2C address 0x68
+ *   (M5Stack's firmware/main/hal/hal_head_touch.cpp and drivers/Si12T):
+ *   polled locally by the motion task, a short tap clears an explicit
+ *   notification colour. No touch data leaves the device.
  * The pitch stall protection (pitch_check_stall()) is adapted from M5Stack's
  * firmware/main/hal/hal_servo.cpp at 28b9f0c8; its MIT notice is retained in
  * devices/licenses/StackChan.txt.
@@ -134,6 +138,16 @@
 #define PY32_BOOT_TIMEOUT_MS   1200
 #define PY32_BOOT_RETRY_MS     150
 
+/* Si12T three-zone head touch (M5Stack's Si12T driver): OUTPUT1 holds a
+ * two-bit strength per zone. Sensitivity low level 3 is M5Stack's choice. */
+#define SI12T_I2C_ADDR         0x68
+#define SI12T_REG_SENS_FIRST   0x02   /* five sensitivity registers, 0x02..0x06 */
+#define SI12T_SENS_LOW_3       0x33
+#define SI12T_REG_CTRL1        0x08
+#define SI12T_REG_CTRL2        0x09
+#define SI12T_REG_ENABLE_FIRST 0x0A   /* ref/hold/cal registers, 0x0A..0x0F, zero enables */
+#define SI12T_REG_OUTPUT1      0x10
+
 #define MOTION_STOP_WAIT_MS    500   /* power_off's wait for the motion task: its start-up centring and a loop */
 /* Low-battery shutdown by the AXP2101's gauge: strictly below this, on
  * battery, for MUSE_BATTERY_SHUTDOWN_READINGS good readings in a row. */
@@ -154,6 +168,7 @@ static esp_codec_dev_handle_t s_spk, s_mic;
 static bool s_pmu = false;
 static bool s_servos_ready = false;
 static i2c_master_dev_handle_t s_py32_dev = NULL;
+static i2c_master_dev_handle_t s_si12t_dev = NULL;   /* head touch; motion task polls it */
 static TaskHandle_t s_motion_task = NULL;
 /* A power-off asks the motion task to stop with one word, s_motion_req: 0
  * for none, else that request's own generation (s_motion_gen, never 0). The
@@ -829,6 +844,89 @@ static void py32_init(i2c_master_bus_handle_t bus)
     (void)stackchan_set_leds_rgb(0, 0, 0);
 
     ESP_LOGI(TAG, "PY32 base IO expander initialized (ver=0x%02X, servo power on, 12 LEDs ready)", version);
+}
+
+static esp_err_t si12t_write_reg8(uint8_t reg, uint8_t val)
+{
+    uint8_t buf[2] = { reg, val };
+    return i2c_master_transmit(s_si12t_dev, buf, sizeof(buf), 50);
+}
+
+/* The head touch panel, set up as M5Stack's firmware does (enable every
+ * channel, reset, auto mode, low sensitivity level 3). Only with the base
+ * answering (s_py32_dev): 0x68 on a bare CoreS3 could be something else on
+ * a Grove port, and this must never reprogram a stranger. Any failure
+ * leaves the panel off and the rest of the robot untouched. */
+static void si12t_init(i2c_master_bus_handle_t bus)
+{
+    if (!s_py32_dev) {
+        return;
+    }
+    const i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = SI12T_I2C_ADDR,
+        .scl_speed_hz = 100000,
+    };
+    if (i2c_master_bus_add_device(bus, &dev_cfg, &s_si12t_dev) != ESP_OK) {
+        ESP_LOGW(TAG, "Si12T head touch add device failed");
+        s_si12t_dev = NULL;
+        return;
+    }
+    esp_err_t err = ESP_OK;
+    for (uint8_t reg = SI12T_REG_ENABLE_FIRST; reg < SI12T_REG_ENABLE_FIRST + 6 && err == ESP_OK; reg++) {
+        err = si12t_write_reg8(reg, 0x00);
+    }
+    if (err == ESP_OK) err = si12t_write_reg8(SI12T_REG_CTRL2, 0x0F);   /* software reset */
+    if (err == ESP_OK) err = si12t_write_reg8(SI12T_REG_CTRL2, 0x07);   /* sleep mode on, as M5Stack leaves it */
+    if (err == ESP_OK) err = si12t_write_reg8(SI12T_REG_CTRL1, 0x22);   /* auto mode */
+    for (uint8_t reg = SI12T_REG_SENS_FIRST; reg < SI12T_REG_SENS_FIRST + 5 && err == ESP_OK; reg++) {
+        err = si12t_write_reg8(reg, SI12T_SENS_LOW_3);
+    }
+    uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
+    if (err == ESP_OK) {
+        err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 50);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Si12T head touch setup failed (%s): top taps are off this boot", esp_err_to_name(err));
+        i2c_master_bus_rm_device(s_si12t_dev);
+        s_si12t_dev = NULL;
+        return;
+    }
+    ESP_LOGI(TAG, "Si12T head touch ready (three zones, tap clears the notification colour)");
+}
+
+/* One poll of the head touch panel (motion task, so the LEDs keep one
+ * writer). A tap clears Muse's explicit colour, the yellow notification
+ * or the green build-ready light, and nothing else: no head move, no
+ * sound, so it is safe in quiet hours too. A failed read is no sample,
+ * never a release, so a bus hiccup cannot invent a tap. */
+static void top_touch_poll(int64_t now)
+{
+    static sc_top_touch_t touch;
+    static bool failed_logged;
+    if (!s_si12t_dev) {
+        return;
+    }
+    uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
+    esp_err_t err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 20);
+    if (err != ESP_OK) {
+        if (!failed_logged) {
+            ESP_LOGW(TAG, "Si12T head touch read failed (%s)", esp_err_to_name(err));
+            failed_logged = true;
+        }
+        return;
+    }
+    failed_logged = false;
+    if (!sc_top_touch_tap(&touch, output, now)) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_muse_lock);
+    bool was_on = s_muse_light.on;
+    if (was_on) {
+        sc_light_cancel(&s_muse_light);
+    }
+    taskEXIT_CRITICAL(&s_muse_lock);
+    ESP_LOGI(TAG, "top touch tap: %s", was_on ? "notification colour cleared" : "no notification colour was on");
 }
 
 /* One colour per LED: the PY32's LED RAM holds an RGB565 word per LED, so
@@ -1557,6 +1655,10 @@ static void stackchan_motion_task(void *arg)
             prev_mode = mode;
         }
 
+        /* A tap on top clears the notification colour before this loop
+         * draws it again. */
+        top_touch_poll(now);
+
         /* Muse's colour, while it's on, takes the LEDs from the patterns below; its end gives them back (idle's
          * dark). */
         sc_light_step_t light = muse_light(now, mode != MUSE_MODE_IDLE);
@@ -2041,6 +2143,7 @@ static esp_err_t init(void)
     body_power_t body = body_power_on();
     if (body != BODY_POWER_UNKNOWN) {
         py32_init(bsp_i2c_get_handle());
+        si12t_init(bsp_i2c_get_handle());   /* no-op without the base */
         if (body == BODY_POWER_ON && !s_py32_dev && !body_power_off()) {
             ESP_LOGE(TAG, "no body answered, and the 5 V bus's switch-off wasn't confirmed");
             body = BODY_POWER_UNKNOWN;

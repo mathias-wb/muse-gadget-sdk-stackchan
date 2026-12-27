@@ -416,3 +416,40 @@ bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread)
      * LEDs dark for safety. */
     return !quiet_hours && !low_battery && !unread;
 }
+
+bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us)
+{
+    int zone = -1, strength = 0;
+    for (int i = 0; i < 3; i++) {
+        int s = (output1 >> (i * 2)) & 0x03;
+        if (s > strength) {
+            strength = s;
+            zone = i;
+        }
+    }
+    if (strength == 0) {
+        if (!t->down) {
+            return false;
+        }
+        bool tap = t->samples >= 2 && t->peak >= 2 &&
+                   now_us - t->down_since_us <= 700000 &&
+                   t->max_zone - t->min_zone <= 1;
+        t->down = false;
+        t->samples = 0;
+        t->peak = 0;
+        return tap;
+    }
+    if (!t->down) {
+        t->down = true;
+        t->samples = 1;
+        t->peak = strength;
+        t->min_zone = t->max_zone = zone;
+        t->down_since_us = now_us;
+    } else {
+        if (t->samples < 1000000) t->samples++;
+        if (strength > t->peak) t->peak = strength;
+        if (zone < t->min_zone) t->min_zone = zone;
+        if (zone > t->max_zone) t->max_zone = zone;
+    }
+    return false;
+}

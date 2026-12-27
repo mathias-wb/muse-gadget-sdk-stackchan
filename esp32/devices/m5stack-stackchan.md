@@ -37,6 +37,12 @@ This port brings Muse's conversational AI presence into a physical robot with ex
 | **Battery** | 550 mAh 3.7V Lithium Battery (integrated inside the robot base) |
 | **Servos** | 2x Feetech SCS0009 Serial Bus Servos (UART1 @ 1 Mbps, GPIO 6 TX / GPIO 7 RX) |
 | **RGB Lighting** | 12x WS2812C RGB LEDs (controlled via PY32L020 base coprocessor at I2C `0x6F`) |
+| **Head touch** | Three-zone Si12T capacitive panel on top (I2C `0x68`); a short tap clears the notification colour |
+| **Camera** | GC0308 0.3 MP (I2C `0x21`); present, not used yet, explicit capture only when it comes |
+| **Proximity / light** | LTR-553ALS-WA (I2C `0x23`); present, not used yet |
+| **IMU** | BMI270 accelerometer/gyroscope (I2C `0x69`) + BMM150 magnetometer behind it; present, not used yet |
+| **Storage / expansion** | microSD slot (SPI, shares the LCD bus), three Grove ports (A I2C, B GPIO, C UART); present, not used yet |
+| **Base extras** | Infrared transmitter/receiver (GPIO 5 / GPIO 10), ST25R3916 NFC (I2C `0x50`); present, not used yet |
 
 ---
 
@@ -215,6 +221,25 @@ be confirmed. While it listens the head holds still where it is, from the talk p
 before the screen shows listening) to its end, and on builds with calls while a call's microphone is open: head
 commands are refused, a move under way or queued ends, and the head's own patterns wait too; the lights still
 work.
+
+### 5a. Top touch: tap to clear the notification
+
+The three-zone Si12T capacitive panel on top of the head is polled locally
+by the motion task every 40 ms (I2C `0x68`, low sensitivity as M5Stack's
+firmware sets it; only when the base answers, so a bare CoreS3 never
+reprograms a Grove stranger at that address). A short firm tap, contact
+seen in at least two polls, reaching strength 2 (weak strength-1 bursts
+happen untouched and do not count), and released within 700 ms without
+travelling across
+all three zones, clears Muse's explicit LED colour: the yellow Feed
+notification, the green build-ready light, or any manual colour. A long
+pet and a full swipe do not clear it. The tap moves nothing and makes no
+sound, so it works in quiet hours, and no touch data leaves the device.
+The Feed check may light the yellow again at its next run while its
+acknowledgement is still pending on the VM; telling Muse about the tap is
+a later step. The camera, proximity/light sensor, IMU, microSD, Grove
+ports, infrared and NFC are present but unused so far, in that rough
+order of safety; the camera will be explicit-capture only.
 
 ### 6. Streaming spoken replies (`media.stream_file`)
 

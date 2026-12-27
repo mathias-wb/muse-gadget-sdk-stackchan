@@ -148,6 +148,26 @@ void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level
  * (LEDs dark for safety) suppress it. */
 bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread);
 
+/*
+ * The three-zone Si12T touch panel on top of the head. Its OUTPUT1 register
+ * carries a two-bit strength (0 none to 3 high) for each zone. A tap is a
+ * contact seen in at least two polls, reaching strength 2 (weak strength-1
+ * bursts happen untouched and must not clear a notification), released
+ * within 700 ms, without travelling across all three zones: a long pet or
+ * a full swipe is not a tap.
+ * The board polls it and uses a tap to clear an explicit notification colour.
+ */
+typedef struct {
+    bool down;
+    int samples;
+    int peak;
+    int min_zone, max_zone;
+    int64_t down_since_us;
+} sc_top_touch_t;
+
+/* Feed one OUTPUT1 sample. True once, on the release that completes a tap. */
+bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us);
+
 #ifdef __cplusplus
 }
 #endif

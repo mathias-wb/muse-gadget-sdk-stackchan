@@ -237,6 +237,17 @@ static esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t 
     return ESP_OK;
 }
 
+/* The Si12T head touch OUTPUT1 the motion task polls (two bits a zone). */
+static uint8_t g_top_touch;
+static bool g_top_touch_fail;
+static esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t dev, const uint8_t *w, size_t wl,
+                                             uint8_t *r, size_t rl, int timeout) {
+    (void)dev; (void)w; (void)wl; (void)timeout;
+    if (g_top_touch_fail) return ESP_FAIL;
+    if (rl) r[0] = g_top_touch;
+    return ESP_OK;
+}
+
 /* Scheduling: the motion task and the test take turns, one loop at a time.
  * g_hung: no motion task thread (a case playing its part): a wait only moves
  * the fake clock (by g_jump_us once, if set), and a park runs g_on_park. */
@@ -2213,6 +2224,48 @@ static void wake_afterglow_idle_black(void) {
     ack_scenario_reset();
 }
 
+/* A short tap on top clears the explicit notification colour; a long pet
+ * and a failed read do not. */
+static void top_touch_clears(void) {
+    g_fake = true;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(2);
+    s_si12t_dev = (i2c_master_dev_handle_t)(uintptr_t)1;
+    const char *why = NULL;
+    assert(stackchan_lights(255, 180, 0, 60000, &why) == ESP_OK);
+    loops(2);
+    assert(last_led(0) > 0);
+    /* A long pet: held past the tap window, the colour stays. */
+    g_top_touch = 0x08;
+    loops(25);
+    g_top_touch = 0x00;
+    loops(2);
+    assert(last_led(0) > 0);
+    /* A failed read mid-contact is no release: no tap is invented. */
+    g_top_touch = 0x08;
+    loops(2);
+    g_top_touch_fail = true;
+    loops(2);
+    g_top_touch_fail = false;
+    g_top_touch = 0x00;
+    loops(2);
+    /* That release completed a real tap (the contact was seen, then let
+     * go), so the colour is gone now. Light it again and tap cleanly. */
+    assert(last_led(0) == 0);
+    assert(stackchan_lights(255, 180, 0, 60000, &why) == ESP_OK);
+    loops(2);
+    assert(last_led(0) > 0);
+    g_top_touch = 0x08;
+    loops(3);
+    g_top_touch = 0x00;
+    int at = g_nwrites;
+    loops(2);
+    assert(count(at, LED) >= 1 && last_led(at) == 0);
+    loops(5);
+    assert(last_led(at) == 0);   /* stays cleared */
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "limits")) writer_limits();
@@ -2269,6 +2322,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "wake_variants")) wake_ack_variants();
     else if (!strcmp(argv[1], "wake_afterglow_idle_black")) wake_afterglow_idle_black();
     else if (!strcmp(argv[1], "celebration")) celebration_rainbow();
+    else if (!strcmp(argv[1], "top_touch")) top_touch_clears();
     else return 2;
     return 0;
 }
@@ -2293,7 +2347,7 @@ class StackChanMotionTest(unittest.TestCase):
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move", "muse_light_level",
-                 "stackchan_lights", "stackchan_motion_task",
+                 "stackchan_lights", "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
                  "power_off", "power_off_low_battery")
         # What the board takes from a shared header: the low-battery cut's hysteresis.
@@ -2454,6 +2508,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_celebration_dances_with_a_rainbow_and_restores_idle_dark(self):
         self.run_case("celebration")
+
+    def test_a_top_tap_clears_the_notification_colour(self):
+        self.run_case("top_touch")
 
     def test_the_screen_going_dark_during_a_moves_stall_read_writes_no_goal(self):
         self.run_case("muse_dark_stall")
