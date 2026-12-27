@@ -309,6 +309,8 @@ static void animations(void) {
             assert(a->step_count == 0 && !a->return_to_default);
             assert(a->entry_ms > 0 && a->pose_hold_ms >= a->entry_ms);
             assert(a->pose_hold_ms < a->duration_ms);
+            assert(a->live_rgb || a->live_frame);
+            assert(a->led_rgb || a->led_frame);
         } else {
             assert(a->steps && a->step_count >= 1 && a->step_count <= 4);
             assert(!a->return_to_default || a->step_count < 4);
@@ -326,7 +328,9 @@ static void animations(void) {
     assert(animation("ack")->duration_ms == 2400);
     assert(animation("listening")->duration_ms == 2400);
     assert(animation("thinking")->duration_ms == 4500);
-    assert(animation("speaking")->duration_ms == 2400);
+    assert(animation("speaking")->duration_ms == 3000);
+    assert(animation("speaking")->entry_ms == 1200);   /* gentle entry */
+    assert(animation("speaking")->pose_hold_ms == 2200);
     assert(sc_animation_descriptor_rgb(animation("greet"), 600, rgb));
     assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
     assert(sc_animation_descriptor_rgb(animation("nod"), 700, rgb));
@@ -344,8 +348,15 @@ static void animations(void) {
     assert(sc_animation_descriptor_rgb(animation("listening"), 900, rgb));
     assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* blue swell */
     assert(animation("listening")->live_rgb);     /* push-to-talk lights only */
-    assert(sc_animation_descriptor_rgb(animation("thinking"), 1500, rgb));
-    assert(rgb[0] == 70 && rgb[1] == 15 && rgb[2] == 75);   /* purple peak */
+    assert(!sc_animation_descriptor_rgb(animation("thinking"), 400, rgb));
+    assert(!animation("thinking")->live_rgb && animation("thinking")->live_frame);
+    uint8_t frame[SC_ANIMATION_LED_COUNT][3];
+    assert(sc_animation_descriptor_frame(animation("thinking"), 400, frame));
+    assert(frame[0][0] == 147 && frame[0][1] == 51 && frame[0][2] == 234);
+    assert(frame[6][0] == 26 && frame[6][1] == 9 && frame[6][2] == 42);
+    uint8_t live_frame[SC_ANIMATION_LED_COUNT][3];
+    animation("thinking")->live_frame(400, live_frame);
+    assert(!memcmp(frame, live_frame, sizeof(frame)));   /* #9333EA chase */
     assert(sc_animation_descriptor_rgb(animation("speaking"), 450, rgb));
     assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* Purrito orange peak */
     assert(!sc_animation_descriptor_rgb(animation("celebration"), 100, rgb));
@@ -372,7 +383,7 @@ static void animations(void) {
 
     /* The live LED timelines are the Developer timelines, apart
      * from the preview's fade-out at the very end. */
-    const char *live_ids[] = { "curious", "listening", "thinking", "speaking" };
+    const char *live_ids[] = { "curious", "listening", "speaking" };
     for (unsigned i = 0; i < sizeof(live_ids) / sizeof(live_ids[0]); i++) {
         const sc_animation_descriptor_t *a = animation(live_ids[i]);
         for (int elapsed = 0; elapsed <= 1800 && elapsed <= a->duration_ms - 250;

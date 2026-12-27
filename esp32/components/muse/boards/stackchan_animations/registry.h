@@ -51,6 +51,10 @@ extern "C" {
 #define SC_PURRITO_ORANGE_R 255   /* #FF7A1A */
 #define SC_PURRITO_ORANGE_G 122
 #define SC_PURRITO_ORANGE_B 26
+#define SC_THINKING_PURPLE_R 147  /* #9333EA, as in the project space */
+#define SC_THINKING_PURPLE_G 51
+#define SC_THINKING_PURPLE_B 234
+#define SC_ANIMATION_LED_COUNT 12
 #define SC_ANIMATION_SHAKE_REST_PERCENT 30
 
 /* Thinking's sky-searching pose: entry up and to Stack-Chan's left,
@@ -64,9 +68,13 @@ extern "C" {
 #define SC_THINKING_LEG_MS         1600
 #define SC_THINKING_PERIOD_MS      (2 * SC_THINKING_LEG_MS)
 
-/* Speaking's canonical pose: centred and slightly raised. */
+/* Speaking's canonical pose: centred and slightly raised. Its entry
+ * is deliberately slower than the other state entries: arriving from
+ * Thinking's wide arc in 600 ms read as a snap, so it eases over
+ * 1.2 s in both the Developer preview and the live reply. */
 #define SC_SPEAKING_YAW_DEG    0
 #define SC_SPEAKING_PITCH_DEG  3
+#define SC_SPEAKING_ENTRY_MS   1200
 
 typedef enum {
     SC_ANIMATION_STEP_LOOK,
@@ -100,6 +108,17 @@ typedef bool (*sc_animation_led_fn)(int64_t elapsed_ms, int duration_ms,
 typedef void (*sc_animation_live_rgb_fn)(int64_t elapsed_ms, int level_percent,
                                          uint8_t rgb[3]);
 
+/* A per-LED preview timeline, for an animation whose light travels
+ * round the ring instead of showing one uniform colour. False when
+ * elapsed_ms is outside the animation. */
+typedef bool (*sc_animation_led_frame_fn)(
+    int64_t elapsed_ms, int duration_ms,
+    uint8_t rgb[SC_ANIMATION_LED_COUNT][3]);
+
+/* The same per-LED timeline live, with no preview fade-out. */
+typedef void (*sc_animation_live_frame_fn)(
+    int64_t elapsed_ms, uint8_t rgb[SC_ANIMATION_LED_COUNT][3]);
+
 /* The canonical pose timeline, in degrees from centre. For a
  * pose-driven animation the board blends from the starting pose to
  * this timeline over entry_ms; the timeline itself then holds or
@@ -119,7 +138,9 @@ typedef struct {
     int entry_ms;                /* pose-driven: blend-in time */
     int pose_hold_ms;            /* pose-driven: return starts here */
     sc_animation_led_fn led_rgb;
+    sc_animation_led_frame_fn led_frame; /* per-LED preview, if any */
     sc_animation_live_rgb_fn live_rgb;   /* NULL when not a live state */
+    sc_animation_live_frame_fn live_frame; /* per-LED live timeline */
     sc_animation_pose_fn live_pose;      /* NULL when the pose is fixed */
 } sc_animation_descriptor_t;
 
@@ -131,6 +152,11 @@ int sc_animation_registry_visible_count(void);
 /* The descriptor's preview LED colour elapsed_ms in. */
 bool sc_animation_descriptor_rgb(const sc_animation_descriptor_t *animation,
                                  int64_t elapsed_ms, uint8_t rgb[3]);
+
+/* The descriptor's preview LED frame elapsed_ms in. */
+bool sc_animation_descriptor_frame(
+    const sc_animation_descriptor_t *animation, int64_t elapsed_ms,
+    uint8_t rgb[SC_ANIMATION_LED_COUNT][3]);
 
 static inline int sc_animation_scale(int value, int percent)
 {

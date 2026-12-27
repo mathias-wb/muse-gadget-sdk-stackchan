@@ -17,8 +17,9 @@ be unique slugs, and name and detail are required.
 A queued animation has at most four steps, fewer with
 `return_to_default`, and `duration_ms` must cover the steps.
 
-A pose-driven animation has no steps. It declares `live_pose`,
-`live_rgb`, `entry_ms` and `pose_hold_ms`. The Developer preview and
+A pose-driven animation has no steps. It declares `live_pose`, a
+uniform `live_rgb` or a per-LED `live_frame`, `entry_ms` and
+`pose_hold_ms`. The Developer preview and
 the live state render the same pose and LED timelines: the preview
 blends in over `entry_ms`, holds or repeats the timeline until
 `pose_hold_ms`, then blends back to the default pose by
@@ -51,14 +52,20 @@ begins after a Developer preview replaces that preview; a preview
 tapped during a state owns the presentation until it ends, then the
 state resumes.
 
-Push-to-talk pulses the Listening lights only, with no generic
-listening motion. A wake's curious or ack owns instead and finishes
-its travel through capture. Thinking arcs up-left to up-right and
-back, searching the sky. Speaking pulses Purrito orange.
+A push-to-talk turn is lights only from the press through Thinking
+and Speaking: the Listening, Thinking and Speaking colours show in
+turn, and no servo goals or torque changes are written. A wake's
+curious or ack owns instead and finishes its travel through capture,
+then Thinking and Speaking move normally. Thinking arcs up-left to
+up-right and back, searching the sky, with the #9333EA purple chase
+travelling round the twelve LEDs. Speaking enters its pose gently
+over 1.2 s and pulses Purrito orange.
 
 Quiet hours refuse Developer animations and head moves. Normal
 states write no servo goals and change no torque state there, apart
 from one present-pose hold when quiet starts mid-travel so the head
 does not carry on to its last goal. LEDs are capped to the dimmest
-visible step, Hey Muse gets a very dim steady cyan, and
-push-to-talk gets the very dim Listening pulse.
+visible step, keeping each animation's own colours: the curious
+wave or ack pulse in listening blue, the Thinking purple chase, the
+Speaking Purrito orange pulse and the push-to-talk Listening pulse,
+all dimmed, with no servo movement.

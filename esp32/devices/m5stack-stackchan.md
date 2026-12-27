@@ -51,16 +51,16 @@ This port brings Muse's conversational AI presence into a physical robot with ex
 ### 1. Expressive Head Movements & Stall Protection
 The pan/tilt servos dynamically reflect Muse's conversational state while staying within M5Stack's recommended safe range (`5°–85°` vertical; `Yaw 460`, `Pitch 690`, pitch clamped to `[636, 880]`):
 - **Idle (`MUSE_MODE_IDLE`):** Centers smoothly (`Yaw 460`, `Pitch 690`), settling into a natural neutral stance.
-- **Listening (`MUSE_MODE_LISTENING`):** Push-to-talk sends no servo goals at all: the head stays where it was, with only the Listening blue light pulse. That helps a held `PWR` press or on-screen hold stay under the finger: both are on the CoreS3, which is the head. A wake's curious or ack instead finishes its exact Developer travel and holds through capture.
-- **Thinking (`MUSE_MODE_THINKING`):** Enters up and to Stack-Chan's left, then arcs up-right and back repeatedly, searching the sky, exactly as the Developer Thinking preview shows.
-- **Speaking (`MUSE_MODE_SPEAKING`):** The Developer Speaking pose and Purrito orange pulse, for native and streamed replies alike.
+- **Listening (`MUSE_MODE_LISTENING`):** A push-to-talk turn sends no servo goals at all, through Thinking and Speaking as well as capture: the head stays where it was, with only each state's lights. That helps a held `PWR` press or on-screen hold stay under the finger: both are on the CoreS3, which is the head. A wake's curious or ack instead finishes its exact Developer travel and holds through capture, then Thinking and Speaking move normally.
+- **Thinking (`MUSE_MODE_THINKING`):** Enters up and to Stack-Chan's left, then arcs up-right and back repeatedly, searching the sky, exactly as the Developer Thinking preview shows (lights only in a push-to-talk turn).
+- **Speaking (`MUSE_MODE_SPEAKING`):** The Developer Speaking pose, entered gently over 1.2 s, and Purrito orange pulse, for native and streamed replies alike (lights only in a push-to-talk turn).
 - **Pitch Stall Protection:** Polls SCS0009 feedback (position, load, and current) during pitch motion and dynamically tightens runtime limits if a mechanical stall is detected inside the fixed window; a stall that contradicts the limit on the other side sends that one back to the fixed window, so the two never cross. Every goal is clamped to that window (pitch 636–880, yaw 200–720) where it is sent.
 
 ### 2. Auto-Torque Battery Conservation
 Feetech bus servos consume ~300–500 mA when holding PID position. To ensure long battery runtime and prevent servo heating:
 - When the robot enters `MUSE_MODE_IDLE`, servos settle in center for ~1.4 seconds before **automatically releasing holding torque** (`scs_set_torque(false)`).
 - Released servos stop drawing holding current (servo power stays on).
-- Active torque instantly re-engages the moment the user initiates listening, thinking, or speaking.
+- Active torque instantly re-engages the moment the user initiates listening, thinking, or speaking, except in quiet hours or a lights-only push-to-talk turn.
 - On low battery (≤ 20% or ≤ 3500 mV on battery power), servo torque is released and the LEDs turn off automatically. A reading with no percentage (the fuel gauge off, or its control not read) keeps the last percentage's verdict until a reading with one, or USB.
 - While the screen is asleep (or the robot is powering off), torque is released and the LEDs are off, and nothing is written to the servos or LEDs until it wakes (but a black that didn't go, written again until it goes).
 
@@ -84,7 +84,7 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
   off, and stay dark through a boot on a low battery or before the first battery reading.
 - **Idle:** Off to conserve battery (saves ~80 mA).
 - **Listening:** The blue Listening pulse for push-to-talk; curious wave or ack afterglow after a wake.
-- **Thinking:** Purple pulse in time with the sky-search arc.
+- **Thinking:** The #9333EA purple chase travelling round the twelve LEDs, in time with the sky-search arc.
 - **Speaking:** Purrito orange (#FF7A1A) pulse.
 
 ### 4. Dual-Mode Input
@@ -129,8 +129,10 @@ sounds are muted, LEDs are capped to the dimmest visible step, and
 the head stays still. Normal states write no servo goals and change
 no torque state in quiet hours, apart from one present-pose hold if
 quiet starts mid-travel so the head does not carry on to its last
-goal. A wake gets only the screen caption and a very dim steady
-cyan LED, and push-to-talk gets the very dim Listening pulse. **Speak in quiet
+goal. The screen caption still shows, and the LEDs show a very dim
+version of each animation's own colours: the curious wave or ack
+pulse in listening blue, the Thinking purple chase, the Speaking
+Purrito orange pulse and the push-to-talk Listening pulse. **Speak in quiet
 hours** is an explicit override for speech only; generic sounds and
 chirps stay muted, and dim/minimal output remains. **Settings > Sound > Voice replies** is independent and
 persisted: off means no spoken voice at any time, text only always,
@@ -161,25 +163,25 @@ afterglow does, so the two stay tellable apart once speech starts.
 The variant is drawn once per wake from a mixed random draw (never
 the RNG's low bits alone) and logged with running ack/curious
 counts. In quiet hours
-neither happens: only the caption and a very dim steady cyan LED
-acknowledge it, with no head movement; quiet starting mid-ack masks
-the afterglow, and mid-curious masks the wave, with that same very
-dim steady cyan. When quiet ends, the ack hold resumes without re-pulsing and curious re-enters from the current pose. If USB goes and the
+the variant still latches, so its own curious wave or ack pulse
+shows in listening blue at the dimmest step, with no head movement;
+quiet starting mid-ack or mid-curious dims the afterglow or wave
+the same way. When quiet ends, the ack hold resumes without re-pulsing and curious re-enters from the current pose. If USB goes and the
 battery gauge is unread mid-wake or mid-Listening, the LEDs go black
 and the head holds its pose with no servo goals; USB or a not-low
 reading returning resumes the 30% hold, never the pulse, or the
 curious wave. A wake armed
 while the gauge is unread is suppressed and writes black. If quiet
-hours or an unread gauge instead ends the afterglow once the wake is
-over, returning to idle or mid-fade, the LEDs go black at once, and
+hours instead dims the afterglow's fade once the wake is over, and
+an unread gauge ends it, returning to idle or mid-fade, the LEDs go black at once, and
 while unread the head holds its pose with no servo goals instead of
 recentring. An error
 ends the afterglow, so returning to idle stays dark with no fade.
 Once speech starts the mode becomes Listening
 (30% afterglow hold after an ack wake, the peaceful wave after a
-curious wake, otherwise the Listening blue pulse; very dim steady
-cyan for a quiet wake, the very dim Listening pulse for quiet
-push-to-talk, black on a low or unread battery). Speak the request
+curious wake, otherwise the Listening blue pulse; the same colours
+very dim for a quiet wake or quiet push-to-talk, black on a low or
+unread battery). Speak the request
 after the wake word; trailing silence submits it and Muse replies as
 for a voice note. This profile deliberately does not add
 `MUSE_CALLS=1`: a wake-started live call would stream the mic from the

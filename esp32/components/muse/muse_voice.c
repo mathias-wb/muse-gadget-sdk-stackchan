@@ -1013,6 +1013,7 @@ static bool got_event(muse_ptt_t type)
              * the button's, ended by the finger's release, and a synthetic
              * release (endpointing that raced the press) no longer counts. */
             s_press_synthetic = false;
+            muse_state_set_wake_turn(false);   /* the finger's turn now */
             atomic_store(&s_guard_wake_owned, false);   /* its upload no longer asks about listening */
         }
         if (ev.type == type && edge_counts(&ev, type)) {
@@ -1372,6 +1373,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     }
 #endif
     muse_state_set_own_turn(true);   /* a press's turn: the panel stays lit until done */
+    muse_state_set_wake_turn(seeded);   /* hands-free, not push-to-talk */
     muse_state_set_mode(MUSE_MODE_LISTENING);
     muse_state_set_progress(0);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -1904,6 +1906,7 @@ static toggle_t toggle_gate(bool barge_in)
     s_pre_fill = 0;
     muse_mic_ring_set(true);
     muse_state_set_own_turn(true);   /* a press's turn: the panel stays lit until done */
+    muse_state_set_wake_turn(false);
     set_mode(MUSE_MODE_LISTENING);
     muse_state_set_progress(0);
     muse_state_set_caption("%s", "");   /* no "Listening" text: the ring says it */
@@ -3115,6 +3118,7 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
      * start_mic is the phone's turn, but its capture wakes a dark panel:
      * the ring shows whenever the mic captures for the app. */
     muse_state_set_own_turn(!from_client && !in_call);
+    muse_state_set_wake_turn(false);   /* a press or a client, never seeded */
     if (from_client) {
         muse_input_wake("start_mic");
     }

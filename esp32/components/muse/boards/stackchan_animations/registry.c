@@ -192,25 +192,33 @@ static void listening_pose(int64_t elapsed_ms, float *yaw_deg, float *pitch_deg)
     *pitch_deg = 0.0f;
 }
 
-static void thinking_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[3])
+/* Thinking's lights are the project space's purple chase, not a
+ * uniform pulse: #9333EA travelling round the twelve LEDs, one
+ * circuit every 1.6 s, each LED at 18% plus 82% of the cubed chase
+ * wave. The Developer preview adds only its end fade-out. */
+static void thinking_live_frame(int64_t elapsed_ms,
+                                uint8_t rgb[SC_ANIMATION_LED_COUNT][3])
 {
-    (void)level_percent;
-    int64_t arc_ms = elapsed_ms > SC_THINKING_ENTRY_MS
-                         ? elapsed_ms - SC_THINKING_ENTRY_MS : 0;
-    float pulse = swell(arc_ms, SC_THINKING_LEG_MS);
-    uint8_t purple[3] = {
-        (uint8_t)(70.0f * pulse + 0.5f),
-        (uint8_t)(15.0f * pulse + 0.5f),
-        (uint8_t)(75.0f * pulse + 0.5f),
-    };
-    scale_rgb(purple, fade_in_percent(elapsed_ms, 250), rgb);
+    float t = (float)(elapsed_ms < 0 ? 0 : elapsed_ms) / 1000.0f;
+    for (int i = 0; i < SC_ANIMATION_LED_COUNT; i++) {
+        float chase = 0.5f + 0.5f * sinf(6.28318531f *
+                                          (t / 1.6f - (float)i / (float)SC_ANIMATION_LED_COUNT));
+        float intensity = 0.18f + 0.82f * chase * chase * chase;
+        rgb[i][0] = (uint8_t)(SC_THINKING_PURPLE_R * intensity + 0.5f);
+        rgb[i][1] = (uint8_t)(SC_THINKING_PURPLE_G * intensity + 0.5f);
+        rgb[i][2] = (uint8_t)(SC_THINKING_PURPLE_B * intensity + 0.5f);
+    }
 }
 
-static bool thinking_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
+static bool thinking_led_frame(int64_t elapsed_ms, int duration_ms,
+                               uint8_t rgb[SC_ANIMATION_LED_COUNT][3])
 {
-    uint8_t purple[3];
-    thinking_live_rgb(elapsed_ms, 0, purple);
-    scale_rgb(purple, fade_out_percent(elapsed_ms, duration_ms, 250), rgb);
+    thinking_live_frame(elapsed_ms, rgb);
+    int fade = fade_out_percent(elapsed_ms, duration_ms, 250);
+    for (int i = 0; i < SC_ANIMATION_LED_COUNT; i++) {
+        uint8_t lit[3] = { rgb[i][0], rgb[i][1], rgb[i][2] };
+        scale_rgb(lit, fade, rgb[i]);
+    }
     return true;
 }
 
@@ -321,17 +329,17 @@ static const sc_animation_descriptor_t REGISTRY[] = {
         .live_pose = listening_pose,
     },
     {
-        .id = "thinking", .name = "Thinking", .detail = "Purple",
+        .id = "thinking", .name = "Thinking", .detail = "#9333EA chase",
         .duration_ms = 4500, .developer_visible = true,
         .entry_ms = SC_THINKING_ENTRY_MS,
         .pose_hold_ms = SC_THINKING_ENTRY_MS + SC_THINKING_PERIOD_MS,
-        .led_rgb = thinking_led, .live_rgb = thinking_live_rgb,
+        .led_frame = thinking_led_frame, .live_frame = thinking_live_frame,
         .live_pose = thinking_pose,
     },
     {
         .id = "speaking", .name = "Speaking", .detail = "#FF7A1A",
-        .duration_ms = 2400, .developer_visible = true,
-        .entry_ms = 600, .pose_hold_ms = 1800,
+        .duration_ms = 3000, .developer_visible = true,
+        .entry_ms = SC_SPEAKING_ENTRY_MS, .pose_hold_ms = 2200,
         .led_rgb = speaking_led, .live_rgb = speaking_live_rgb,
         .live_pose = speaking_pose,
     },
@@ -374,4 +382,15 @@ bool sc_animation_descriptor_rgb(const sc_animation_descriptor_t *animation,
         return false;
     }
     return animation->led_rgb(elapsed_ms, animation->duration_ms, rgb);
+}
+
+bool sc_animation_descriptor_frame(
+    const sc_animation_descriptor_t *animation, int64_t elapsed_ms,
+    uint8_t rgb[SC_ANIMATION_LED_COUNT][3])
+{
+    if (!animation || !animation->led_frame || elapsed_ms < 0 ||
+        elapsed_ms >= animation->duration_ms) {
+        return false;
+    }
+    return animation->led_frame(elapsed_ms, animation->duration_ms, rgb);
 }

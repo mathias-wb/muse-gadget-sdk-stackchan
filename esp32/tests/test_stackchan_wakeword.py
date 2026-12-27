@@ -201,8 +201,10 @@ int main(void) {
                        "wake_ack_count", "unread_masked",
                        "wake_armed && unread", "low_battery || unread",
                        "MUSE_MODE_ERROR || mode == MUSE_MODE_OFF",
-                       "wake_armed && quiet_hours", "leds_pattern(0, 4, QUIET_LED_MAX)"]:
+                       "wake_armed && quiet_hours", "wake_armed_in_quiet",
+                       "ptt_lights_only", "leds_frame_pattern"]:
             self.assertIn(phrase, board)
+        self.assertNotIn("leds_pattern(0, 4, QUIET_LED_MAX)", board)
 
     def test_quiet_hours_programmable_in_settings(self):
         settings = read("components", "muse", "muse_settings.c")

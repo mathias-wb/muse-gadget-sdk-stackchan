@@ -123,6 +123,10 @@ static bool muse_state_asleep(void) {
 static void muse_state_set_asleep(bool asleep) { g_asleep = asleep; }
 static bool g_ring;   /* the mic ring: on from a talk press */
 static bool muse_mic_ring_on(void) { return g_ring; }
+static bool g_own_turn;   /* the gadget's own talk-press turn */
+static bool muse_state_own_turn(void) { return g_own_turn; }
+static bool g_wake_turn;   /* the seeded wake-word turn */
+static bool muse_state_wake_turn(void) { return g_wake_turn; }
 static bool g_wake_armed;
 static bool muse_wakeword_armed(void) { return g_wake_armed; }
 static bool g_stream_audible;
@@ -1619,12 +1623,13 @@ static void muse_listening_seen_late(void) {
     g_fb_yaw = -1;
 }
 
-/* Quiet hours: a wake arms with only a very dim LED, no torque or
+/* Quiet hours: a wake arms with its own colours very dim, no torque or
  * goals; Muse head moves and Developer animations are refused,
  * Muse colour is accepted but capped very dim, and normal motion
  * returns when quiet ends. Repeated normal states stay still too:
  * push-to-talk, thinking, speaking, idle settle, a second wake and
  * a default-pose attempt write no servo goals and change no torque. */
+static bool led_uniform(int i);
 static void quiet_hours_minimal(void) {
     g_fake = true;
     g_now = 1000000;
@@ -1653,14 +1658,36 @@ static void quiet_hours_minimal(void) {
     g_wake_armed = false;
     at = g_nwrites;
     for (int attempt = 0; attempt < 2; attempt++) {
+        g_own_turn = true;
         g_ring = true;                       /* push-to-talk press */
         g_mode = MUSE_MODE_LISTENING;
-        loops(10);
+        loops(25);                           /* through the blue swell */
+        bool dim_blue = false;
+        for (int i = at; i < g_nwrites; i++) {
+            if (g_writes[i].kind == LED) {
+                dim_blue |= (g_writes[i].value & 0x1f) == 1 &&
+                            g_writes[i].value != led565(0, 4, 8);
+            }
+        }
+        assert(dim_blue);                    /* Listening blue, not cyan */
         g_ring = false;
         g_mode = MUSE_MODE_THINKING;
+        int thinking_at = g_nwrites;
         loops(20);
+        bool dim_purple = false, dim_chase = false;
+        for (int i = thinking_at; i < g_nwrites; i++) {
+            if (g_writes[i].kind != LED) continue;
+            for (int j = 0; j < 12; j++) {
+                int v = g_writes[i].led[j];
+                dim_purple |= (v & 0x1f) == 1 && ((v >> 5) & 0x3f) == 0;
+            }
+            dim_chase |= !led_uniform(i);
+        }
+        assert(dim_purple && dim_chase);     /* Thinking chase, dimmed */
         g_mode = MUSE_MODE_SPEAKING;
         loops(20);
+        assert(last_led(0) == led565(8, 4, 1));   /* Purrito orange, dimmed */
+        g_own_turn = false;
         g_stream_audible = true;             /* streamed reply in idle */
         g_mode = MUSE_MODE_IDLE;
         loops(10);
@@ -1682,17 +1709,18 @@ static void quiet_hours_minimal(void) {
     g_wake_armed = true;
     g_mode = MUSE_MODE_IDLE;
     loops(2);   /* armed in quiet, so suppressed */
-    /* Quiet ending mid-wake: torque restores, but a wake armed in
-     * quiet stays suppressed, so no ack goals for that wake. */
+    /* Quiet ending mid-wake: a wake armed in quiet stays
+     * lights-only while it waits, so no torque restore and no ack
+     * goals for that wake. */
     g_quiet_hours = false;
     at = g_nwrites;
     loops(4);
-    assert(count(at, TORQUE) == 2 && count(at, GOAL) == 0);
+    assert(count(at, TORQUE) == 0 && count(at, GOAL) == 0);
     g_wake_armed = false;
     g_mode = MUSE_MODE_SPEAKING;
     at = g_nwrites;
     loops(4);
-    assert(count(at, GOAL) >= 1);   /* torque already restored at quiet end */
+    assert(count(at, GOAL) >= 1);   /* normal motion returns */
 }
 
 /* A celebration: the dance sways the head and the rainbow writes a changing
@@ -1936,11 +1964,12 @@ static void celebration_rainbow(void) {
 /* Wake variants outside quiet: draw 0 snaps to the ack pose up-left, its
  * bright pulse decaying to a 30% afterglow hold through listening, then
  * fading as the head eases back; draw 1 eases to the further curious
- * pose with its wave. Quiet writes no goals and shows neither variant. */
+ * pose with its wave. Quiet writes no goals and shows the same
+ * variant colours dimmed. */
 static void wake_ack_variants(void) {
     const int ack_peak = led565(26, 44, 255);   /* #1A2CFF */
     const int ack_hold = led565(8, 13, 77);      /* 30% of the peak */
-    const int quiet_cyan = led565(0, 4, 8);
+    const int quiet_blue = led565(1, 1, 8);   /* #1A2CFF at the quiet cap */
     g_fake = true;   /* loops advance the clock 40 ms each */
     g_mode = MUSE_MODE_IDLE;
     start();
@@ -1979,8 +2008,9 @@ static void wake_ack_variants(void) {
     assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER);
     loops(20);   /* fade done on an explicit black */
     assert(last_led(at) == 0);
-    /* Quiet interrupting an ack hold masks it with dim steady cyan and
-     * no goals; quiet ending resumes the 30% hold, never re-pulses. */
+    /* Quiet interrupting an ack hold dims the same blue hold and
+     * writes no goals; quiet ending resumes the 30% hold, never
+     * re-pulses. */
     g_wake_draw = 0;
     g_wake_armed = true;
     loops(30);
@@ -1989,7 +2019,7 @@ static void wake_ack_variants(void) {
     at = g_nwrites;
     loops(6);
     assert(count(at, GOAL) <= 2);
-    assert(count_of(at, LED, 0, quiet_cyan) == count(at, LED) && count(at, LED) >= 1);
+    assert(count_of(at, LED, 0, quiet_blue) == count(at, LED) && count(at, LED) >= 1);
     g_quiet_hours = false;
     at = g_nwrites;
     loops(6);
@@ -2063,15 +2093,17 @@ static void wake_ack_variants(void) {
     g_quiet_hours = true;
     at = g_nwrites;
     loops(30);
-    assert(count(at, GOAL) <= 2 && last_led(at) == quiet_cyan);
+    assert(count(at, GOAL) <= 2);
+    assert((last_led(at) & 0x1f) == 1 && last_led(at) != led565(0, 4, 8));
     g_quiet_hours = false;
     at = g_nwrites;
     loops(3);
     assert(muse_last_goal(at, SERVO_ID_YAW) > YAW_CENTER - 80);
     loops(30);
     assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 80);
-    /* A wake armed in quiet stays suppressed if quiet ends mid-wake:
-     * dim steady cyan in quiet, then no ack pose, pulse or hold. */
+    /* A wake armed in quiet shows its dim ack blue there and stays
+     * lights-only if quiet ends mid-wake: no ack pose, pulse or
+     * hold afterwards. */
     g_wake_armed = false;
     loops(2);
     g_quiet_hours = true;
@@ -2080,7 +2112,7 @@ static void wake_ack_variants(void) {
     at = g_nwrites;
     loops(6);
     assert(count(at, GOAL) <= 2);   /* the quiet-entry present-pose hold only */
-    assert(count_of(at, LED, 0, quiet_cyan) == count(at, LED) && count(at, LED) >= 1);
+    assert(count_of(at, LED, 0, quiet_blue) == count(at, LED) && count(at, LED) >= 1);
     g_quiet_hours = false;
     at = g_nwrites;
     loops(6);
@@ -2163,7 +2195,40 @@ static void wake_ack_variants(void) {
     g_wake_armed = false;
     g_pct = 80;
     g_mv = 4000;
-    loops(2);
+    loops(45);   /* settled at centre, torque released */
+
+    /* A wake cancels an older head plan at once: curious starts in
+     * the first loops instead of fighting the look underneath. */
+    const char *why = NULL;
+    assert(stackchan_move(STACKCHAN_LOOK, 40, 20, 300, 60000, 1, NULL, &why) == ESP_OK);
+    loops(3);
+    assert(sc_head_busy(&s_muse_head));
+    int look_yaw = last_goal(g_nwrites, SERVO_ID_YAW);
+    g_wake_draw = 1;
+    g_wake_armed = true;
+    at = g_nwrites;
+    loops(4);
+    assert(!sc_head_busy(&s_muse_head));
+    assert(muse_last_goal(at, SERVO_ID_YAW) < look_yaw - 5);
+    g_wake_armed = false;
+    g_mode = MUSE_MODE_IDLE;
+    loops(45);
+
+    /* Speech starting inside one motion loop: the wake is first
+     * seen already in Listening, and ack still latches. */
+    g_wake_draw = 0;
+    g_mode = MUSE_MODE_LISTENING;
+    g_wake_armed = true;
+    at = g_nwrites;
+    loops(4);
+    assert(count_of(at, LED, 0, ack_peak) >= 1);
+    assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 58);
+    assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER + 26);
+    g_wake_armed = false;
+    loops(4);
+    assert(last_led(0) > ack_hold);      /* still decaying, not generic */
+    g_mode = MUSE_MODE_IDLE;
+    loops(45);
 }
 
 /* An ack wake settled at its 30% afterglow hold. */
@@ -2185,12 +2250,14 @@ static void ack_scenario_reset(void) {
     loops(3);
 }
 
-/* The afterglow ended by quiet hours or an unread gauge in unarmed idle
- * goes black in that loop, not frozen lit until idle's LED settle
- * (~1.4 s), and unread writes no recentring goals: both when listening's
- * hold returns to idle in the same loop quiet/unread starts, and when
- * quiet/unread interrupts the fade. Muse's colour, while lit, still
- * owns the LEDs, and its end goes dark. */
+/* The afterglow ended by an unread gauge in unarmed idle goes
+ * black in that loop, not frozen lit until idle's LED settle
+ * (~1.4 s), and unread writes no recentring goals. Quiet hours
+ * instead keep the same blue fade dimmed, with no goals. Both hold
+ * when listening's hold returns to idle in the same loop
+ * quiet/unread starts, and when quiet/unread interrupts the fade.
+ * Muse's colour, while lit, still owns the LEDs, and its end goes
+ * dark. */
 static void wake_afterglow_idle_black(void) {
     g_fake = true;
     g_mode = MUSE_MODE_IDLE;
@@ -2222,8 +2289,8 @@ static void wake_afterglow_idle_black(void) {
     g_mode = MUSE_MODE_IDLE;
     at = g_nwrites;
     loops(1);
-    assert(count(at, LED) >= 1 && count_of(at, LED, 0, 0) == count(at, LED));
-    loops(1);
+    assert(count(at, LED) >= 1 && last_led(at) == led565(1, 1, 8));
+    loops(25);                           /* the dim fade ends dark */
     assert(count(at, GOAL) <= 2 && last_led(at) == 0);
     /* The fade interrupted by an unread gauge. */
     ack_scenario_reset();
@@ -2248,8 +2315,8 @@ static void wake_afterglow_idle_black(void) {
     g_quiet_hours = true;
     at = g_nwrites;
     loops(1);
-    assert(count(at, LED) >= 1 && count_of(at, LED, 0, 0) == count(at, LED));
-    loops(1);
+    assert(count(at, LED) >= 1 && (last_led(at) & 0x1f) == 1);
+    loops(25);                           /* the dim fade ends dark */
     assert(count(at, GOAL) <= 2 && last_led(at) == 0);
     /* Muse's colour set under the ack hold: ack owns listening, then
      * unread idle ends the ack and the colour returns with no goals;
@@ -2358,8 +2425,19 @@ static void developer_animations(void) {
     assert(last_led(0) == yellow);
 
     assert(stackchan_animation_run_id("thinking", &why) == ESP_OK);
-    loops(38);   /* purple pulse at its peak, mid-arc */
-    assert(last_led(0) == led565(70, 15, 75));
+    at = g_nwrites;
+    loops(38);   /* the #9333EA chase travelling round the ring */
+    bool chase = false, chase_peak = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind != LED) continue;
+        chase |= !led_uniform(i);
+        for (int j = 0; j < 12; j++) {
+            int v = g_writes[i].led[j];
+            chase_peak |= (v >> 11) >= 16 && ((v >> 5) & 0x3f) >= 10 &&
+                          (v & 0x1f) >= 26;
+        }
+    }
+    assert(chase && chase_peak);
     loops(77);   /* sky-search arc, blend to centre, yellow back */
     assert(last_led(0) == yellow);
 
@@ -2371,7 +2449,7 @@ static void developer_animations(void) {
         orange_peak |= g_writes[i].kind == LED && g_writes[i].value == led565(255, 122, 26);
     }
     assert(orange_peak);
-    loops(55);
+    loops(65);   /* the gentler 1.2 s entry makes a 3 s preview */
     assert(last_led(0) == yellow);
 
     /* A streamed reply audible after the native mode moved on still
@@ -2426,13 +2504,18 @@ static void animation_priority(void) {
     loops(40);
     assert(last_led(0) == yellow);
 
-    /* Push-to-talk: the Listening blue pulse only, over the yellow,
-     * with only the one present-pose hold. The yellow returns afterwards. */
+    /* Push-to-talk is lights only for the whole turn: Listening
+     * blue, Thinking purple chase and Speaking orange show in turn,
+     * with only the one present-pose hold at the press and no other
+     * servo goals or torque changes. Idle does not recentre after
+     * the reply, the yellow returns, and a later non-push-to-talk
+     * Thinking moves normally again. */
+    g_own_turn = true;
     g_ring = true;
     g_mode = MUSE_MODE_LISTENING;
     at = g_nwrites;
     loops(25);
-    assert(count(at, GOAL) <= 2);
+    assert(count(at, GOAL) <= 2 && count(at, TORQUE) == 0);
     bool listening_blue = false;
     for (int i = at; i < g_nwrites; i++) {
         if (g_writes[i].kind == LED) {
@@ -2442,6 +2525,36 @@ static void animation_priority(void) {
     }
     assert(listening_blue);
     g_ring = false;
+    g_mode = MUSE_MODE_THINKING;
+    at = g_nwrites;
+    loops(40);
+    assert(count(at, GOAL) == 0 && count(at, TORQUE) == 0);
+    bool ptt_chase = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED) ptt_chase |= !led_uniform(i);
+    }
+    assert(ptt_chase);
+    g_mode = MUSE_MODE_SPEAKING;
+    at = g_nwrites;
+    loops(40);
+    assert(count(at, GOAL) == 0 && count(at, TORQUE) == 0);
+    assert(((last_led(0) >> 11) & 0x1f) >= 20);   /* Speaking orange */
+    g_stream_audible = true;             /* streamed reply in idle */
+    g_mode = MUSE_MODE_IDLE;
+    at = g_nwrites;
+    loops(20);
+    assert(count(at, GOAL) == 0 && count(at, TORQUE) == 0);
+    assert(((last_led(0) >> 11) & 0x1f) >= 10);
+    g_stream_audible = false;
+    g_own_turn = false;
+    at = g_nwrites;
+    loops(50);                           /* past idle settle */
+    assert(count(at, GOAL) == 0);        /* no recentring move */
+    assert(last_led(0) == yellow);
+    g_mode = MUSE_MODE_THINKING;         /* not push-to-talk: moves */
+    at = g_nwrites;
+    loops(20);
+    assert(count(at, GOAL) > 0);
     g_mode = MUSE_MODE_IDLE;
     loops(5);
     assert(last_led(0) == yellow);
@@ -2479,8 +2592,10 @@ static void animation_priority(void) {
     /* Speaking holds the canonical pose in Purrito orange. */
     g_mode = MUSE_MODE_SPEAKING;
     at = g_nwrites;
-    loops(15);
+    loops(15);                           /* 600 ms into the 1.2 s entry */
     assert(((last_led(0) >> 11) & 0x1f) >= 20);   /* Purrito orange pulse */
+    assert(muse_last_goal(at, SERVO_ID_PITCH) < PITCH_CENTER + 10);
+    loops(20);                           /* entry complete */
     for (int i = at; i < g_nwrites; i++) {
         if (g_writes[i].kind == GOAL && g_writes[i].id == SERVO_ID_YAW) {
             assert(g_writes[i].value == YAW_CENTER);
@@ -2507,7 +2622,7 @@ static void animation_priority(void) {
     loops(10);
     g_mode = MUSE_MODE_THINKING;
     at = g_nwrites;
-    loops(38);   /* to the purple pulse peak */
+    loops(38);   /* into the purple chase */
     purple = false;
     for (int i = at; i < g_nwrites; i++) {
         if (g_writes[i].kind == LED) {
@@ -2556,12 +2671,13 @@ static void animation_priority(void) {
     loops(5);
     assert(last_led(0) == yellow);
 
-    /* A wake suppressed by quiet does not freeze the LEDs or hold
-     * the explicit colour underneath after quiet ends. */
+    /* A wake in quiet shows its own dim blue over the explicit
+     * colour, and does not hold that colour underneath after quiet
+     * ends. */
     g_quiet_hours = true;
     g_wake_armed = true;
-    loops(5);
-    assert(last_led(0) > 0 && last_led(0) != led565(0, 4, 8));   /* dim yellow, not cyan */
+    loops(25);
+    assert((last_led(0) & 0x1f) == 1 && last_led(0) != led565(0, 4, 8));
     g_quiet_hours = false;
     at = g_nwrites;
     loops(5);
@@ -2569,10 +2685,40 @@ static void animation_priority(void) {
     g_wake_armed = false;
     loops(5);
 
+    /* A fast wake turn whose armed interval fell between motion
+     * loops: the seeded wake-turn signal still latches curious and
+     * Thinking/Speaking move, instead of the capture being mistaken
+     * for push-to-talk and held lights-only. */
+    g_wake_draw = 1;
+    g_wake_turn = true;
+    g_own_turn = true;
+    g_ring = true;
+    g_mode = MUSE_MODE_LISTENING;
+    at = g_nwrites;
+    loops(25);
+    assert(muse_last_goal(at, SERVO_ID_YAW) == YAW_CENTER - 80);
+    assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER + 32);
+    assert((last_led(0) & 0x1f) >= 8 && last_led(0) != yellow);
+    g_ring = false;
+    g_mode = MUSE_MODE_THINKING;
+    at = g_nwrites;
+    loops(25);
+    assert(count(at, GOAL) > 0);
+    g_mode = MUSE_MODE_SPEAKING;
+    at = g_nwrites;
+    loops(35);
+    assert(count(at, GOAL) > 0);
+    assert(muse_last_goal(at, SERVO_ID_PITCH) == PITCH_CENTER + 10);
+    g_wake_turn = false;
+    g_own_turn = false;
+    g_mode = MUSE_MODE_IDLE;
+    loops(50);
+    assert(last_led(0) == yellow);
+
     /* Celebration gives the explicit colour back as the dance ends,
      * not only after the return-to-centre step and timeline end. */
     assert(stackchan_animation_run_id("celebration", &why) == ESP_OK);
-    loops(95);
+    loops(120);   /* pose tries after torque release, then the dance */
     assert(last_led(0) == yellow);
 }
 
@@ -2783,7 +2929,7 @@ class StackChanMotionTest(unittest.TestCase):
                  "pitch_stall_found", "pitch_check_stall", "py32_write_reg", "py32_write_reg8",
                  "stackchan_set_leds_frame", "stackchan_set_leds_rgb", "motion_park", "muse_cancel_locked", "muse_log_cancel", "muse_cancel",
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
-                 "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
+                 "leds_pattern", "leds_frame_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move_gen", "stackchan_move", "muse_light_level",
                  "stackchan_lights", "stackchan_animation_run", "stackchan_animation_run_id",
                  "animation_ease", "animation_lerp", "animation_pose_target", "hold_present_pose", "animation_light",

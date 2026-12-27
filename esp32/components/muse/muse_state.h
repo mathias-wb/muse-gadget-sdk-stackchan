@@ -77,6 +77,15 @@ muse_mode_t muse_state_mode(float *secs_in_mode);
 void muse_state_set_own_turn(bool own);
 bool muse_state_own_turn(void);
 
+/* The turn on now began with the wake word, rather than a physical
+ * talk press or a client's start_mic. It is set when the seeded wake
+ * recording starts, so a board can tell a hands-free turn from
+ * push-to-talk even when the wake armed and disarmed between its
+ * motion loops. A finger taking the capture over clears it; a mode
+ * back to idle, boot or off clears it with own_turn. */
+void muse_state_set_wake_turn(bool wake);
+bool muse_state_wake_turn(void);
+
 /* Live audio level (mic while listening, playback while speaking), 0..1. */
 void muse_state_set_level(float level);
 float muse_state_level(void);

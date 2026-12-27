@@ -57,6 +57,9 @@ float muse_state_idle_secs(void) { return idle_from_pokes ? (float)(clock_us-pok
 static bool own_turn;   /* The turn is the gadget's own (its talk press) */
 void muse_state_set_own_turn(bool v) { own_turn=v; }
 bool muse_state_own_turn(void) { return own_turn; }
+static bool wake_turn;
+void muse_state_set_wake_turn(bool v) { wake_turn=v; }
+bool muse_state_wake_turn(void) { return wake_turn; }
 static bool reply_hold;   /* A client's stream_audio reaching the speaker, or subtitles' band on screen */
 bool muse_voice_reply_holds_panel(void) { return reply_hold; }
 /* The owned caption and its conditional replace, as muse_state.c's (tested with it in test_muse_caption_hint):

@@ -266,6 +266,9 @@ BaseType_t xTaskCreate(void (*fn)(void *), const char *name, unsigned stack, voi
 static bool own_turn;
 void muse_state_set_own_turn(bool v) { own_turn=v; }
 bool muse_state_own_turn(void) { return own_turn; }
+static bool wake_turn;
+void muse_state_set_wake_turn(bool v) { wake_turn=v; }
+bool muse_state_wake_turn(void) { return wake_turn; }
 static bool on_battery;   /* 93: asleep on battery, the voice task rests */
 bool muse_state_on_battery(void) { return on_battery; }
 static bool speaker_off;   /* 96: the speaker setting off */

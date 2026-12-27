@@ -48,6 +48,7 @@ static volatile int64_t s_flash_start_us;   /* 0 = no reply flash */
 static volatile bool s_asleep;
 static uint32_t s_sleep_changes;   /* each s_asleep write (s_lock): publish_awake() checks it */
 static volatile bool s_own_turn;
+static volatile bool s_wake_turn;
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 MUSE_CAPTION_BSS static char s_caption[MUSE_CAPTION_MAX];
@@ -100,10 +101,21 @@ bool muse_state_own_turn(void)
     return s_own_turn;
 }
 
+void muse_state_set_wake_turn(bool wake)
+{
+    s_wake_turn = wake;
+}
+
+bool muse_state_wake_turn(void)
+{
+    return s_wake_turn;
+}
+
 void muse_state_set_mode(muse_mode_t mode)
 {
     if (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_BOOT || mode == MUSE_MODE_OFF) {
         s_own_turn = false;   /* the turn is over (the panel's timer runs again) */
+        s_wake_turn = false;
     }
     if (mode == s_mode) {
         return;
