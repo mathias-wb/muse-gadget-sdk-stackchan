@@ -98,8 +98,9 @@ int main(void) {
     def test_board_acknowledges_armed_wake(self):
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
         self.assertIn('#include "muse_wakeword_glue.h"', board)
-        self.assertIn("muse_wakeword_armed() && quiet_hours", board)
-        self.assertIn("muse_wakeword_armed() && !low_battery", board)
+        self.assertIn("bool wake_armed = muse_wakeword_armed();", board)
+        self.assertIn("wake_armed && quiet_hours", board)
+        self.assertIn("wake_armed && !low_battery", board)
         self.assertIn("quiet_dim_rgb", board)
         self.assertIn("quiet hours: head moves are paused", board)
         self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
@@ -139,18 +140,44 @@ int main(void) {
     assert(sc_wake_lerp(460, 380, 0.0f) == 460);
     assert(sc_wake_lerp(460, 380, 1.0f) == 380);
     assert(sc_wake_lerp(690, 722, 1.0f) == 722);
-    /* Ack bright blue pulse beats curious peaceful wave at peak. */
+    /* Ack: bright blue pulse decaying to a 30% afterglow hold. */
+    assert(SC_WAKE_ACK_AFTERGLOW_PERCENT == 30);
+    assert(SC_WAKE_ACK_DECAY_MS == 900 && SC_WAKE_ACK_FADE_MS == 700);
+    assert(sc_wake_ack_level_percent(-5) == 100);
+    assert(sc_wake_ack_level_percent(0) == 100);
+    assert(sc_wake_ack_level_percent(SC_WAKE_ACK_DECAY_MS / 2) == 65);
+    assert(sc_wake_ack_level_percent(SC_WAKE_ACK_DECAY_MS) == 30);
+    assert(sc_wake_ack_level_percent(100000) == 30);   /* holds, never pulses again */
+    int prev_level = 100;
+    for (int ms = 0; ms <= SC_WAKE_ACK_DECAY_MS; ms += 30) {
+        int level = sc_wake_ack_level_percent(ms);
+        assert(level <= prev_level && level >= 30);
+        prev_level = level;
+    }
+    /* Fade as the head eases back: from the hold, or mid-decay, to dark. */
+    assert(sc_wake_ack_fade_percent(30, -5) == 30);
+    assert(sc_wake_ack_fade_percent(30, 0) == 30);
+    assert(sc_wake_ack_fade_percent(30, SC_WAKE_ACK_FADE_MS / 2) == 15);
+    assert(sc_wake_ack_fade_percent(30, SC_WAKE_ACK_FADE_MS) == 0);
+    assert(sc_wake_ack_fade_percent(30, 100000) == 0);
+    assert(sc_wake_ack_fade_percent(100, SC_WAKE_ACK_FADE_MS / 2) == 50);
+    assert(sc_wake_ack_fade_percent(999, 0) == 100);
+    assert(sc_wake_ack_fade_percent(-9, 0) == 0);
     uint8_t r, g, b;
-    sc_wake_ack_rgb(1.0f, &r, &g, &b);
-    assert(r == 0 && b == 255 && g < b);
-    sc_wake_ack_rgb(0.0f, &r, &g, &b);
-    assert(b == 140);
+    sc_wake_ack_rgb(100, &r, &g, &b);
+    assert(r == 0 && g == 80 && b == 255 && g < b);
+    sc_wake_ack_rgb(SC_WAKE_ACK_AFTERGLOW_PERCENT, &r, &g, &b);
+    assert(r == 0 && g == 24 && b == 77);   /* exactly 30% of the peak, rounded */
+    sc_wake_ack_rgb(0, &r, &g, &b);
+    assert(r == 0 && g == 0 && b == 0);
+    /* Curious peaceful wave unchanged, and dimmer than the ack peak. */
     sc_wake_curious_rgb(1.0f, &r, &g, &b);
     assert(r == 0 && b == 130 && g < b);
     sc_wake_curious_rgb(0.0f, &r, &g, &b);
     assert(b == 60);
-    /* Out-of-range phases clamp, never wrap. */
-    sc_wake_ack_rgb(9.0f, &r, &g, &b); assert(b == 255);
+    /* Out-of-range levels/phases clamp, never wrap. */
+    sc_wake_ack_rgb(999, &r, &g, &b); assert(g == 80 && b == 255);
+    sc_wake_ack_rgb(-9, &r, &g, &b); assert(g == 0 && b == 0);
     sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(b == 60);
     return 0;
 }
@@ -168,7 +195,11 @@ int main(void) {
         for phrase in ["sc_wake_variant_choose(esp_random())", "wake_armed_was",
                        "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
                        "sc_wake_ack_rgb", "sc_wake_curious_rgb",
-                       "muse_wakeword_armed() && quiet_hours"]:
+                       "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",
+                       "wake_ack_lit", "wake_ack_fading", "unread_masked",
+                       "wake_armed && unread", "low_battery || unread",
+                       "MUSE_MODE_ERROR || mode == MUSE_MODE_OFF",
+                       "wake_armed && quiet_hours", "leds_pattern(0, 6, QUIET_LED_MAX)"]:
             self.assertIn(phrase, board)
 
     def test_quiet_hours_programmable_in_settings(self):
@@ -217,7 +248,10 @@ int main(void) {
         for phrase in ["MUSE_WAKEWORD=1", "Settings > Sound > Wake word",
                        "false wake with no speech sends nothing",
                        "does not add", "22:00-07:00", "Settings > Sound > Quiet hours", "quarter-hour",
-                       "never pause Hey Muse", "Voice replies", "Speak in quiet"]:
+                       "never pause Hey Muse", "Voice replies", "Speak in quiet",
+                       "30% afterglow hold", "0,24,77", "fades to dark",
+                       "battery gauge is unread", "never the pulse",
+                       "go black at once", "error\nends the afterglow"]:
             self.assertIn(phrase, doc)
 
 if __name__ == "__main__":

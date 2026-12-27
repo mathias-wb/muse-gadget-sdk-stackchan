@@ -141,12 +141,29 @@ quiet hours, mic/codecs stay powered, so battery life is much shorter.
 On a wake outside quiet hours, the screen wakes with
 `HEY MUSE HEARD - SPEAK NOW` and the head moves up and to its left:
 one wake in four gets the fast ack snap (about yaw -18, pitch +8)
-with a bright blue pulse, the other three the slower curious tilt
+with a bright blue pulse (0,80,255) that decays over about 0.9 s to
+a dim afterglow hold at 30% of the peak (0,24,77) while the wake is
+armed and through Listening capture; when the wake ends or is
+cancelled and the head eases back, the afterglow fades to dark over
+about 0.7 s. The other three get the slower curious tilt
 (yaw -25, pitch +10, easing in over about 0.7 s) with a peaceful
 blue wave. The variant is drawn once per wake. In quiet hours
 neither happens: only the caption and a dim steady cyan LED
-acknowledge it, with no head movement. Once speech starts the mode becomes Listening
-(cyan pulse, or dim in quiet; head still). Speak the request
+acknowledge it, with no head movement; quiet starting mid-ack masks
+the afterglow with that same dim steady cyan. If USB goes and the
+battery gauge is unread mid-wake or mid-Listening, the LEDs go black
+and the head holds its pose with no servo goals; USB or a not-low
+reading returning resumes the 30% hold, never the pulse. A wake armed
+while the gauge is unread is suppressed and writes black. If quiet
+hours or an unread gauge instead ends the afterglow once the wake is
+over, returning to idle or mid-fade, the LEDs go black at once, and
+while unread the head holds its pose with no servo goals instead of
+recentring. An error
+ends the afterglow, so returning to idle stays dark with no fade.
+Once speech starts the mode becomes Listening
+(30% afterglow hold after an ack wake, otherwise a cyan pulse, dim
+steady cyan in quiet after an ack, black on a low or unread battery;
+head still). Speak the request
 after the wake word; trailing silence submits it and Muse replies as
 for a voice note. This profile deliberately does not add
 `MUSE_CALLS=1`: a wake-started live call would stream the mic from the
