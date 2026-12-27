@@ -2633,6 +2633,12 @@ static char *build_register_json(void) {
     cJSON_AddItemToObject(light_required, "b", int_param("0-255."));
     cJSON *light_optional = cJSON_CreateObject();
     cJSON_AddItemToObject(light_optional, "hold_s", int_param("Seconds, 0-600 (default 10); 0 ends it now."));
+    cJSON *celebrate_optional = cJSON_CreateObject();
+    cJSON_AddItemToObject(celebrate_optional, "count", int_param("Repeats, 1-5 (default 3)."));
+    add_command(commands, "stackchan.celebrate",
+                "Celebrate: Stack-Chan dances with a rainbow across its LEDs. "
+                "Not while listening or in quiet hours.",
+                nullptr, celebrate_optional);
     add_command(commands, "stackchan.lights",
                 "Light Stack-Chan's LEDs (two strips on its head) in one colour, then they go "
                 "back to its own status colours.",

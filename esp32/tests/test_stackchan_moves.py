@@ -151,7 +151,7 @@ static void anything_stays_inside(void) {
         for (int i = 0; i < 40; i++) {
             if (rand() % 3 == 0) {
                 sc_move_t m = rand() % 2 ? look(rand() % 1200 - 100, rand() % 1200 - 100, rand() % 3000, rand() % 3000)
-                                         : gesture((sc_move_kind_t)(1 + rand() % 3), rand() % 9 - 2);
+                                         : gesture((sc_move_kind_t)(1 + rand() % 4), rand() % 9 - 2);
                 (void)sc_head_push(&p, m, t * MS, NULL);
             }
             if (rand() % 17 == 0) sc_head_cancel(&p);
@@ -186,6 +186,67 @@ static void light(void) {
     assert(sc_light_step(&l, 50 * MS, rgb) == SC_LIGHT_NONE);
 }
 
+/* The celebration: a dance that sways and bounces inside the window and ends
+ * where it started, its rainbow smooth in time, across the LEDs and over the
+ * hue wrap, capped, faded at both ends, and suppressed by every guard. */
+static void celebration(void) {
+    sc_head_init(&p, &WIN);
+    int starts;
+    sc_move_t m = gesture(SC_MOVE_CELEBRATE, 3);
+    assert(sc_move_duration_ms(&m) == 3600);
+    assert(sc_head_push(&p, m, 0, &starts) && starts == 0);
+    int min_y = 10000, max_y = -10000, min_q = 10000, max_q = -10000;
+    for (int t = 0; t < 3600; t += 40) {
+        assert(step(t, 460, 690) && inside());
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+        if (q < min_q) min_q = q;
+        if (q > max_q) max_q = q;
+    }
+    assert(max_y - min_y > 120 && max_q - min_q > 20);   /* it really sways and bounces */
+    assert(step(3600, 460, 690) && y == 460 && q == 690);   /* ends where it started, then blends */
+
+    uint8_t a[3], b[3];
+    /* Smooth in time, including over the hue wrap (2400 ms) and at the fades. */
+    for (int t = 0; t < 3600; t++) {
+        sc_rainbow_rgb(t, 3600, 0, 168, a);
+        sc_rainbow_rgb(t + 1, 3600, 0, 168, b);
+        for (int c = 0; c < 3; c++) {
+            int d = (int)b[c] - (int)a[c];
+            assert(d >= -2 && d <= 2);
+            assert(a[c] <= 168);
+        }
+    }
+    /* Neighbouring LEDs differ (a travelling rainbow, not one colour), and
+     * the colour comes back round after one wheel. */
+    sc_rainbow_rgb(1200, 3600, 0, 168, a);
+    sc_rainbow_rgb(1200, 3600, 1, 168, b);
+    assert(memcmp(a, b, 3) != 0);
+    sc_rainbow_rgb(600, 7200, 3, 168, a);
+    sc_rainbow_rgb(600 + SC_RAINBOW_PERIOD_MS, 7200, 3, 168, b);
+    assert(memcmp(a, b, 3) == 0);
+    /* Faded at both ends, full in the middle, black outside the dance. */
+    sc_rainbow_rgb(0, 3600, 0, 168, a);
+    assert(a[0] == 0 && a[1] == 0 && a[2] == 0);
+    sc_rainbow_rgb(3599, 3600, 0, 168, a);
+    assert(a[0] <= 2 && a[1] <= 2 && a[2] <= 2);
+    sc_rainbow_rgb(1800, 3600, 0, 168, a);
+    assert(a[0] == 168 || a[1] == 168 || a[2] == 168);
+    sc_rainbow_rgb(3600, 3600, 0, 168, a);
+    assert(a[0] == 0 && a[1] == 0 && a[2] == 0);
+    sc_rainbow_rgb(-40, 3600, 0, 168, a);
+    assert(a[0] == 0 && a[1] == 0 && a[2] == 0);
+
+    /* Every guard suppresses it; none of them, it shows. */
+    assert(sc_celebration_shows(false, false, false, false, false, false));
+    assert(!sc_celebration_shows(true, false, false, false, false, false));   /* quiet hours */
+    assert(!sc_celebration_shows(false, true, false, false, false, false));   /* low battery */
+    assert(!sc_celebration_shows(false, false, true, false, false, false));   /* unread gauge */
+    assert(!sc_celebration_shows(false, false, false, true, false, false));   /* wake ack/curious */
+    assert(!sc_celebration_shows(false, false, false, false, true, false));   /* explicit colour */
+    assert(!sc_celebration_shows(false, false, false, false, false, true));   /* error/listening */
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "queue")) queue_and_start_times();
@@ -195,6 +256,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "cancel")) cancel();
     else if (!strcmp(argv[1], "fuzz")) anything_stays_inside();
     else if (!strcmp(argv[1], "light")) light();
+    else if (!strcmp(argv[1], "celebration")) celebration();
     else return 2;
     return 0;
 }
@@ -240,6 +302,9 @@ class StackChanMovesTest(unittest.TestCase):
 
     def test_the_light_shows_once_holds_and_ends_once(self):
         self.run_case("light")
+
+    def test_celebration_dance_and_rainbow(self):
+        self.run_case("celebration")
 
 
 if __name__ == "__main__":

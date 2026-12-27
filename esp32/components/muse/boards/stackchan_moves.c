@@ -28,6 +28,9 @@
 #define AROUND_LIFT    19     /* ~6 degrees up at either side */
 #define AROUND_PERIOD  3600
 #define RAMP_MS        300    /* a gesture eases from where it starts onto its centre, and back at its end */
+#define CELEBRATE_SWING 96    /* ~30 degrees each way, swaying */
+#define CELEBRATE_LIFT  38    /* ~12 degrees of bounce, twice a repeat */
+#define CELEBRATE_PERIOD 1200 /* half a rainbow wheel a repeat */
 
 static const float TWO_PI = 6.28318531f;
 
@@ -60,6 +63,7 @@ static int period_ms(sc_move_kind_t kind)
     case SC_MOVE_NOD: return NOD_PERIOD;
     case SC_MOVE_SHAKE: return SHAKE_PERIOD;
     case SC_MOVE_LOOK_AROUND: return AROUND_PERIOD;
+    case SC_MOVE_CELEBRATE: return CELEBRATE_PERIOD;
     default: return 0;
     }
 }
@@ -182,6 +186,10 @@ static void start_next(sc_head_plan_t *p, int64_t now_us, int yaw, int pitch)
         p->base_yaw = clamp(p->from_yaw, w->yaw.min + AROUND_SWING, w->yaw.max - AROUND_SWING);
         p->base_pitch = clamp(p->from_pitch, w->pitch.min, w->pitch.max - AROUND_LIFT);
         break;
+    case SC_MOVE_CELEBRATE:
+        p->base_yaw = clamp(p->from_yaw, w->yaw.min + CELEBRATE_SWING, w->yaw.max - CELEBRATE_SWING);
+        p->base_pitch = clamp(p->from_pitch, w->pitch.min, w->pitch.max - CELEBRATE_LIFT);
+        break;
     default:
         break;
     }
@@ -210,6 +218,13 @@ static void pose_at(const sc_head_plan_t *p, float elapsed_ms, int *yaw, int *pi
         float s = sinf(phase);
         y += AROUND_SWING * s;
         q += AROUND_LIFT * s * s;
+        break;
+    }
+    case SC_MOVE_CELEBRATE: {
+        /* A sway with a bounce on each side: yaw swings once a repeat,
+         * pitch lifts twice, so the head bobs as it sways. */
+        y += CELEBRATE_SWING * sinf(phase);
+        q += CELEBRATE_LIFT * (0.5f - 0.5f * cosf(2.0f * phase));
         break;
     }
     default:
@@ -341,4 +356,58 @@ void sc_light_redraw(sc_light_t *l)
     if (l->on) {
         l->shown = false;
     }
+}
+
+/* Hue 0..1535 (six sectors of 256) at full saturation/value, scaled to
+ * max_level: the standard HSV wheel, integer throughout so each
+ * millisecond moves a channel by at most a step or two. */
+static void hue_rgb(int hue, int max_level, uint8_t rgb[3])
+{
+    hue = ((hue % 1536) + 1536) % 1536;
+    int sector = hue / 256, f = hue % 256;
+    int up = f, down = 255 - f;
+    int r = 0, g = 0, b = 0;
+    switch (sector) {
+    case 0: r = 255; g = up; break;
+    case 1: r = down; g = 255; break;
+    case 2: g = 255; b = up; break;
+    case 3: g = down; b = 255; break;
+    case 4: r = up; b = 255; break;
+    default: r = 255; b = down; break;
+    }
+    rgb[0] = (uint8_t)(r * max_level / 255);
+    rgb[1] = (uint8_t)(g * max_level / 255);
+    rgb[2] = (uint8_t)(b * max_level / 255);
+}
+
+void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level, uint8_t rgb[3])
+{
+    if (elapsed_ms < 0 || total_ms <= 0 || elapsed_ms >= total_ms || max_level <= 0) {
+        rgb[0] = rgb[1] = rgb[2] = 0;
+        return;
+    }
+    max_level = max_level > 255 ? 255 : max_level;
+    led = ((led % SC_RAINBOW_LEDS) + SC_RAINBOW_LEDS) % SC_RAINBOW_LEDS;
+    /* Ease in and out (cosine, as the head's ease) over the fade, or over
+     * half the dance when a short one leaves no room for both. */
+    int64_t fade = SC_RAINBOW_FADE_MS;
+    if (fade * 2 > total_ms) {
+        fade = total_ms / 2;
+    }
+    float level = 1.0f;
+    if (elapsed_ms < fade) {
+        level = ease((float)elapsed_ms / (float)fade);
+    } else if (total_ms - elapsed_ms < fade) {
+        level = ease((float)(total_ms - elapsed_ms) / (float)fade);
+    }
+    int hue = (int)((elapsed_ms % SC_RAINBOW_PERIOD_MS) * 1536 / SC_RAINBOW_PERIOD_MS) +
+              led * (1536 / SC_RAINBOW_LEDS);
+    hue_rgb(hue, (int)(max_level * level), rgb);
+}
+
+bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread, bool wake_showing,
+                          bool explicit_light, bool error_or_listening)
+{
+    return !quiet_hours && !low_battery && !unread && !wake_showing && !explicit_light &&
+           !error_or_listening;
 }

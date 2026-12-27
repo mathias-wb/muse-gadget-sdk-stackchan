@@ -831,21 +831,33 @@ static void py32_init(i2c_master_bus_handle_t bus)
     ESP_LOGI(TAG, "PY32 base IO expander initialized (ver=0x%02X, servo power on, 12 LEDs ready)", version);
 }
 
-static esp_err_t stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b)
+/* One colour per LED: the PY32's LED RAM holds an RGB565 word per LED, so
+ * the celebration rainbow addresses all 12 individually in one write. */
+static esp_err_t stackchan_set_leds_frame(const uint8_t rgb[PY32_LED_COUNT][3])
 {
     if (!s_py32_dev) {
         return ESP_ERR_INVALID_STATE;
     }
-    /* Convert RGB888 to RGB565 */
-    uint16_t c565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
     uint8_t ram[PY32_LED_COUNT * 2];
     for (int i = 0; i < PY32_LED_COUNT; i++) {
+        uint16_t c565 = ((rgb[i][0] & 0xF8) << 8) | ((rgb[i][1] & 0xFC) << 3) | (rgb[i][2] >> 3);
         ram[i * 2] = (uint8_t)(c565 & 0xFF);
         ram[i * 2 + 1] = (uint8_t)((c565 >> 8) & 0xFF);
     }
     esp_err_t err = py32_write_reg(PY32_REG_LED_RAM_START, ram, sizeof(ram));
     /* Trigger refresh: bit 6 of REG_LED_CFG */
     return err != ESP_OK ? err : py32_write_reg8(PY32_REG_LED_CFG, (PY32_LED_COUNT & 0x3F) | (1 << 6));
+}
+
+static esp_err_t stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    uint8_t rgb[PY32_LED_COUNT][3];
+    for (int i = 0; i < PY32_LED_COUNT; i++) {
+        rgb[i][0] = r;
+        rgb[i][1] = g;
+        rgb[i][2] = b;
+    }
+    return stackchan_set_leds_frame(rgb);
 }
 
 /* Between the motion task's writes: parked while a power-off holds the servo
@@ -1175,6 +1187,7 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
     static const sc_move_kind_t kinds[] = {
         [STACKCHAN_LOOK] = SC_MOVE_LOOK, [STACKCHAN_NOD] = SC_MOVE_NOD,
         [STACKCHAN_SHAKE] = SC_MOVE_SHAKE, [STACKCHAN_LOOK_AROUND] = SC_MOVE_LOOK_AROUND,
+        [STACKCHAN_CELEBRATE] = SC_MOVE_CELEBRATE,
     };
     *why = NULL;
     if ((unsigned)kind >= sizeof(kinds) / sizeof(kinds[0])) {
@@ -1184,6 +1197,10 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
     const char *no = muse_refusal(true);
     if (no) {
         *why = no;
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (kind == STACKCHAN_CELEBRATE && !s_body_5v) {
+        *why = "the LEDs have no power: the body's 5 V didn't come on at start-up";
         return ESP_ERR_INVALID_STATE;
     }
     /* The advertised range (inside the servos' window), in whole degrees. */
@@ -1377,12 +1394,19 @@ static void stackchan_motion_task(void *arg)
         muse_log_cancel(low_ended, true, "a low battery");
 
         bool quiet_hours = muse_settings_quiet_hours_active();
-        if (quiet_hours && !quiet_hours_was) {
+        if (quiet_hours) {
+            /* Every loop, not only the edge: a command that read quiet as
+             * off just before it started can queue after the edge's cancel,
+             * and its plan must not survive to run when quiet ends. Only
+             * when a plan is actually there, so the generation (and the
+             * pose tries keyed to it) isn't churned all quiet long. */
             taskENTER_CRITICAL(&s_muse_lock);
-            bool quiet_ended = muse_cancel_locked(false);   /* head plans only; Muse's colour goes dim */
+            bool quiet_ended = sc_head_busy(&s_muse_head) && muse_cancel_locked(false);
             taskEXIT_CRITICAL(&s_muse_lock);
-            muse_log_cancel(quiet_ended, false, "quiet hours");
-            idle_settle_ticks = 0;
+            muse_log_cancel(quiet_ended, false, "quiet hours");   /* head plans only; Muse's colour goes dim */
+            if (!quiet_hours_was) {
+                idle_settle_ticks = 0;
+            }
         }
         if (!quiet_hours && quiet_hours_was) {
             prev_mode = (muse_mode_t)-1;   /* restore torque/patterns now, not at the next mode change */
@@ -1820,6 +1844,61 @@ static void stackchan_motion_task(void *arg)
                 leds_pattern(0, 0, 0);
             }
             break;
+        }
+
+        /* The celebration rainbow, while its dance runs: it takes the LEDs
+         * from the mode patterns above (thinking/speaking included: the
+         * dance already has the head), but gives way to an explicit Muse
+         * colour, a wake's ack/curious/afterglow and the error/listening
+         * patterns (sc_celebration_shows). Quiet hours, a low battery,
+         * listening and a dark screen end the dance itself through the
+         * plan's guards, so the rainbow ends with it; an unread gauge
+         * only masks it, as it masks the wake. When it stops showing in
+         * idle, where the patterns draw nothing of their own, the LEDs go
+         * black once (again while that write fails, by idle's own retry)
+         * rather than freezing the last rainbow frame. */
+        {
+            static bool rainbow_shown;
+            int64_t celeb_elapsed_ms = -1, celeb_total_ms = 0;
+            taskENTER_CRITICAL(&s_muse_lock);
+            if (s_muse_head.running && s_muse_head.cur.kind == SC_MOVE_CELEBRATE) {
+                celeb_elapsed_ms = (now - s_muse_head.cur_start_us) / 1000;
+                celeb_total_ms = sc_move_duration_ms(&s_muse_head.cur);
+            }
+            taskEXIT_CRITICAL(&s_muse_lock);
+            /* The wake guard is the ack/curious actually showing, not the
+             * wake merely armed: a suppressed wake draws its own dim/black
+             * in the patterns above, and an armed wake with a variant lit
+             * is already covered by those flags. */
+            bool shows = celeb_elapsed_ms >= 0 &&
+                         sc_celebration_shows(quiet_hours, low_battery, unread,
+                                              wake_ack_lit || wake_curious_lit, lit,
+                                              mode == MUSE_MODE_ERROR || muse_head_still(mode));
+            if (shows) {
+                uint8_t frame[PY32_LED_COUNT][3];
+                for (int i = 0; i < PY32_LED_COUNT; i++) {
+                    sc_rainbow_rgb(celeb_elapsed_ms, celeb_total_ms, i, MUSE_LIGHT_MAX, frame[i]);
+                }
+                if (stackchan_set_leds_frame(frame) == ESP_OK) {
+                    s_muse_lit = false;
+                    s_leds_black_unsent = false;
+                    rainbow_shown = true;
+                }
+            } else if (rainbow_shown) {
+                rainbow_shown = false;
+                /* Idle's own colours are dark, so black now rather than a
+                 * frozen frame until its settle: at once on a low battery
+                 * too, whatever the wake state, and in quiet hours with no
+                 * wake armed (idle draws nothing there, unread or not, so
+                 * the bright frame would freeze). A wake variant, or
+                 * quiet's dim cyan for an armed wake, already drew this
+                 * loop and stands. */
+                if (!lit && mode == MUSE_MODE_IDLE &&
+                    (low_battery ||
+                     (!wake_ack_lit && !wake_curious_lit && !(quiet_hours && wake_armed)))) {
+                    (void)leds_black();
+                }
+            }
         }
 
         /* Muse's moves take the head over the patterns' goal, which they blend back to when done. While it listens,

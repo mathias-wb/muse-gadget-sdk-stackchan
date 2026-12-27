@@ -345,7 +345,7 @@ int main(void) {{
                 self.assertLessEqual(size + 5, REGISTER_LIMIT)
 
     def test_register_fits_on_the_stack_chan_with_its_commands(self) -> None:
-        # The Stack-Chan's profile with stackchan.look, stackchan.gesture and stackchan.lights, at the largest
+        # The Stack-Chan's profile with stackchan.look, stackchan.gesture, stackchan.celebrate and stackchan.lights, at the largest
         # values the build accepts, and with every other command a Stack-Chan can build with: sound.play (on by
         # default), the avatar face's face.set and the wake word's wakeword.disable (both opt-in). Kconfig keeps
         # them apart from the apps, which with them wouldn't fit.
@@ -361,8 +361,9 @@ int main(void) {{
         for line in lines:
             commands = json.loads(line)["params"]["commands_v2"]
             self.assertLessEqual({"sound.play", "face.set", "wakeword.disable"}, set(commands))
-            look, gesture, lights = (commands[name] for name in
-                                     ("stackchan.look", "stackchan.gesture", "stackchan.lights"))
+            look, gesture, celebrate, lights = (commands[name] for name in
+                                                ("stackchan.look", "stackchan.gesture", "stackchan.celebrate",
+                                                 "stackchan.lights"))
 
             def types(command):
                 return {name: param["type"]
@@ -371,6 +372,8 @@ int main(void) {{
             self.assertEqual(set(look["required"]), set())
             self.assertEqual(types(gesture), {"name": "string", "count": "integer"})
             self.assertEqual(set(gesture["required"]), {"name"})
+            self.assertEqual(types(celebrate), {"count": "integer"})
+            self.assertEqual(set(celebrate["required"]), set())
             self.assertEqual(types(lights), dict.fromkeys(("r", "g", "b", "hold_s"), "integer"))
             self.assertEqual(set(lights["required"]), {"r", "g", "b"})
         size = max(len(line) for line in lines)

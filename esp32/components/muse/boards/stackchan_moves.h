@@ -44,7 +44,7 @@ extern "C" {
 #define SC_MOVES_MAX 4          /* moves waiting behind the running one */
 #define SC_BLEND_MS 600         /* from Muse's pose back to the motion task's own */
 
-typedef enum { SC_MOVE_LOOK, SC_MOVE_NOD, SC_MOVE_SHAKE, SC_MOVE_LOOK_AROUND } sc_move_kind_t;
+typedef enum { SC_MOVE_LOOK, SC_MOVE_NOD, SC_MOVE_SHAKE, SC_MOVE_LOOK_AROUND, SC_MOVE_CELEBRATE } sc_move_kind_t;
 
 typedef struct {
     int min, center, max;
@@ -123,6 +123,29 @@ sc_light_step_t sc_light_step(sc_light_t *l, int64_t now_us, uint8_t rgb[3]);
 void sc_light_cancel(sc_light_t *l);
 /* Something else wrote the LEDs: the next step shows Muse's colour again, if it's on. */
 void sc_light_redraw(sc_light_t *l);
+
+/*
+ * The celebration rainbow: a smooth travelling hue across the 12 LEDs
+ * (each LED its own colour, a twelfth of the wheel from its neighbour),
+ * one full wheel every SC_RAINBOW_PERIOD_MS, easing in and out over
+ * SC_RAINBOW_FADE_MS at each end of the dance so it neither pops on nor
+ * cuts off. Integer hue math: neighbouring milliseconds and the wrap
+ * from the last hue back to the first differ by a step or two of 255,
+ * never a jump. max_level caps every channel (the board's 168).
+ */
+#define SC_RAINBOW_LEDS      12
+#define SC_RAINBOW_PERIOD_MS 2400   /* one full hue wheel; a dance repeat is half of it */
+#define SC_RAINBOW_FADE_MS   240
+
+/* One LED's colour elapsed_ms into a celebration of total_ms. */
+void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level, uint8_t rgb[3]);
+/* Whether the rainbow may show now: it gives way to quiet hours, a low or
+ * unread battery, a wake's ack/curious/afterglow, an explicit Muse colour
+ * (the unread yellow among them) and the error/listening patterns. The
+ * dance itself is a head move, so quiet/listening/low/dark already end it
+ * through the plan's own guards; this is the LEDs' half. */
+bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread, bool wake_showing,
+                          bool explicit_light, bool error_or_listening);
 
 #ifdef __cplusplus
 }

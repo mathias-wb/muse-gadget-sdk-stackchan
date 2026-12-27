@@ -141,7 +141,7 @@ typedef pthread_mutex_t portMUX_TYPE;
 
 /* The bus: every servo frame and LED write, and whether the motion task sent it. */
 enum { TORQUE, GOAL, READ, LED };
-typedef struct { int kind, id, value; bool from_task; } write_t;
+typedef struct { int kind, id, value; bool from_task; int led[12]; } write_t;   /* led: an LED write's 12 words */
 static write_t g_writes[100000];
 static int g_nwrites;
 static pthread_t g_task_thread;
@@ -161,7 +161,7 @@ static void sem_wait(sem_t *s) {
 static void record(int kind, int id, int value) {
     assert(g_nwrites < (int)(sizeof(g_writes) / sizeof(g_writes[0])));
     bool from_task = g_task_started && pthread_equal(pthread_self(), g_task_thread);
-    g_writes[g_nwrites++] = (write_t){ kind, id, value, from_task };
+    g_writes[g_nwrites++] = (write_t){ kind, id, value, from_task, { 0 } };
     /* The motion task runs beside the caller: unless it's parked, it may take
      * a loop between any two of the caller's writes. */
     if (g_preempt && g_task_started && !from_task && !g_parked) {
@@ -224,7 +224,12 @@ static esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t 
         g_led_hook = NULL;
         hook();
     }
-    if (buf[0] == 0x30) record(LED, 0, buf[1] | buf[2] << 8);   /* the LED RAM: the first LED's RGB565 */
+    if (buf[0] == 0x30) {
+        record(LED, 0, buf[1] | buf[2] << 8);   /* the LED RAM: the first LED's RGB565 */
+        for (int i = 0; i < 12; i++) {
+            g_writes[g_nwrites - 1].led[i] = len >= (size_t)(3 + i * 2) ? buf[1 + i * 2] | buf[2 + i * 2] << 8 : -1;
+        }
+    }
     else if (buf[0] == 0x24 && (buf[1] & 0x40)) {
         if (g_refresh_refuse > 0) { g_refresh_refuse--; return ESP_FAIL; }
         g_refreshes++; g_refresh_at = g_nwrites;
@@ -1608,6 +1613,8 @@ static void quiet_hours_minimal(void) {
     const char *why = NULL;
     assert(stackchan_move(STACKCHAN_NOD, 0, 0, 0, 0, 1, NULL, &why) == ESP_ERR_INVALID_STATE &&
            why && strstr(why, "quiet hours"));
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 3, NULL, &why) == ESP_ERR_INVALID_STATE &&
+           why && strstr(why, "quiet hours"));   /* no dance, and no dim rainbow either */
     assert(stackchan_lights(255, 0, 0, 2000, &why) == ESP_OK);
     int at = g_nwrites;
     loops(4);
@@ -1623,6 +1630,140 @@ static void quiet_hours_minimal(void) {
     at = g_nwrites;
     loops(4);
     assert(count(at, GOAL) >= 1);   /* torque already restored at quiet end */
+}
+
+/* A celebration: the dance sways the head and the rainbow writes a changing
+ * colour most loops, each LED its own, then idle's dark comes back (no
+ * frozen rainbow frame). Precedence: an explicit colour, the error pattern
+ * and a wake's ack take the LEDs and the rainbow resumes after them;
+ * listening, quiet hours and a low battery end the dance; an unread gauge
+ * masks the rainbow while the dance goes on. */
+static bool led_uniform(int i) {
+    for (int j = 1; j < 12; j++) if (g_writes[i].led[j] != g_writes[i].led[0]) return false;
+    return true;
+}
+static int led_distinct(int from) {
+    int distinct = 0;
+    for (int i = from; i < g_nwrites; i++) {
+        if (g_writes[i].kind != LED) continue;
+        bool seen = false;
+        for (int j = from; j < i; j++) seen = seen || (g_writes[j].kind == LED && g_writes[j].value == g_writes[i].value);
+        distinct += !seen;
+    }
+    return distinct;
+}
+static void celebration_rainbow(void) {
+    g_fake = true;
+    g_now = 1000000;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(2);
+    const char *why = NULL;
+    stackchan_move_result_t r;
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 5, &r, &why) == ESP_OK && r.duration_ms == 6000);
+    int at = g_nwrites;
+    loops(30);   /* 1.2 s in: mid-dance */
+    assert(count(at, LED) >= 20);
+    assert(led_distinct(at) >= 10);   /* the hue really travels */
+    bool per_led = false;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED && !led_uniform(i) && g_writes[i].led[0] != g_writes[i].led[11]) per_led = true;
+    }
+    assert(per_led);   /* all 12 addressed, not one colour */
+    int lo, hi;
+    assert(goals_within(at, SERVO_ID_YAW, YAW_MIN, YAW_MAX, &lo, &hi) && hi - lo > 60);   /* and the head sways */
+    /* An explicit colour wins while it holds. */
+    assert(stackchan_lights(255, 200, 0, 400, &why) == ESP_OK);
+    at = g_nwrites;
+    loops(5);
+    assert(count_of(at, LED, 0, led565(168, 131, 0)) >= 1);
+    loops(10);   /* the colour ends; the rainbow resumes */
+    at = g_nwrites;
+    loops(10);
+    assert(led_distinct(at) >= 3);
+    /* The error pattern wins; the rainbow resumes after it. */
+    g_mode = MUSE_MODE_ERROR;
+    at = g_nwrites;
+    loops(5);
+    assert(count(at, LED) >= 1 && count_of(at, LED, 0, 0) == count(at, LED));
+    g_mode = MUSE_MODE_IDLE;
+    at = g_nwrites;
+    loops(10);
+    assert(led_distinct(at) >= 3);
+    /* A wake's ack wins (uniform frames only); listening then ends the dance. */
+    g_wake_draw = 0;
+    g_wake_armed = true;
+    at = g_nwrites;
+    loops(6);
+    for (int i = at; i < g_nwrites; i++) if (g_writes[i].kind == LED) assert(led_uniform(i));
+    g_wake_armed = false;
+    g_mode = MUSE_MODE_LISTENING;
+    loops(4);
+    g_mode = MUSE_MODE_IDLE;
+    loops(40);   /* afterglow fades, head settles: no rainbow left */
+    at = g_nwrites;
+    loops(10);
+    assert(led_distinct(at) <= 1 && (count(at, LED) == 0 || last_led(at) == 0));   /* dark already, or blacked */
+
+    /* Quiet hours starting mid-celebration end it; a plan queued after the
+     * quiet edge (the command read quiet as off just before) is cancelled
+     * too, not left to run when quiet ends. */
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 3, NULL, &why) == ESP_OK);
+    loops(10);
+    g_quiet_hours = true;
+    at = g_nwrites;
+    loops(5);
+    assert(count(at, GOAL) == 0);
+    /* Idle unarmed in quiet draws nothing of its own: the rainbow's last
+     * frame must be blacked, not frozen bright. A black write lands. */
+    assert(count(at, LED) >= 1 && last_led(at) == 0);
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind != LED) continue;
+        int v = g_writes[i].value;
+        assert((v >> 11) <= 1 && ((v >> 5) & 0x3f) <= 3 && (v & 0x1f) <= 1);   /* dim cap only */
+    }
+    taskENTER_CRITICAL(&s_muse_lock);
+    assert(sc_head_push(&s_muse_head, (sc_move_t){ .kind = SC_MOVE_CELEBRATE, .count = 3 }, g_now, NULL));
+    taskEXIT_CRITICAL(&s_muse_lock);
+    loops(3);
+    taskENTER_CRITICAL(&s_muse_lock);
+    bool busy = sc_head_busy(&s_muse_head);
+    taskEXIT_CRITICAL(&s_muse_lock);
+    assert(!busy);
+    g_quiet_hours = false;
+    at = g_nwrites;
+    loops(20);
+    assert(led_distinct(at) <= 1);   /* nothing resumes after quiet */
+
+    /* An unread gauge masks the rainbow (black) while the dance goes on;
+     * USB returning resumes it. A low battery ends it and blacks at once. */
+    assert(stackchan_move(STACKCHAN_CELEBRATE, 0, 0, 0, 0, 5, NULL, &why) == ESP_OK);
+    loops(10);
+    g_usb = false;
+    g_pct = -1;
+    g_mv = 0;
+    at = g_nwrites;
+    loops(5);
+    assert(count(at, LED) >= 1 && count_of(at, LED, 0, 0) == count(at, LED));
+    g_usb = true;
+    g_pct = 80;
+    g_mv = 4000;
+    at = g_nwrites;
+    loops(10);
+    assert(led_distinct(at) >= 3);   /* resumed */
+    g_usb = false;
+    g_pct = 15;
+    at = g_nwrites;
+    loops(3);
+    assert(last_led(at) == 0);   /* black at once, no frozen frame */
+    taskENTER_CRITICAL(&s_muse_lock);
+    busy = sc_head_busy(&s_muse_head);
+    taskEXIT_CRITICAL(&s_muse_lock);
+    assert(!busy);
+    g_usb = true;
+    g_pct = 80;
+    loops(40);
+    assert(last_led(at) == 0);   /* idle's dark restored */
 }
 
 /* Wake variants outside quiet: draw 0 snaps to the ack pose up-left, its
@@ -2023,6 +2164,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "quiet_hours")) quiet_hours_minimal();
     else if (!strcmp(argv[1], "wake_variants")) wake_ack_variants();
     else if (!strcmp(argv[1], "wake_afterglow_idle_black")) wake_afterglow_idle_black();
+    else if (!strcmp(argv[1], "celebration")) celebration_rainbow();
     else return 2;
     return 0;
 }
@@ -2043,7 +2185,7 @@ class StackChanMotionTest(unittest.TestCase):
                          "", prelude, flags=re.M)
         names = ("clamp_int", "scs_write_pos", "scs_set_torque", "scs_read_feedback", "pitch_stall_reset",
                  "pitch_stall_found", "pitch_check_stall", "py32_write_reg", "py32_write_reg8",
-                 "stackchan_set_leds_rgb", "motion_park", "muse_cancel_locked", "muse_log_cancel", "muse_cancel",
+                 "stackchan_set_leds_frame", "stackchan_set_leds_rgb", "motion_park", "muse_cancel_locked", "muse_log_cancel", "muse_cancel",
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move", "muse_light_level",
@@ -2205,6 +2347,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_listening_loop_seen_late_leaves_the_next_move(self):
         self.run_case("muse_listening_late")
+
+    def test_a_celebration_dances_with_a_rainbow_and_restores_idle_dark(self):
+        self.run_case("celebration")
 
     def test_the_screen_going_dark_during_a_moves_stall_read_writes_no_goal(self):
         self.run_case("muse_dark_stall")

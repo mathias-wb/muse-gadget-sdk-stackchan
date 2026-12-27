@@ -594,10 +594,11 @@ menu "Muse"
         depends on MUSE_BOARD_M5STACK_STACKCHAN && !MUSE_WASM_APPS
         default y
         help
-            Registers stackchan.look, stackchan.gesture and stackchan.lights
-            with Muse: turn the head to a pose and hold it, nod, shake or look
-            around, and set its LEDs (two strips of 6 on the head) to one
-            colour for a while. The motion task plays them
+            Registers stackchan.look, stackchan.gesture, stackchan.celebrate
+            and stackchan.lights with Muse: turn the head to a pose and hold
+            it, nod, shake or look around, celebrate with a dance and a
+            smooth rainbow across its LEDs (two strips of 6 on the head),
+            and set those LEDs to one colour for a while. The motion task plays them
             (boards/stackchan_moves.c) inside the servos' window and guards,
             and then goes back to its own patterns. A dark screen wakes for
             them. While it listens (a talk press held) the head stays still:
