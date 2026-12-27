@@ -1423,10 +1423,11 @@ static void show_call_button(void)
     s_call_btn_shown = in_call;
     muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(in_call ? 0xe0393b : 0x2fbf71), 0);
     if (s_call_btn_icon) {
-        /* Idle: a normal phone. In a call: the phone turned down to
-         * hang up (135 degrees), on the red disc. */
+        /* Both glyphs sit 90 degrees clockwise from LVGL's phone.
+         * In a call, a further 135 degrees turns it down to hang up
+         * on the red disc. LVGL rotations are in tenths of a degree. */
         lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
-        lv_obj_set_style_transform_rotation(s_call_btn_icon, in_call ? 1350 : 0, 0);
+        lv_obj_set_style_transform_rotation(s_call_btn_icon, in_call ? 2250 : 900, 0);
     }
 }
 
