@@ -304,9 +304,15 @@ static void animations(void) {
     for (int i = 0; i < sc_animation_registry_count(); i++) {
         const sc_animation_descriptor_t *a = sc_animation_registry_at(i);
         assert(a && a->id && a->name && a->detail && a->developer_visible);
-        assert(a->duration_ms > 0 && a->steps && a->step_count >= 1);
-        assert(a->step_count <= 4);
-        assert(!a->return_to_default || a->step_count < 4);
+        assert(a->duration_ms > 0);
+        if (a->live_pose) {
+            assert(a->step_count == 0 && !a->return_to_default);
+            assert(a->entry_ms > 0 && a->pose_hold_ms >= a->entry_ms);
+            assert(a->pose_hold_ms < a->duration_ms);
+        } else {
+            assert(a->steps && a->step_count >= 1 && a->step_count <= 4);
+            assert(!a->return_to_default || a->step_count < 4);
+        }
         for (int j = i + 1; j < sc_animation_registry_count(); j++) {
             assert(strcmp(a->id, sc_animation_registry_at(j)->id));
         }
@@ -319,7 +325,7 @@ static void animations(void) {
     assert(animation("celebration")->duration_ms == 4200);
     assert(animation("ack")->duration_ms == 2400);
     assert(animation("listening")->duration_ms == 2400);
-    assert(animation("thinking")->duration_ms == 3800);
+    assert(animation("thinking")->duration_ms == 4500);
     assert(animation("speaking")->duration_ms == 2400);
     assert(sc_animation_descriptor_rgb(animation("greet"), 600, rgb));
     assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
@@ -336,9 +342,9 @@ static void animations(void) {
     assert(sc_animation_descriptor_rgb(animation("curious"), 700, rgb));
     assert(rgb[2] > rgb[1] && rgb[1] > rgb[0] && rgb[2] <= 130);
     assert(sc_animation_descriptor_rgb(animation("listening"), 900, rgb));
-    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* Developer-only blue swell */
-    assert(!animation("listening")->live_rgb);    /* never the normal flow */
-    assert(sc_animation_descriptor_rgb(animation("thinking"), 800, rgb));
+    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* blue swell */
+    assert(animation("listening")->live_rgb);     /* push-to-talk lights only */
+    assert(sc_animation_descriptor_rgb(animation("thinking"), 1500, rgb));
     assert(rgb[0] == 70 && rgb[1] == 15 && rgb[2] == 75);   /* purple peak */
     assert(sc_animation_descriptor_rgb(animation("speaking"), 450, rgb));
     assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* Purrito orange peak */
@@ -346,26 +352,50 @@ static void animations(void) {
     assert(!sc_animation_descriptor_rgb(animation("nod"), 2000, rgb));
     assert(!sc_animation_descriptor_rgb(animation("nod"), -1, rgb));
 
-    /* Thinking ponders up-left, side to side, repeating. */
+    /* Thinking enters up-left, arcs up-right and back, repeating,
+     * with the pitch rising through each arc. */
     float yaw_deg, pitch_deg;
     animation("thinking")->live_pose(0, &yaw_deg, &pitch_deg);
     assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
-    animation("thinking")->live_pose(800, &yaw_deg, &pitch_deg);
-    assert(yaw_deg == -10.0f && pitch_deg == 10.0f);
-    animation("thinking")->live_pose(1600, &yaw_deg, &pitch_deg);
+    animation("thinking")->live_pose(700, &yaw_deg, &pitch_deg);
     assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
-    animation("thinking")->live_pose(2400, &yaw_deg, &pitch_deg);
-    assert(yaw_deg == -10.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(1500, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 0.0f && pitch_deg == 14.0f);
+    animation("thinking")->live_pose(2300, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(3100, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 0.0f && pitch_deg == 14.0f);
+    animation("thinking")->live_pose(3900, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(5500, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 26.0f && pitch_deg == 10.0f);
+
+    /* The live LED timelines are the Developer timelines, apart
+     * from the preview's fade-out at the very end. */
+    const char *live_ids[] = { "curious", "listening", "thinking", "speaking" };
+    for (unsigned i = 0; i < sizeof(live_ids) / sizeof(live_ids[0]); i++) {
+        const sc_animation_descriptor_t *a = animation(live_ids[i]);
+        for (int elapsed = 0; elapsed <= 1800 && elapsed <= a->duration_ms - 250;
+             elapsed += 100) {
+            uint8_t preview[3], live[3];
+            assert(sc_animation_descriptor_rgb(a, elapsed, preview));
+            a->live_rgb(elapsed, 0, live);
+            assert(!memcmp(preview, live, sizeof(preview)));
+        }
+    }
 }
 
 /* One presentation owner: safety, celebration, Developer preview,
- * speaking, thinking, wake curious/ack, explicit colour, then legacy.
+ * speaking, thinking, wake curious/ack, push-to-talk listening,
+ * explicit colour, then legacy.
  * Legacy and explicit colour never overwrite an animation owner. */
 static void presentation(void) {
     sc_presentation_inputs_t in = { 0 };
     assert(sc_presentation_owner(&in) == SC_PRESENTATION_LEGACY);
     in.explicit_colour = true;
     assert(sc_presentation_owner(&in) == SC_PRESENTATION_EXPLICIT);
+    in.listening = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_LISTENING);
     in.wake_animation = true;
     assert(sc_presentation_owner(&in) == SC_PRESENTATION_WAKE);
     in.thinking = true;
@@ -379,6 +409,7 @@ static void presentation(void) {
     in.safety = true;
     assert(sc_presentation_owner(&in) == SC_PRESENTATION_SAFETY);
     assert(sc_presentation_is_animation(SC_PRESENTATION_WAKE));
+    assert(sc_presentation_is_animation(SC_PRESENTATION_LISTENING));
     assert(sc_presentation_is_animation(SC_PRESENTATION_THINKING));
     assert(sc_presentation_is_animation(SC_PRESENTATION_SPEAKING));
     assert(!sc_presentation_is_animation(SC_PRESENTATION_EXPLICIT));

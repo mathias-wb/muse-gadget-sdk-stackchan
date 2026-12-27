@@ -39,9 +39,13 @@ extern "C" {
  * A descriptor is data and pure timeline functions; it never touches
  * hardware, locks, modes or settings. IDs are unique slugs, name and
  * detail are required, at most four steps queue (fewer with
- * return_to_default), and duration_ms must cover the steps. A new
- * live_rgb/live_pose does not by itself create a live conversation
- * state; the board maps modes to descriptors explicitly.
+ * return_to_default), and duration_ms must cover the steps. A
+ * pose-driven animation instead declares live_pose, entry_ms and
+ * pose_hold_ms: the board blends in over entry_ms, renders the same
+ * pose timeline in the Developer preview and the live state, then
+ * blends back to centre over the rest of duration_ms in the preview.
+ * A new live_rgb/live_pose does not by itself create a live
+ * conversation state; the board maps modes to descriptors explicitly.
  */
 
 #define SC_PURRITO_ORANGE_R 255   /* #FF7A1A */
@@ -49,13 +53,16 @@ extern "C" {
 #define SC_PURRITO_ORANGE_B 26
 #define SC_ANIMATION_SHAKE_REST_PERCENT 30
 
-/* Thinking's pondering pose: up and to Stack-Chan's left, swinging
- * repeatedly between these yaw endpoints until another animation
- * takes over. */
+/* Thinking's sky-searching pose: entry up and to Stack-Chan's left,
+ * then an arc to up-right and back, repeating until another
+ * animation takes over. Pitch rises a little through each arc. */
 #define SC_THINKING_YAW_LEFT_DEG   (-26)
-#define SC_THINKING_YAW_RIGHT_DEG  (-10)
+#define SC_THINKING_YAW_RIGHT_DEG  26
 #define SC_THINKING_PITCH_DEG      10
-#define SC_THINKING_PERIOD_MS      1600
+#define SC_THINKING_ARC_LIFT_DEG   4
+#define SC_THINKING_ENTRY_MS       700
+#define SC_THINKING_LEG_MS         1600
+#define SC_THINKING_PERIOD_MS      (2 * SC_THINKING_LEG_MS)
 
 /* Speaking's canonical pose: centred and slightly raised. */
 #define SC_SPEAKING_YAW_DEG    0
@@ -85,12 +92,18 @@ typedef struct {
 typedef bool (*sc_animation_led_fn)(int64_t elapsed_ms, int duration_ms,
                                     uint8_t rgb[3]);
 
-/* A live conversation-state colour. level_percent is the voice level
- * for speaking and is ignored by the other states. */
+/* The canonical live colour timeline. The Developer preview uses
+ * this same timeline, with only a fade-out added at its end, so the
+ * preview and the live state animate alike. level_percent is kept
+ * for callers that have a voice level; the named timelines do not
+ * restate a separate voice-reactive pattern. */
 typedef void (*sc_animation_live_rgb_fn)(int64_t elapsed_ms, int level_percent,
                                          uint8_t rgb[3]);
 
-/* A live conversation-state pose, in degrees from centre. */
+/* The canonical pose timeline, in degrees from centre. For a
+ * pose-driven animation the board blends from the starting pose to
+ * this timeline over entry_ms; the timeline itself then holds or
+ * repeats for as long as the live state lasts. */
 typedef void (*sc_animation_pose_fn)(int64_t elapsed_ms,
                                      float *yaw_deg, float *pitch_deg);
 
@@ -103,6 +116,8 @@ typedef struct {
     bool return_to_default;      /* queue the centre look after the steps */
     const sc_animation_step_t *steps;
     int step_count;
+    int entry_ms;                /* pose-driven: blend-in time */
+    int pose_hold_ms;            /* pose-driven: return starts here */
     sc_animation_led_fn led_rgb;
     sc_animation_live_rgb_fn live_rgb;   /* NULL when not a live state */
     sc_animation_pose_fn live_pose;      /* NULL when the pose is fixed */

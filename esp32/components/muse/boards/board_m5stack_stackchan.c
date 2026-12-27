@@ -105,7 +105,7 @@
 
 /* Idle settles in the center for this many motion loops (40 ms each, ~1.4 s) before it lets go of torque */
 #define IDLE_SETTLE_LOOPS      35
-#define QUIET_LED_MAX          12   /* quiet-hours LED cap: visible tiny ack, not a glow */
+#define QUIET_LED_MAX          8    /* quiet-hours LED cap: the dimmest visible step */
 
 /* Feetech SCSCL registers & instructions */
 #define SCS_INST_READ          0x02
@@ -1459,10 +1459,12 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
     return ESP_OK;
 }
 
-/* One registered animation: cancel what the head was doing, start
- * its LED timeline, then queue the descriptor's head steps. There is
- * no per-animation switch here: registry.c declares the steps, the
- * LED timeline and whether it returns to the default pose. */
+/* One registered animation: cancel what the head was doing and start
+ * its timeline. Queued animations then queue the descriptor's head
+ * steps. Pose-driven animations queue nothing: the motion task
+ * renders the descriptor's canonical pose timeline, the same one
+ * the live state uses, and blends back to centre at the end. There
+ * is no per-animation switch here: registry.c declares it all. */
 esp_err_t stackchan_animation_run(const sc_animation_descriptor_t *animation,
                                   const char **why)
 {
@@ -1474,10 +1476,17 @@ esp_err_t stackchan_animation_run(const sc_animation_descriptor_t *animation,
     for (int i = 0; animation && i < sc_animation_registry_count(); i++) {
         registered |= sc_animation_registry_at(i) == animation;
     }
-    if (!registered || !animation->id || !animation->steps ||
-        animation->duration_ms <= 0 || animation->step_count < 1 ||
-        animation->step_count > SC_MOVES_MAX ||
-        (animation->return_to_default && animation->step_count >= SC_MOVES_MAX)) {
+    bool pose_driven = animation && animation->live_pose;
+    if (!registered || !animation->id || animation->duration_ms <= 0 ||
+        (pose_driven
+             ? animation->step_count != 0 || animation->return_to_default ||
+                   animation->entry_ms <= 0 ||
+                   animation->pose_hold_ms < animation->entry_ms ||
+                   animation->pose_hold_ms >= animation->duration_ms
+             : !animation->steps || animation->step_count < 1 ||
+                   animation->step_count > SC_MOVES_MAX ||
+                   (animation->return_to_default &&
+                    animation->step_count >= SC_MOVES_MAX))) {
         *why = "no such animation";
         return ESP_ERR_INVALID_ARG;
     }
@@ -1546,6 +1555,68 @@ esp_err_t stackchan_animation_run_id(const char *id, const char **why)
         return ESP_ERR_INVALID_ARG;
     }
     return stackchan_animation_run(animation, why);
+}
+
+/* The queued look's cosine ease, shared by every pose blend so a
+ * Developer preview and the live state travel the same way. */
+static float animation_ease(int64_t elapsed_ms, int duration_ms)
+{
+    if (elapsed_ms <= 0) return 0.0f;
+    if (elapsed_ms >= duration_ms) return 1.0f;
+    float x = (float)elapsed_ms / (float)duration_ms;
+    return (1.0f - cosf(3.14159265f * x)) * 0.5f;
+}
+
+static int animation_lerp(int from, int to, float ease)
+{
+    float v = (float)from + ((float)to - (float)from) * ease;
+    return (int)lroundf(v);
+}
+
+/* A pose-driven animation's head target elapsed_ms in, blending from
+ * the pose it started in over entry_ms. With preview_return, the
+ * last part of duration_ms blends back to the default pose; a live
+ * state passes false and holds or repeats its timeline instead. */
+static void animation_pose_target(const sc_animation_descriptor_t *animation,
+                                  int64_t elapsed_ms, int start_yaw, int start_pitch,
+                                  bool preview_return, int *target_yaw, int *target_pitch)
+{
+    float yaw_deg = 0.0f, pitch_deg = 0.0f;
+    int64_t pose_ms = elapsed_ms;
+    if (preview_return && elapsed_ms >= animation->pose_hold_ms) {
+        pose_ms = animation->pose_hold_ms;
+    }
+    animation->live_pose(pose_ms, &yaw_deg, &pitch_deg);
+    int pose_yaw = YAW_CENTER +
+                   (int)lroundf(yaw_deg * (float)SC_STEPS_PER_5_DEG / 5.0f);
+    int pose_pitch = PITCH_CENTER +
+                     (int)lroundf(pitch_deg * (float)SC_STEPS_PER_5_DEG / 5.0f);
+    if (preview_return && elapsed_ms >= animation->pose_hold_ms) {
+        float ease = animation_ease(elapsed_ms - animation->pose_hold_ms,
+                                    animation->duration_ms - animation->pose_hold_ms);
+        *target_yaw = animation_lerp(pose_yaw, YAW_CENTER, ease);
+        *target_pitch = animation_lerp(pose_pitch, PITCH_CENTER, ease);
+        return;
+    }
+    float ease = animation_ease(elapsed_ms, animation->entry_ms);
+    *target_yaw = animation_lerp(start_yaw, pose_yaw, ease);
+    *target_pitch = animation_lerp(start_pitch, pose_pitch, ease);
+}
+
+/* Hold the pose the head is actually in, once, so it does not carry
+ * on to a goal sent before quiet hours or a push-to-talk press.
+ * Each servo is held independently if its feedback read succeeds. */
+static void hold_present_pose(int *sent_yaw, int *sent_pitch)
+{
+    int pos = 0, load = 0, current = 0;
+    if (scs_read_feedback(SERVO_ID_YAW, &pos, &load, &current)) {
+        *sent_yaw = clamp_int(pos, YAW_MIN, YAW_MAX);
+        scs_write_pos(SERVO_ID_YAW, (uint16_t)*sent_yaw, 40, 0);
+    }
+    if (scs_read_feedback(SERVO_ID_PITCH, &pos, &load, &current)) {
+        *sent_pitch = clamp_int(pos, PITCH_MIN, PITCH_MAX);
+        scs_write_pos(SERVO_ID_PITCH, (uint16_t)*sent_pitch, 40, 0);
+    }
 }
 
 /* The running animation's LEDs for this loop, over the mode patterns
@@ -1656,12 +1727,27 @@ static void stackchan_motion_task(void *arg)
      * then the state resumes. */
     muse_mode_t prev_presentation_mode = MUSE_MODE_BOOT;
     bool prev_wake_armed = false, prev_stream_speaking = false;
+    bool prev_mic_ring = false;
     bool thinking_was = false;
     int64_t thinking_since_us = 0;
     int thinking_start_yaw = YAW_CENTER, thinking_start_pitch = PITCH_CENTER;
+    bool speaking_was = false;
+    int64_t speaking_since_us = 0;
+    int speaking_start_yaw = YAW_CENTER, speaking_start_pitch = PITCH_CENTER;
+    bool listening_was = false;
+    int64_t listening_since_us = 0;
+    bool quiet_was_prev = quiet_start;
+    /* The Developer preview the motion task last rendered, and the
+     * pose it set out from, latched on its first loop. */
+    const sc_animation_descriptor_t *preview_seen = NULL;
+    int64_t preview_seen_since_us = 0;
+    int preview_start_yaw = YAW_CENTER, preview_start_pitch = PITCH_CENTER;
+    sc_presentation_owner_t prev_owner = SC_PRESENTATION_LEGACY;
+    int64_t resume_since_us = 0;
+    int resume_start_yaw = YAW_CENTER, resume_start_pitch = PITCH_CENTER;
     /* Live-state descriptors, declared in the registry. The board
-     * supplies elapsed time and voice level; it does not restate
-     * their colours or poses. */
+     * supplies elapsed time; it does not restate their colours or
+     * poses. */
     const sc_animation_descriptor_t *curious_animation =
         sc_animation_registry_find("curious");
     const sc_animation_descriptor_t *ack_animation =
@@ -1670,6 +1756,8 @@ static void stackchan_motion_task(void *arg)
         sc_animation_registry_find("thinking");
     const sc_animation_descriptor_t *speaking_animation =
         sc_animation_registry_find("speaking");
+    const sc_animation_descriptor_t *listening_animation =
+        sc_animation_registry_find("listening");
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
@@ -1751,7 +1839,9 @@ static void stackchan_motion_task(void *arg)
                                (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING);
         bool speaking_now = mode == MUSE_MODE_SPEAKING || stream_speaking;
         bool thinking_now = mode == MUSE_MODE_THINKING && !stream_speaking;
+        bool mic_ring = muse_mic_ring_on();
         bool state_began = (wake_armed && !prev_wake_armed) ||
+                           (mic_ring && !prev_mic_ring) ||
                            (stream_speaking && !prev_stream_speaking) ||
                            (mode != prev_presentation_mode &&
                             (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_THINKING ||
@@ -1765,12 +1855,19 @@ static void stackchan_motion_task(void *arg)
         prev_presentation_mode = mode;
         prev_wake_armed = wake_armed;
         prev_stream_speaking = stream_speaking;
+        prev_mic_ring = mic_ring;
         if (thinking_now && !thinking_was) {
             thinking_since_us = now;
             thinking_start_yaw = sent_yaw;
             thinking_start_pitch = sent_pitch;
         }
         thinking_was = thinking_now;
+        if (speaking_now && !speaking_was) {
+            speaking_since_us = now;
+            speaking_start_yaw = sent_yaw;
+            speaking_start_pitch = sent_pitch;
+        }
+        speaking_was = speaking_now;
 
         /* The boot greet, once the first power reading is in: green,
          * centre and nod, in BOOT or the first IDLE after it. Quiet
@@ -1937,14 +2034,21 @@ static void stackchan_motion_task(void *arg)
         bool woke = quiet;   /* as on a mode change: the mode takes torque back */
         quiet = false;
         if (woke && thinking_now) {
-            /* Thinking began while dark: its pondering entry starts
-             * when it becomes visible, not while asleep. */
+            /* Thinking began while dark: its entry starts when it
+             * becomes visible, not while asleep. */
             thinking_since_us = now;
             thinking_start_yaw = sent_yaw;
             thinking_start_pitch = sent_pitch;
         }
+        if (woke && speaking_now) {
+            speaking_since_us = now;
+            speaking_start_yaw = sent_yaw;
+            speaking_start_pitch = sent_pitch;
+        }
+        if (woke) {
+            listening_was = false;   /* its pulse restarts visibly below */
+        }
         bool torque_was_on = torque_active;   /* a Muse move this loop starts from where the servos say, if not */
-        float level = muse_state_level();
         float t = (float)(esp_timer_get_time() % 31415926) / 1000000.0f;
 
         /* Low battery safety guard: release servo torque and turn off LEDs to protect battery cell */
@@ -1957,6 +2061,15 @@ static void stackchan_motion_task(void *arg)
             pitch_stall_reset();
             torque_active = false;
         }
+
+        if (quiet_hours && !quiet_was_prev && torque_active && !low_battery) {
+            /* Quiet starting mid-travel: hold the present pose once.
+             * After this, quiet writes no servo goals and changes no
+             * torque state. An unread gauge does not stop travel
+             * already commanded, so it does not block the hold. */
+            hold_present_pose(&sent_yaw, &sent_pitch);
+        }
+        quiet_was_prev = quiet_hours;
 
         if (mode != prev_mode || woke) {
             ESP_LOGD(TAG, "Mode changed: %d -> %d", prev_mode, mode);
@@ -1980,28 +2093,63 @@ static void stackchan_motion_task(void *arg)
          * draws it again. */
         top_touch_poll(now);
 
+        /* Push-to-talk listening: the Listening light pulse only,
+         * from the press (mic ring) through capture, with no generic
+         * listening motion. A wake's curious or ack owns instead. */
+        bool listening_now = (mic_ring || mode == MUSE_MODE_LISTENING) &&
+                             !wake_armed && !wake_ack_lit && !wake_curious_lit &&
+                             !thinking_now && !speaking_now;
+        if (listening_now && !listening_was) {
+            listening_since_us = now;
+            if (!quiet_hours && torque_active && !low_battery) {
+                /* Stop travel already under way under the finger.
+                 * After this one hold, push-to-talk writes no goals. */
+                hold_present_pose(&sent_yaw, &sent_pitch);
+            }
+        }
+        listening_was = listening_now;
+
         /* One owner for this loop's head and LEDs
          * (stackchan_animations/presentation.h). Only that owner renders below;
          * legacy patterns and an explicit colour wait underneath a
          * named or state animation instead of overwriting it. */
         taskENTER_CRITICAL(&s_muse_lock);
+        const sc_animation_descriptor_t *preview =
+            s_animation.on ? s_animation.descriptor : NULL;
+        int64_t preview_since_us = s_animation.start_us;
         sc_presentation_inputs_t presentation_in = {
             .safety = low_battery,
             .celebration = s_muse_head.running &&
                            s_muse_head.cur.kind == SC_MOVE_CELEBRATE,
-            .developer_animation = s_animation.on && s_animation.descriptor &&
-                                   s_animation.descriptor->led_rgb,
+            .developer_animation = preview && preview->led_rgb,
             .speaking = speaking_now,
             .thinking = thinking_now,
             .wake_animation = (wake_armed && !wake_suppressed && mode == MUSE_MODE_IDLE) ||
                               (wake_ack_fading && mode == MUSE_MODE_IDLE) ||
                               ((wake_ack_lit || wake_curious_lit) &&
                                mode == MUSE_MODE_LISTENING),
+            .listening = listening_now,
             .explicit_colour = s_muse_light.on,
         };
         taskEXIT_CRITICAL(&s_muse_lock);
+        if (preview && (preview != preview_seen ||
+                        preview_since_us != preview_seen_since_us)) {
+            preview_seen = preview;
+            preview_seen_since_us = preview_since_us;
+            preview_start_yaw = sent_yaw;
+            preview_start_pitch = sent_pitch;
+        }
         sc_presentation_owner_t owner = sc_presentation_owner(&presentation_in);
         bool animation_owner = sc_presentation_is_animation(owner);
+        if (prev_owner == SC_PRESENTATION_DEVELOPER &&
+            (owner == SC_PRESENTATION_SPEAKING || owner == SC_PRESENTATION_THINKING)) {
+            /* A preview during a state ended: blend back to the
+             * state's current pose instead of jumping to it. */
+            resume_since_us = now;
+            resume_start_yaw = sent_yaw;
+            resume_start_pitch = sent_pitch;
+        }
+        prev_owner = owner;
 
         /* Muse's explicit colour shows only when it owns the loop.
          * Under an animation it is held and redrawn afterwards. */
@@ -2034,10 +2182,11 @@ static void stackchan_motion_task(void *arg)
         case MUSE_MODE_IDLE: {
             if (animation_owner && owner != SC_PRESENTATION_WAKE) {
                 /* A Developer, celebration or streamed-speaking owner
-                 * renders below. Idle's settle must not release torque
-                 * or black the LEDs underneath it. */
-                target_yaw = YAW_CENTER;
-                target_pitch = PITCH_CENTER;
+                 * renders below. Push-to-talk holds the pose it found:
+                 * lights only. Idle's settle must not release torque
+                 * or black the LEDs underneath any of them. */
+                target_yaw = owner == SC_PRESENTATION_LISTENING ? sent_yaw : YAW_CENTER;
+                target_pitch = owner == SC_PRESENTATION_LISTENING ? sent_pitch : PITCH_CENTER;
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
                 break;
@@ -2052,11 +2201,12 @@ static void stackchan_motion_task(void *arg)
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
                 if (owner == SC_PRESENTATION_WAKE || owner == SC_PRESENTATION_LEGACY) {
-                    leds_pattern(0, 6, QUIET_LED_MAX);
+                    leds_pattern(0, 4, QUIET_LED_MAX);
                 }
                 break;
             }
-            if (owner == SC_PRESENTATION_WAKE && wake_armed && !low_battery && !unread && !wake_suppressed) {
+            if (owner == SC_PRESENTATION_WAKE && wake_armed && !quiet_hours &&
+                !low_battery && !unread && !wake_suppressed) {
                 /* "Hey Muse" heard, waiting for speech. One wake in
                  * four: the fast ack snap up-left, its bright blue
                  * pulse decaying to a 30% afterglow hold. The rest:
@@ -2075,19 +2225,16 @@ static void stackchan_motion_task(void *arg)
                     wake_start_pitch = sent_pitch;
                 }
                 wake_eligible_was = true;
-                if (wake_variant == SC_WAKE_ACK) {
-                    /* The Developer ack's 120 ms travel up-left. */
-                    float ease = sc_wake_ease((now - wake_armed_since_us) / 1000, SC_WAKE_ACK_MS);
-                    target_yaw = sc_wake_lerp(wake_start_yaw,
-                                              YAW_CENTER + SC_WAKE_ACK_YAW_STEPS, ease);
-                    target_pitch = sc_wake_lerp(wake_start_pitch,
-                                                PITCH_CENTER + SC_WAKE_ACK_PITCH_STEPS, ease);
-                } else {
-                    float ease = sc_wake_curious_ease((now - wake_armed_since_us) / 1000);
-                    target_yaw = sc_wake_lerp(wake_start_yaw,
-                                              YAW_CENTER + SC_WAKE_CURIOUS_YAW_STEPS, ease);
-                    target_pitch = sc_wake_lerp(wake_start_pitch,
-                                                PITCH_CENTER + SC_WAKE_CURIOUS_PITCH_STEPS, ease);
+                /* Exactly the Developer curious or ack: same entry
+                 * travel, pose and LED timeline, then held while the
+                 * wake waits instead of returning to centre. */
+                const sc_animation_descriptor_t *wake_animation =
+                    wake_variant == SC_WAKE_ACK ? ack_animation : curious_animation;
+                int64_t wake_elapsed_ms = (now - wake_armed_since_us) / 1000;
+                if (wake_animation && wake_animation->live_pose) {
+                    animation_pose_target(wake_animation, wake_elapsed_ms,
+                                          wake_start_yaw, wake_start_pitch, false,
+                                          &target_yaw, &target_pitch);
                 }
                 if (!torque_active) {
                     scs_set_torque(SERVO_ID_YAW, true);
@@ -2098,32 +2245,17 @@ static void stackchan_motion_task(void *arg)
                 idle_settle_ticks = 0;
                 idle_led_ticks = 0;
                 {
-                    uint8_t r, g, b;
-                    if (wake_variant == SC_WAKE_ACK) {
-                        /* Bright pulse decaying to the 30% afterglow
-                         * hold; the timeline, not a repeating pulse,
-                         * so quiet/low/unread masking resumes where it left. */
-                        uint8_t rgb[3] = { 0, 0, 0 };
-                        if (ack_animation && ack_animation->live_rgb) {
-                            ack_animation->live_rgb((now - wake_ack_since_us) / 1000,
-                                                    0, rgb);
-                        }
-                        r = rgb[0]; g = rgb[1]; b = rgb[2];
-                    } else {
-                        /* The curious wave, from when the tilt
-                         * started, eased in with it. */
-                        uint8_t rgb[3] = { 0, 0, 0 };
-                        int64_t elapsed_ms = (now - wake_armed_since_us) / 1000;
-                        if (curious_animation && curious_animation->live_rgb) {
-                            curious_animation->live_rgb(elapsed_ms, 0, rgb);
-                        }
-                        int level = (int)(100.0f * sc_wake_smoothstep(
-                                              (float)elapsed_ms / 250.0f) + 0.5f);
-                        r = (uint8_t)sc_animation_scale(rgb[0], level);
-                        g = (uint8_t)sc_animation_scale(rgb[1], level);
-                        b = (uint8_t)sc_animation_scale(rgb[2], level);
+                    uint8_t rgb[3] = { 0, 0, 0 };
+                    if (wake_animation && wake_animation->live_rgb) {
+                        /* The ack timeline runs from the original
+                         * arm, so masking resumes its hold and never
+                         * re-pulses. Curious re-enters from here. */
+                        int64_t led_ms = wake_variant == SC_WAKE_ACK
+                                             ? (now - wake_ack_since_us) / 1000
+                                             : wake_elapsed_ms;
+                        wake_animation->live_rgb(led_ms, 0, rgb);
                     }
-                    leds_pattern(r, g, b);
+                    leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
                 break;
             }
@@ -2157,7 +2289,9 @@ static void stackchan_motion_task(void *arg)
             /* Settled in center after IDLE_SETTLE_LOOPS (~1.4s): release servo torque if it's on (saves ~500mA!).
              * The head then stays still until the mode leaves idle. The LEDs go dark once on their own count, which
              * Muse's moves don't hold up. */
-            if (idle_settle_ticks > IDLE_SETTLE_LOOPS && torque_active) {
+            if (!quiet_hours && idle_settle_ticks > IDLE_SETTLE_LOOPS && torque_active) {
+                /* Quiet hours change no servo state at all: releasing
+                 * torque could let the head droop and move. */
                 scs_set_torque(SERVO_ID_YAW, false);
                 scs_set_torque(SERVO_ID_PITCH, false);
                 pitch_stall_reset();
@@ -2213,48 +2347,51 @@ static void stackchan_motion_task(void *arg)
                 }
                 break;
             }
-            /* No tilt or nod: the goals last sent stay (a move already under way finishes). PWR and the screen
-             * are on the head, so this helps a held press stay under the finger. Muse's moves end below. */
+            /* Push-to-talk writes no servo goals. PWR and the screen
+             * are on the head, so this helps a held press stay under
+             * the finger. A wake variant below is the exception. */
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
 
-            if (owner == SC_PRESENTATION_WAKE && wake_ack_lit && !wake_ack_fading) {
-                /* Speech after an ack wake: the afterglow holds at
-                 * 30% through capture (decaying to it first if speech
-                 * came quickly), instead of the listening pulse.
-                 * Quiet masks it with the dim steady cyan, neither
-                 * variant, and it resumes if quiet ends mid-capture. */
+            if (owner == SC_PRESENTATION_WAKE &&
+                ((wake_ack_lit && !wake_ack_fading) || wake_curious_lit)) {
+                /* Speech after a wake: the exact Developer curious
+                 * or ack finishes its travel and holds through
+                 * capture, with its wave or afterglow. Quiet masks
+                 * both variants with dim steady cyan and no servo
+                 * movement; they resume if quiet ends mid-capture. */
                 if (quiet_hours) {
-                    leds_pattern(0, 6, QUIET_LED_MAX);
+                    leds_pattern(0, 4, QUIET_LED_MAX);
                 } else {
+                    const sc_animation_descriptor_t *wake_animation =
+                        wake_ack_lit ? ack_animation : curious_animation;
+                    int64_t wake_elapsed_ms = (now - wake_armed_since_us) / 1000;
+                    if (wake_animation && wake_animation->live_pose) {
+                        animation_pose_target(wake_animation, wake_elapsed_ms,
+                                              wake_start_yaw, wake_start_pitch, false,
+                                              &target_yaw, &target_pitch);
+                    }
                     uint8_t rgb[3] = { 0, 0, 0 };
-                    if (ack_animation && ack_animation->live_rgb) {
-                        ack_animation->live_rgb((now - wake_ack_since_us) / 1000,
-                                                0, rgb);
+                    if (wake_animation && wake_animation->live_rgb) {
+                        int64_t led_ms = wake_ack_lit
+                                             ? (now - wake_ack_since_us) / 1000
+                                             : wake_elapsed_ms;
+                        wake_animation->live_rgb(led_ms, 0, rgb);
                     }
                     leds_pattern(rgb[0], rgb[1], rgb[2]);
                 }
-            } else if (owner == SC_PRESENTATION_WAKE && wake_curious_lit) {
-                /* Speech after a curious wake: its peaceful wave
-                 * carries through capture, as the ack afterglow
-                 * does, so the two stay tellable apart while
-                 * listening. Quiet masks it dim, as the ack. */
-                if (quiet_hours) {
-                    leds_pattern(0, 6, QUIET_LED_MAX);
-                } else {
-                    uint8_t rgb[3] = { 0, 0, 0 };
-                    if (curious_animation && curious_animation->live_rgb) {
-                        curious_animation->live_rgb((now - wake_armed_since_us) / 1000,
-                                                    0, rgb);
-                    }
-                    leds_pattern(rgb[0], rgb[1], rgb[2]);
+            } else if (owner == SC_PRESENTATION_LISTENING) {
+                /* Push-to-talk: pulse the Listening lights only.
+                 * The head stays exactly where it was, quiet hours
+                 * cap the pulse dim, and an explicit colour waits
+                 * underneath and returns afterwards. */
+                uint8_t rgb[3] = { 0, 0, 0 };
+                if (listening_animation && listening_animation->live_rgb) {
+                    listening_animation->live_rgb((now - listening_since_us) / 1000,
+                                                  0, rgb);
                 }
+                leds_pattern(rgb[0], rgb[1], rgb[2]);
             } else if (owner == SC_PRESENTATION_LEGACY) {
-                /* No wake variant latched (push-to-talk): there is no
-                 * generic listening animation in the normal flow.
-                 * Curious and ack are the listening presentation;
-                 * Listening remains a Developer preview only. An
-                 * explicit colour, if one is on, owns this loop. */
                 leds_pattern(0, 0, 0);
             }
             break;
@@ -2274,26 +2411,21 @@ static void stackchan_motion_task(void *arg)
                 target_pitch = PITCH_CENTER;
                 break;
             }
-            /* Pondering: up and to Stack-Chan's left, swinging side
-             * to side repeatedly until the next animation. Entry
-             * eases from the pose thinking started in. Quiet hours
-             * hold the current pose instead. */
+            /* The Developer thinking timeline, live: entry up-left,
+             * then arc up-right and back, searching the sky, until
+             * the next state. Quiet hours hold the current pose and
+             * write no servo goals; the purple pulse is capped dim. */
             if (quiet_hours) {
                 target_yaw = sent_yaw;
                 target_pitch = sent_pitch;
-            } else {
-                float yaw_deg = 0.0f, pitch_deg = 0.0f;
-                if (thinking_animation && thinking_animation->live_pose) {
-                    thinking_animation->live_pose((now - thinking_since_us) / 1000,
-                                                  &yaw_deg, &pitch_deg);
-                }
-                int pose_yaw = YAW_CENTER +
-                               (int)(yaw_deg * (float)SC_STEPS_PER_5_DEG / 5.0f);
-                int pose_pitch = PITCH_CENTER +
-                                 (int)(pitch_deg * (float)SC_STEPS_PER_5_DEG / 5.0f);
-                float ease = sc_wake_ease((now - thinking_since_us) / 1000, 700);
-                target_yaw = sc_wake_lerp(thinking_start_yaw, pose_yaw, ease);
-                target_pitch = sc_wake_lerp(thinking_start_pitch, pose_pitch, ease);
+            } else if (thinking_animation && thinking_animation->live_pose) {
+                animation_pose_target(thinking_animation,
+                                      (now - thinking_since_us) / 1000,
+                                      thinking_start_yaw, thinking_start_pitch, false,
+                                      &target_yaw, &target_pitch);
+                            float resume_ease = animation_ease((now - resume_since_us) / 1000, 600);
+                target_yaw = animation_lerp(resume_start_yaw, target_yaw, resume_ease);
+                target_pitch = animation_lerp(resume_start_pitch, target_pitch, resume_ease);
             }
             uint8_t rgb[3] = { 0, 0, 0 };
             if (thinking_animation && thinking_animation->live_rgb) {
@@ -2316,18 +2448,26 @@ static void stackchan_motion_task(void *arg)
                 target_pitch = PITCH_CENTER;
                 break;
             }
-            /* The canonical speaking pose, shared with the Developer
-             * preview. No legacy conversational sway underneath. */
-            target_yaw = quiet_hours ? sent_yaw
-                                     : YAW_CENTER + sc_deg_to_steps(SC_SPEAKING_YAW_DEG);
-            target_pitch = quiet_hours ? sent_pitch
-                                       : PITCH_CENTER + sc_deg_to_steps(SC_SPEAKING_PITCH_DEG);
-            /* Purrito orange reacting to speech level; quiet is a
-             * fixed dim level, never voice-reactive. */
+            /* The Developer speaking timeline, live: entry to the
+             * centred, slightly raised pose and the Purrito orange
+             * pulse. Quiet hours hold the pose, write no servo
+             * goals, and cap the pulse dim. */
+            if (quiet_hours) {
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+            } else if (speaking_animation && speaking_animation->live_pose) {
+                animation_pose_target(speaking_animation,
+                                      (now - speaking_since_us) / 1000,
+                                      speaking_start_yaw, speaking_start_pitch, false,
+                                      &target_yaw, &target_pitch);
+                            float resume_ease = animation_ease((now - resume_since_us) / 1000, 600);
+                target_yaw = animation_lerp(resume_start_yaw, target_yaw, resume_ease);
+                target_pitch = animation_lerp(resume_start_pitch, target_pitch, resume_ease);
+            }
             uint8_t rgb[3] = { 0, 0, 0 };
-            int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
             if (speaking_animation && speaking_animation->live_rgb) {
-                speaking_animation->live_rgb(0, percent, rgb);
+                speaking_animation->live_rgb((now - speaking_since_us) / 1000,
+                                             0, rgb);
             }
             leds_pattern(rgb[0], rgb[1], rgb[2]);
             break;
@@ -2344,12 +2484,21 @@ static void stackchan_motion_task(void *arg)
 
         if (stream_speaking && owner == SC_PRESENTATION_SPEAKING && !low_battery) {
             /* The streamed reply is audible while the mode has moved on:
-             * the canonical speaking pose and Purrito orange follow
-             * the audio, over an explicit colour, which returns after. */
-            target_yaw = quiet_hours || unread ? sent_yaw
-                                               : YAW_CENTER + sc_deg_to_steps(SC_SPEAKING_YAW_DEG);
-            target_pitch = quiet_hours || unread ? sent_pitch
-                                                 : PITCH_CENTER + sc_deg_to_steps(SC_SPEAKING_PITCH_DEG);
+             * the same Developer speaking pose and orange pulse follow
+             * the audio, over an explicit colour, which returns after.
+             * Quiet hours and an unread gauge hold the pose. */
+            if (quiet_hours || unread) {
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+            } else if (speaking_animation && speaking_animation->live_pose) {
+                animation_pose_target(speaking_animation,
+                                      (now - speaking_since_us) / 1000,
+                                      speaking_start_yaw, speaking_start_pitch, false,
+                                      &target_yaw, &target_pitch);
+                            float resume_ease = animation_ease((now - resume_since_us) / 1000, 600);
+                target_yaw = animation_lerp(resume_start_yaw, target_yaw, resume_ease);
+                target_pitch = animation_lerp(resume_start_pitch, target_pitch, resume_ease);
+            }
             idle_settle_ticks = 0;
             idle_led_ticks = 0;
             if (!quiet_hours && !unread && !torque_active) {
@@ -2362,11 +2511,50 @@ static void stackchan_motion_task(void *arg)
                 leds_pattern(0, 0, 0);   /* masked, as other animations are */
             } else {
                 uint8_t rgb[3] = { 0, 0, 0 };
-                int percent = quiet_hours ? 5 : 25 + (int)(75.0f * level);
                 if (speaking_animation && speaking_animation->live_rgb) {
-                    speaking_animation->live_rgb(0, percent, rgb);
+                    speaking_animation->live_rgb((now - speaking_since_us) / 1000,
+                                                 0, rgb);
                 }
                 leds_pattern(rgb[0], rgb[1], rgb[2]);
+            }
+        }
+
+        if (owner == SC_PRESENTATION_LISTENING && mode == MUSE_MODE_IDLE) {
+            /* The press itself, before the mode turns to listening:
+             * the same lights-only pulse, dim in quiet hours, black
+             * on a low or unread battery. */
+            if (low_battery || unread) {
+                leds_pattern(0, 0, 0);
+            } else {
+                uint8_t rgb[3] = { 0, 0, 0 };
+                if (listening_animation && listening_animation->live_rgb) {
+                    listening_animation->live_rgb((now - listening_since_us) / 1000,
+                                                  0, rgb);
+                }
+                leds_pattern(rgb[0], rgb[1], rgb[2]);
+            }
+        }
+
+        if (owner == SC_PRESENTATION_DEVELOPER && preview && preview->live_pose) {
+            /* A pose-driven Developer preview renders the canonical
+             * timeline and returns to the default pose at its end.
+             * Quiet hours, a low battery and an unread gauge hold
+             * the current pose and write no servo goals. */
+            if (quiet_hours || low_battery || unread) {
+                target_yaw = sent_yaw;
+                target_pitch = sent_pitch;
+            } else {
+                animation_pose_target(preview, (now - preview_since_us) / 1000,
+                                      preview_start_yaw, preview_start_pitch, true,
+                                      &target_yaw, &target_pitch);
+                if (!torque_active) {
+                    scs_set_torque(SERVO_ID_YAW, true);
+                    scs_set_torque(SERVO_ID_PITCH, true);
+                    pitch_stall_reset();
+                    torque_active = true;
+                }
+                idle_settle_ticks = 0;
+                idle_led_ticks = 0;
             }
         }
 
@@ -2478,7 +2666,12 @@ static void stackchan_motion_task(void *arg)
         int muse_yaw = 0, muse_pitch = 0;
         unsigned gen = 0;
         bool still = muse_cancel_if_still();
-        if (still) {
+        /* A wake's curious or ack is the one listening motion: it
+         * finishes the exact Developer travel through capture.
+         * Push-to-talk and every other listen hold the pose. */
+        bool wake_motion = owner == SC_PRESENTATION_WAKE && !quiet_hours &&
+                           !low_battery && !unread;
+        if (still && !wake_motion) {
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
         }
@@ -2531,19 +2724,31 @@ static void stackchan_motion_task(void *arg)
             }
             sent_yaw = target_yaw;
             sent_pitch = target_pitch;
-        } else if (!quiet_hours && !(wake_armed && wake_suppressed) && !unread_masked &&
-                   torque_active && !low_battery && (tick % 2 == 0)) {
+        } else if (!quiet_hours && owner != SC_PRESENTATION_LISTENING &&
+                   !(wake_armed && wake_suppressed) && !unread_masked &&
+                   torque_active && !low_battery &&
+                   (owner == SC_PRESENTATION_WAKE ||
+                    owner == SC_PRESENTATION_THINKING ||
+                    owner == SC_PRESENTATION_SPEAKING ||
+                    owner == SC_PRESENTATION_DEVELOPER || tick % 2 == 0)) {
             /* Quiet hours write no servo goals at all: torque state is left
              * as it was (holding if already on, released if already off),
-             * and the head does not recenter, nod, tilt or celebrate. */
-            /* Update servo positions smoothly only when torque is active and not low battery */
-            if (!still && muse_cancel_if_still()) {
+             * and the head does not recenter, nod, tilt or celebrate.
+             * Push-to-talk likewise writes no goals: lights only.
+             * Named animations write every loop at the queued-move
+             * speed, so live and Developer previews travel alike. */
+            if (!still && !wake_motion && muse_cancel_if_still()) {
                 target_yaw = sent_yaw;   /* a talk began during Muse's servo reads this loop: the head holds */
                 target_pitch = sent_pitch;
             }
-            scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, 35, 0);
+            int speed = owner == SC_PRESENTATION_WAKE ||
+                                owner == SC_PRESENTATION_THINKING ||
+                                owner == SC_PRESENTATION_SPEAKING ||
+                                owner == SC_PRESENTATION_DEVELOPER
+                            ? 40 : 35;
+            scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, speed, 0);
             if (!pitch_check_stall(&target_pitch)) {
-                scs_write_pos(SERVO_ID_PITCH, (uint16_t)target_pitch, 35, 0);
+                scs_write_pos(SERVO_ID_PITCH, (uint16_t)target_pitch, speed, 0);
             }
             sent_yaw = target_yaw;
             sent_pitch = target_pitch;   /* what went out: the goal, or a stall's hold */

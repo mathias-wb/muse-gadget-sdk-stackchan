@@ -16,6 +16,7 @@
 
 #include "registry.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -25,10 +26,14 @@
  * Every named Stack-Chan animation, declared once.
  *
  * Curious and ack are the wake variants and the listening
- * presentation in the normal flow. Listening is a Developer preview
- * only. Thinking ponders up-left until another animation takes over.
+ * presentation after a wake. Push-to-talk uses only Listening's
+ * light pulse, with no generic listening motion. Thinking arcs
+ * up-left to up-right and back until another animation takes over.
  * Speaking is Purrito orange. Celebration's rainbow is drawn by the
- * dance itself, so it has no uniform LED timeline here.
+ * dance itself, so it has no uniform LED timeline here. For the
+ * pose-driven states, the Developer preview and the live state use
+ * the same pose and LED timelines; the preview only adds its
+ * return to centre and LED fade-out at the end.
  */
 
 static int envelope(int64_t elapsed_ms, int duration_ms, int fade_ms)
@@ -39,6 +44,22 @@ static int envelope(int64_t elapsed_ms, int duration_ms, int fade_ms)
     if (edge >= fade_ms) return 100;
     float x = (float)edge / (float)fade_ms;
     return (int)(100.0f * sc_wake_smoothstep(x) + 0.5f);
+}
+
+static int fade_in_percent(int64_t elapsed_ms, int fade_ms)
+{
+    if (elapsed_ms <= 0) return 0;
+    if (elapsed_ms >= fade_ms) return 100;
+    return (int)(100.0f * sc_wake_smoothstep((float)elapsed_ms / (float)fade_ms) +
+                 0.5f);
+}
+
+static int fade_out_percent(int64_t elapsed_ms, int duration_ms, int fade_ms)
+{
+    int64_t left = (int64_t)duration_ms - elapsed_ms;
+    if (left <= 0) return 0;
+    if (left >= fade_ms) return 100;
+    return (int)(100.0f * sc_wake_smoothstep((float)left / (float)fade_ms) + 0.5f);
 }
 
 static float swell(int64_t elapsed_ms, int period_ms)
@@ -106,15 +127,24 @@ static void curious_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[
     (void)level_percent;
     int64_t phase = elapsed_ms < 0 ? 0 : elapsed_ms % 1400;
     float x = phase <= 700 ? (float)phase / 700.0f : (float)(1400 - phase) / 700.0f;
-    sc_wake_curious_rgb(sc_wake_smoothstep(x), &rgb[0], &rgb[1], &rgb[2]);
+    uint8_t wave[3];
+    sc_wake_curious_rgb(sc_wake_smoothstep(x), &wave[0], &wave[1], &wave[2]);
+    scale_rgb(wave, fade_in_percent(elapsed_ms, 250), rgb);
 }
 
 static bool curious_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
 {
     uint8_t wave[3];
     curious_live_rgb(elapsed_ms, 0, wave);
-    scale_rgb(wave, envelope(elapsed_ms, duration_ms, 250), rgb);
+    scale_rgb(wave, fade_out_percent(elapsed_ms, duration_ms, 250), rgb);
     return true;
+}
+
+static void curious_pose(int64_t elapsed_ms, float *yaw_deg, float *pitch_deg)
+{
+    (void)elapsed_ms;
+    *yaw_deg = -25.0f;
+    *pitch_deg = 10.0f;
 }
 
 static void ack_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[3])
@@ -126,63 +156,105 @@ static void ack_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[3])
 
 static bool ack_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
 {
-    (void)duration_ms;
-    int level = elapsed_ms < 1800
-                    ? sc_wake_ack_level_percent(elapsed_ms)
-                    : sc_wake_ack_fade_percent(SC_WAKE_ACK_AFTERGLOW_PERCENT,
-                                               elapsed_ms - 1800);
-    sc_wake_ack_rgb(level, &rgb[0], &rgb[1], &rgb[2]);
+    uint8_t blue[3];
+    ack_live_rgb(elapsed_ms, 0, blue);
+    scale_rgb(blue, fade_out_percent(elapsed_ms, duration_ms, 250), rgb);
     return true;
+}
+
+static void ack_pose(int64_t elapsed_ms, float *yaw_deg, float *pitch_deg)
+{
+    (void)elapsed_ms;
+    *yaw_deg = -18.0f;
+    *pitch_deg = 8.0f;
+}
+
+static void listening_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[3])
+{
+    (void)level_percent;
+    uint8_t blue[3];
+    sc_wake_curious_rgb(swell(elapsed_ms, 1800), &blue[0], &blue[1], &blue[2]);
+    scale_rgb(blue, fade_in_percent(elapsed_ms, 250), rgb);
 }
 
 static bool listening_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
 {
     uint8_t blue[3];
-    sc_wake_curious_rgb(swell(elapsed_ms, 1800), &blue[0], &blue[1], &blue[2]);
-    scale_rgb(blue, envelope(elapsed_ms, duration_ms, 250), rgb);
+    listening_live_rgb(elapsed_ms, 0, blue);
+    scale_rgb(blue, fade_out_percent(elapsed_ms, duration_ms, 250), rgb);
     return true;
+}
+
+static void listening_pose(int64_t elapsed_ms, float *yaw_deg, float *pitch_deg)
+{
+    (void)elapsed_ms;
+    *yaw_deg = 0.0f;
+    *pitch_deg = 0.0f;
 }
 
 static void thinking_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[3])
 {
     (void)level_percent;
-    float pulse = swell(elapsed_ms, SC_THINKING_PERIOD_MS);
-    rgb[0] = (uint8_t)(70.0f * pulse + 0.5f);
-    rgb[1] = (uint8_t)(15.0f * pulse + 0.5f);
-    rgb[2] = (uint8_t)(75.0f * pulse + 0.5f);
+    int64_t arc_ms = elapsed_ms > SC_THINKING_ENTRY_MS
+                         ? elapsed_ms - SC_THINKING_ENTRY_MS : 0;
+    float pulse = swell(arc_ms, SC_THINKING_LEG_MS);
+    uint8_t purple[3] = {
+        (uint8_t)(70.0f * pulse + 0.5f),
+        (uint8_t)(15.0f * pulse + 0.5f),
+        (uint8_t)(75.0f * pulse + 0.5f),
+    };
+    scale_rgb(purple, fade_in_percent(elapsed_ms, 250), rgb);
 }
 
 static bool thinking_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
 {
     uint8_t purple[3];
     thinking_live_rgb(elapsed_ms, 0, purple);
-    scale_rgb(purple, envelope(elapsed_ms, duration_ms, 250), rgb);
+    scale_rgb(purple, fade_out_percent(elapsed_ms, duration_ms, 250), rgb);
     return true;
 }
 
 static void thinking_pose(int64_t elapsed_ms, float *yaw_deg, float *pitch_deg)
 {
-    float swing = swell(elapsed_ms, SC_THINKING_PERIOD_MS);
+    if (elapsed_ms < SC_THINKING_ENTRY_MS) {
+        *yaw_deg = (float)SC_THINKING_YAW_LEFT_DEG;
+        *pitch_deg = (float)SC_THINKING_PITCH_DEG;
+        return;
+    }
+    int64_t arc_ms = elapsed_ms - SC_THINKING_ENTRY_MS;
+    float swing = swell(arc_ms, SC_THINKING_PERIOD_MS);
     *yaw_deg = (float)SC_THINKING_YAW_LEFT_DEG +
                (float)(SC_THINKING_YAW_RIGHT_DEG - SC_THINKING_YAW_LEFT_DEG) * swing;
-    *pitch_deg = (float)SC_THINKING_PITCH_DEG;
+    int64_t leg_ms = arc_ms % SC_THINKING_LEG_MS;
+    float leg = (float)leg_ms / (float)SC_THINKING_LEG_MS;
+    *pitch_deg = (float)SC_THINKING_PITCH_DEG +
+                 (float)SC_THINKING_ARC_LIFT_DEG * sinf(3.14159265f * leg);
 }
 
 static void speaking_live_rgb(int64_t elapsed_ms, int level_percent, uint8_t rgb[3])
 {
-    (void)elapsed_ms;
-    rgb[0] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_R, level_percent);
-    rgb[1] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_G, level_percent);
-    rgb[2] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_B, level_percent);
+    (void)level_percent;
+    int swell_percent = (int)(100.0f * swell(elapsed_ms, 900) + 0.5f);
+    int level = sc_animation_scale(35 + 65 * swell_percent / 100,
+                                   fade_in_percent(elapsed_ms, 250));
+    rgb[0] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_R, level);
+    rgb[1] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_G, level);
+    rgb[2] = (uint8_t)sc_animation_scale(SC_PURRITO_ORANGE_B, level);
 }
 
 static bool speaking_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
 {
-    int swell_percent = (int)(100.0f * swell(elapsed_ms, 900) + 0.5f);
-    int level = envelope(elapsed_ms, duration_ms, 250);
-    speaking_live_rgb(elapsed_ms,
-                      sc_animation_scale(35 + 65 * swell_percent / 100, level), rgb);
+    uint8_t orange[3];
+    speaking_live_rgb(elapsed_ms, 0, orange);
+    scale_rgb(orange, fade_out_percent(elapsed_ms, duration_ms, 250), rgb);
     return true;
+}
+
+static void speaking_pose(int64_t elapsed_ms, float *yaw_deg, float *pitch_deg)
+{
+    (void)elapsed_ms;
+    *yaw_deg = (float)SC_SPEAKING_YAW_DEG;
+    *pitch_deg = (float)SC_SPEAKING_PITCH_DEG;
 }
 
 #define LOOK(yaw, pitch, move, hold) \
@@ -221,9 +293,10 @@ static const sc_animation_descriptor_t REGISTRY[] = {
     },
     {
         .id = "curious", .name = "Curious", .detail = "#1A2CFF",
-        .duration_ms = 2000, .developer_visible = true, .return_to_default = true,
-        STEPS(LOOK(-25, 10, 700, 700)),
+        .duration_ms = 2000, .developer_visible = true,
+        .entry_ms = 700, .pose_hold_ms = 1400,
         .led_rgb = curious_led, .live_rgb = curious_live_rgb,
+        .live_pose = curious_pose,
     },
     {
         .id = "celebration", .name = "Celebration", .detail = "Rainbow",
@@ -232,33 +305,35 @@ static const sc_animation_descriptor_t REGISTRY[] = {
     },
     {
         .id = "ack", .name = "Ack", .detail = "#1A2CFF",
-        .duration_ms = 2400, .developer_visible = true, .return_to_default = true,
-        STEPS(LOOK(-18, 8, 120, 1680)),
+        .duration_ms = 2400, .developer_visible = true,
+        .entry_ms = 120, .pose_hold_ms = 1800,
         .led_rgb = ack_led, .live_rgb = ack_live_rgb,
+        .live_pose = ack_pose,
     },
     {
-        /* Developer preview only: the normal flow listens as curious
-         * or ack, never as this generic listening animation. */
+        /* Push-to-talk uses only this light pulse in the normal
+         * flow. Its centre pose is for the Developer preview; a
+         * wake still listens as curious or ack. */
         .id = "listening", .name = "Listening", .detail = "#1A2CFF",
-        .duration_ms = 2400, .developer_visible = true, .return_to_default = true,
-        STEPS(LOOK(0, 0, 600, 1200)),
-        .led_rgb = listening_led,
+        .duration_ms = 2400, .developer_visible = true,
+        .entry_ms = 600, .pose_hold_ms = 1800,
+        .led_rgb = listening_led, .live_rgb = listening_live_rgb,
+        .live_pose = listening_pose,
     },
     {
         .id = "thinking", .name = "Thinking", .detail = "Purple",
-        .duration_ms = 3800, .developer_visible = true,
-        STEPS(LOOK(SC_THINKING_YAW_LEFT_DEG, SC_THINKING_PITCH_DEG, 700, 0),
-              LOOK(SC_THINKING_YAW_RIGHT_DEG, SC_THINKING_PITCH_DEG, 800, 0),
-              LOOK(SC_THINKING_YAW_LEFT_DEG, SC_THINKING_PITCH_DEG, 800, 0),
-              LOOK(SC_THINKING_YAW_RIGHT_DEG, SC_THINKING_PITCH_DEG, 800, 0)),
+        .duration_ms = 4500, .developer_visible = true,
+        .entry_ms = SC_THINKING_ENTRY_MS,
+        .pose_hold_ms = SC_THINKING_ENTRY_MS + SC_THINKING_PERIOD_MS,
         .led_rgb = thinking_led, .live_rgb = thinking_live_rgb,
         .live_pose = thinking_pose,
     },
     {
         .id = "speaking", .name = "Speaking", .detail = "#FF7A1A",
-        .duration_ms = 2400, .developer_visible = true, .return_to_default = true,
-        STEPS(LOOK(SC_SPEAKING_YAW_DEG, SC_SPEAKING_PITCH_DEG, 600, 1200)),
+        .duration_ms = 2400, .developer_visible = true,
+        .entry_ms = 600, .pose_hold_ms = 1800,
         .led_rgb = speaking_led, .live_rgb = speaking_live_rgb,
+        .live_pose = speaking_pose,
     },
 };
 

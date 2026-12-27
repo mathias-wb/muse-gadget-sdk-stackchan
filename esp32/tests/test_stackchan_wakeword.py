@@ -100,7 +100,7 @@ int main(void) {
         self.assertIn('#include "muse_wakeword_glue.h"', board)
         self.assertIn("bool wake_armed = muse_wakeword_armed();", board)
         self.assertIn("wake_armed && quiet_hours", board)
-        self.assertIn("wake_armed && !low_battery", board)
+        self.assertIn("wake_armed && !quiet_hours", board)
         self.assertIn("quiet_dim_rgb", board)
         self.assertIn("quiet hours: head moves are paused", board)
         self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
@@ -194,14 +194,14 @@ int main(void) {
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
         for phrase in ["sc_wake_variant_choose(draw)", "esp_random()",
                        "sc_wake_variant_bucket(draw)", "wake_armed_was",
-                       "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
-                       "sc_wake_ack_rgb", "curious_animation->live_rgb", "ack_animation->live_rgb",
+                       "animation_pose_target(wake_animation",
+                       "wake_animation->live_rgb", "wake_animation->live_pose",
                        "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",
                        "wake_ack_lit", "wake_curious_lit", "wake_ack_fading",
                        "wake_ack_count", "unread_masked",
                        "wake_armed && unread", "low_battery || unread",
                        "MUSE_MODE_ERROR || mode == MUSE_MODE_OFF",
-                       "wake_armed && quiet_hours", "leds_pattern(0, 6, QUIET_LED_MAX)"]:
+                       "wake_armed && quiet_hours", "leds_pattern(0, 4, QUIET_LED_MAX)"]:
             self.assertIn(phrase, board)
 
     def test_quiet_hours_programmable_in_settings(self):

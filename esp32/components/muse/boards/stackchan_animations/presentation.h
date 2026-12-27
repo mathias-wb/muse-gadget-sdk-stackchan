@@ -44,6 +44,7 @@ typedef enum {
     SC_PRESENTATION_SPEAKING,
     SC_PRESENTATION_THINKING,
     SC_PRESENTATION_WAKE,
+    SC_PRESENTATION_LISTENING,
     SC_PRESENTATION_EXPLICIT,
     SC_PRESENTATION_LEGACY,
 } sc_presentation_owner_t;
@@ -55,6 +56,7 @@ typedef struct {
     bool wake_animation;
     bool thinking;
     bool speaking;
+    bool listening;              /* push-to-talk: lights only, no motion */
     bool explicit_colour;
 } sc_presentation_inputs_t;
 
@@ -67,6 +69,7 @@ sc_presentation_owner(const sc_presentation_inputs_t *in)
     if (in->speaking) return SC_PRESENTATION_SPEAKING;
     if (in->thinking) return SC_PRESENTATION_THINKING;
     if (in->wake_animation) return SC_PRESENTATION_WAKE;
+    if (in->listening) return SC_PRESENTATION_LISTENING;
     if (in->explicit_colour) return SC_PRESENTATION_EXPLICIT;
     return SC_PRESENTATION_LEGACY;
 }
@@ -78,6 +81,7 @@ static inline bool sc_presentation_is_animation(sc_presentation_owner_t owner)
     return owner == SC_PRESENTATION_CELEBRATION ||
            owner == SC_PRESENTATION_DEVELOPER ||
            owner == SC_PRESENTATION_WAKE ||
+           owner == SC_PRESENTATION_LISTENING ||
            owner == SC_PRESENTATION_THINKING ||
            owner == SC_PRESENTATION_SPEAKING;
 }
