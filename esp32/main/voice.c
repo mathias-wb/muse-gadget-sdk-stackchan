@@ -193,7 +193,7 @@ static size_t record(bool wake_triggered, size_t *held, bool *released) {
         *held += sent;
         // The hands-free limit is for the speech after that, within the note's.
         size_t speech = (size_t)VOICE_MIC_RATE * CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS / 1000;
-        limit = samples + speech < CAPTURE_MAX ? samples + speech : CAPTURE_MAX;
+        limit = samples + speech;   /* a wake turn may exceed the push-to-talk cap */
     }
 #else
     (void)wake_triggered;

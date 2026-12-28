@@ -132,12 +132,13 @@ menu "Muse wake word"
     config MUSE_WAKEWORD_MAX_CAPTURE_MS
         int "Longest hands-free turn (ms)"
         default 15000
-        range 1000 15000
+        range 1000 30000
         depends on MUSE_WAKEWORD_ENABLE
         help
-            Hard cap even if endpointing never fires. The top of the range
-            is the push-to-talk cap in muse_voice.c; a longer hands-free
-            turn than a held button could record makes no sense.
+            Hard cap even if endpointing never fires. It may exceed the
+            15 s push-to-talk cap in muse_voice.c: a hands-free turn has
+            no held button to release, and its recorder buffer is sized
+            for this value plus the wake pre-roll.
 
     config MUSE_WAKEWORD_QUIET_HOURS
         bool "Quiet hours: silent, dim, minimal output (Hey Muse still listens)"

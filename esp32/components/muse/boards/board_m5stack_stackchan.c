@@ -1806,6 +1806,7 @@ static void stackchan_motion_task(void *arg)
     bool wake_ack_lit = false;      /* ack pulse/afterglow timeline running */
     bool wake_curious_lit = false;  /* curious wave latched through Listening */
     bool wake_ack_fading = false;   /* wake ended: fading to dark */
+    bool wake_turn_seen = false;    /* this capture was a wake turn: a drop while listening is a takeover */
     unsigned wake_ack_count = 0, wake_curious_count = 0;   /* for the log */
     int64_t wake_ack_since_us = 0;
     int64_t wake_ack_fade_since_us = 0;
@@ -2043,8 +2044,23 @@ static void stackchan_motion_task(void *arg)
          * acks). Thinking/speaking/boot/error/off end it, as does
          * returning to unarmed idle (cancel or timeout); quiet,
          * low and unread only mask it in the branches below. */
+        /* A finger takeover (wake_turn drops while still listening)
+         * or a live call taking the Listening state ends the wake
+         * blue at once: push-to-talk is lights only with no servo
+         * goals, and a call's Listening pose is centred, so the
+         * up-left wake variant must not keep owning either. */
+        if (wake_turn) {
+            wake_turn_seen = true;
+        }
+        bool wake_blue_takeover = wake_turn_seen && !wake_turn &&
+                                  mode == MUSE_MODE_LISTENING;
+        if (wake_blue_takeover || mode == MUSE_MODE_IDLE ||
+            mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING) {
+            wake_turn_seen = false;
+        }
         if (wake_curious_lit &&
-            (stream_speaking || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+            (wake_blue_takeover || muse_voice_in_call() ||
+             stream_speaking || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
              mode == MUSE_MODE_BOOT || mode == MUSE_MODE_ERROR ||
              mode == MUSE_MODE_OFF ||
              (mode == MUSE_MODE_IDLE && !wake_armed && !wake_turn))) {
@@ -2127,7 +2143,8 @@ static void stackchan_motion_task(void *arg)
          * it below. */
         bool wake_ack_ended_dark = false;   /* unread ended it in unarmed idle this loop */
         if (wake_ack_lit && !wake_ack_fading) {
-            if (stream_speaking || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+            if (wake_blue_takeover || muse_voice_in_call() ||
+                stream_speaking || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
                 mode == MUSE_MODE_BOOT || mode == MUSE_MODE_ERROR || mode == MUSE_MODE_OFF) {
                 wake_ack_lit = false;
             } else if (mode == MUSE_MODE_IDLE && !wake_armed && !wake_turn) {
@@ -2364,6 +2381,10 @@ static void stackchan_motion_task(void *arg)
                                !(wake_armed_in_quiet && !quiet_hours) &&
                                mode == MUSE_MODE_IDLE) ||
                               (wake_ack_fading && mode == MUSE_MODE_IDLE) ||
+                              /* No wake_turn requirement here: the glue
+                               * shows Listening before the recorder sets
+                               * wake_turn. A takeover or call clears the
+                               * latch above, so blue cannot own those. */
                               ((wake_ack_lit || wake_curious_lit) &&
                                mode == MUSE_MODE_LISTENING),
             .listening = listening_now,

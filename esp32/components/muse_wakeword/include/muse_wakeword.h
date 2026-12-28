@@ -64,7 +64,7 @@ enum {
 typedef struct {
     uint32_t start_timeout_chunks;   /* T_start: no speech after wake -> cancel */
     uint32_t end_silence_chunks;     /* trailing silence -> end of capture (energy tier) */
-    uint32_t max_capture_chunks;     /* hard cap, matches muse_voice's 15 s */
+    uint32_t max_capture_chunks;     /* hard cap from speech start; may exceed push-to-talk */
     bool energy_endpointing;         /* judge speech from `voiced`, not just runner events */
 } muse_wakeword_config_t;
 

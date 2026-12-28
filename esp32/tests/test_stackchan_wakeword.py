@@ -13,7 +13,7 @@ class StackChanWakeWordTest(unittest.TestCase):
             "CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y",
             "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000",
             "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000",
-            "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000",
+            "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=30000",
             "CONFIG_MUSE_WAKEWORD_QUIET_HOURS=y",
             "CONFIG_MUSE_WAKEWORD_QUIET_START_HOUR=22",
             "CONFIG_MUSE_WAKEWORD_QUIET_END_HOUR=7",
@@ -23,6 +23,16 @@ class StackChanWakeWordTest(unittest.TestCase):
         # Compiling in is the generic overlay's job; listening stays opt-in.
         self.assertNotIn("CONFIG_MUSE_WAKEWORD_ENABLE=y", cfg)
         self.assertIn("off by default", cfg)
+        glue = read("components", "muse", "muse_wakeword_glue.c")
+        self.assertIn("s_voiced_run >= 3", glue)
+        self.assertIn("end of speech", glue)
+        voice = read("components", "muse", "muse_voice.c")
+        self.assertIn("can_record(synthetic)", voice)
+        self.assertIn("CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS", voice)
+        self.assertIn("s_rec_cap", voice)
+        board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
+        self.assertIn("wake_blue_takeover", board)
+        self.assertIn("wake_turn_seen", board)
         board = read("tools", "muse", "board.sh")
         self.assertIn("devices/sdkconfig.muse-$profile-wakeword", board)
         self.assertIn("stackchan) profile=m5stack-stackchan", board)

@@ -282,11 +282,13 @@ static bool post_ptt(muse_ptt_t type)
 static void tick(const muse_wakeword_input_t *in)
 {
     /* A release the full queue refused goes first: without it the turn
-     * it ends would record to its 15 s cap. */
+     * it ends would record to its capture cap. */
     if (s_up_owed && post_ptt(MUSE_PTT_UP)) {
         s_up_owed = false;
     }
     muse_ww_state_t before = muse_wakeword_core_state(&s_core);
+    uint32_t core_capture_before = s_core.capture_chunks;
+    (void)core_capture_before;   /* the starts-call variant returns before the submit log */
     uint32_t act = muse_wakeword_core_tick(&s_core, in);
     muse_ww_state_t now = muse_wakeword_core_state(&s_core);
     if (now == MUSE_WW_CAPTURING || now == MUSE_WW_CAPTURING_PTT) {
@@ -362,8 +364,10 @@ static void tick(const muse_wakeword_input_t *in)
         ESP_LOGI(TAG, "the talk button took over");
     }
     if (act & MUSE_WW_ACTION_SUBMITTED) {
-        ESP_LOGI(TAG, "wake: captured %.1fs, preroll %.1fs",
+        ESP_LOGI(TAG, "wake: captured %.1fs (%s), preroll %.1fs",
                  s_capture_chunks * (double)MUSE_AUDIO_CHUNK / MUSE_AUDIO_RATE,
+                 core_capture_before + 1 >= muse_wakeword_ms_to_chunks(CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS)
+                     ? "capture cap" : "end of speech",
                  (double)s_seeded_frames / MUSE_AUDIO_RATE);
     }
     if (act & MUSE_WW_ACTION_CANCELLED) {
@@ -487,19 +491,31 @@ static void snapshot_status(void)
     }
 }
 
+/* End-of-speech smoothing: one loud 20 ms chunk is a click, a servo
+ * tick or a door, not speech resuming. Require three consecutive
+ * voiced chunks (60 ms) before the core sees speech, so isolated
+ * noise cannot keep resetting the trailing-silence timer and stretch
+ * a finished request to the capture cap. The one-second pre-roll
+ * covers the 40 ms this delays a genuine speech start. */
+static unsigned s_voiced_run;
+
 static muse_wakeword_input_t next_input(const int16_t *pcm)
 {
     /* One suppression gate for the core: own-voice playback and a
      * physical turn both mean "discard wakes". Runner listening and
      * suppression were applied with the transitions above. */
     muse_wakeword_input_t in = {
-        .voiced = muse_wakeword_energy_voiced(pcm, MUSE_AUDIO_CHUNK, MUSE_WAKEWORD_ENERGY_RMS_DEFAULT),
+        .voiced = false,   /* filled below, after smoothing */
         /* Read and clear at once: a press noted in between must not be lost. */
         .ptt_down = atomic_exchange(&s_pending_down, false),
         .ptt_up = atomic_exchange(&s_pending_up, false),
         .playback = s_applied_playback || s_applied_ptt_turn,
         .enabled = s_applied_enabled,
     };
+    bool raw_voiced = muse_wakeword_energy_voiced(pcm, MUSE_AUDIO_CHUNK,
+                                                  MUSE_WAKEWORD_ENERGY_RMS_DEFAULT);
+    s_voiced_run = raw_voiced ? s_voiced_run + 1 : 0;
+    in.voiced = s_voiced_run >= 3;
     in.event = ww_runner_feed(s_runner, pcm, MUSE_AUDIO_CHUNK);
     return in;
 }
@@ -535,6 +551,7 @@ static void wake_task(void *arg)
             /* The voice side dropped chunks while the tap was full: no seed
              * may span the gap or come from before it. */
             ESP_LOGW(TAG, "tap gap: audio dropped before chunk %" PRIu32, item.seq);
+            s_voiced_run = 0;   /* no speech run may span dropped audio */
             if (muse_wakeword_core_gap(&s_core, &s_pre)) {
                 muse_state_set_caption("%s", "");   /* the wake's prompt, as when no speech follows */
             }

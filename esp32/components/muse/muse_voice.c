@@ -281,7 +281,7 @@ const char *muse_voice_where(uint32_t *ms)
     return at;
 }
 
-#define MAX_SECS 15
+#define MAX_SECS 15   /* push-to-talk; a Hey Muse turn may run longer, below */
 #define TAIL_FRAMES (MUSE_AUDIO_RATE * 12 / 100)   /* capture lag + poll interval, stops before the release click */
 /* A press's capture for a musegadgets client
  * goes on ~200 ms after the release (button_up), then its last frame, then
@@ -799,7 +799,8 @@ static volatile size_t s_seed_frames;
  * The note being recorded (HOLD_NOTES), kept whole in case it can't go now.
  * Streaming, Muse has had s_sent frames of it.
  */
-static int16_t *s_rec;   /* MAX_FRAMES */
+static int16_t *s_rec;   /* s_rec_cap frames: MAX_FRAMES, or the wake cap plus pre-roll */
+static size_t s_rec_cap;
 static size_t s_rec_n, s_sent;
 static bool s_live = true;
 static bool s_fail_caption;   /* the idle caption is a failed turn's */
@@ -1323,6 +1324,12 @@ static void take(rec_stats_t *st, const int16_t *pcm)
         }
         return;
     }
+    if (s_rec_n + MUSE_AUDIO_CHUNK > s_rec_cap) {
+        /* The record loop bounds n by the same cap, so this is a guard
+         * against pre-roll accounting drift, never an overflow. */
+        ESP_LOGW("mg.voice", "note buffer full at %u frames; chunk kept out", (unsigned)s_rec_n);
+        return;
+    }
     memcpy(s_rec + s_rec_n, pcm, MUSE_AUDIO_CHUNK * sizeof(int16_t));
     s_rec_n += MUSE_AUDIO_CHUNK;
     feed_live();
@@ -1345,7 +1352,8 @@ static bool s_capture_failed;
 
 /*
  * Records speech until release (the next press for a toggled note) or
- * MAX_SECS, starting with the pre-roll; *held gets the part after the press
+ * its cap (MAX_SECS, or the longer wake cap for a seeded turn),
+ * starting with the pre-roll; *held gets the part after the press
  * up to the release (the capture-lag tail after it never counts, #311). It
  * streams to Muse as it goes if it can.
  * If not, the note is kept in s_rec to send later, and streams from partway
@@ -1436,7 +1444,17 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     size_t pre = n;
     bool released = false;
     size_t at_release = 0;
-    size_t stop_at = MAX_FRAMES;
+    /* A wake turn's cap runs from speech start in the wake core, while
+     * n already holds the pre-roll and seed, so the recorder allows
+     * those on top of CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS. A finger
+     * takeover keeps the wake allowance it started with. */
+    size_t max_frames = MAX_FRAMES;
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    if (seeded) {
+        max_frames = pre + (size_t)MUSE_AUDIO_RATE * CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS / 1000;
+    }
+#endif
+    size_t stop_at = max_frames;
     uint32_t note = note_now();   /* a toggled note: muse_voice_note_stop() stops this one */
     while (n + MUSE_AUDIO_CHUNK <= stop_at && !hands_free_off()) {
         if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
@@ -1479,7 +1497,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
             ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
             go_live();
         }
-        muse_state_set_progress((float)n / MAX_FRAMES);
+        muse_state_set_progress((float)n / max_frames);
         if (!heard && ok && tick) {
 #if CONFIG_MUSE_PHOTO_NOTES
             if ((photo = muse_photo_note_label())) {
@@ -1502,7 +1520,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         if (!released && (got_event(NOTE_TOGGLE && !seeded ? MUSE_PTT_DOWN : MUSE_PTT_UP) || stop_asked)) {
             released = true;
             at_release = n;
-            stop_at = stop_asked ? n : (n + TAIL_FRAMES < MAX_FRAMES ? n + TAIL_FRAMES : MAX_FRAMES);
+            stop_at = stop_asked ? n : (n + TAIL_FRAMES < max_frames ? n + TAIL_FRAMES : max_frames);
         }
     }
     if (hands_free_off()) {
@@ -2044,6 +2062,7 @@ static void drop_rec(void)
 {
     free(s_rec);
     s_rec = NULL;
+    s_rec_cap = 0;
 }
 
 #if HOLD_NOTES
@@ -2461,8 +2480,9 @@ static bool finish_note(void)
  * Whether a press can record: Muse within reach, or (HOLD_NOTES) set up
  * with room to save the note. If not, the caption says why.
  */
-static bool can_record(void)
+static bool can_record(bool wake_turn)
 {
+    (void)wake_turn;   /* used only where notes are held in PSRAM */
     if (!muse_wifi_connected()) {
         muse_wifi_apply();   /* retry now, not after the backoff */
     }
@@ -2485,7 +2505,19 @@ static bool can_record(void)
         s_next_send_us = 0;   /* the saved ones go first, right after */
     }
     s_rec_owner = atomic_load(&s_notes_owner);   /* the owner this recording is for */
-    s_rec = heap_caps_malloc(MAX_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Only a wake turn pays for the longer buffer (about 960 KB at
+     * 30 s, in PSRAM, freed with the note); push-to-talk keeps the
+     * 15 s allocation. The extra second and pre-roll cover the seed
+     * the recorder counts before speech. */
+    s_rec_cap = MAX_FRAMES;
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    if (wake_turn) {
+        s_rec_cap = (size_t)MUSE_AUDIO_RATE * CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS / 1000 +
+                    SEED_FRAMES + PRE_CAP_CHUNKS * MUSE_AUDIO_CHUNK +
+                    MUSE_WAKEWORD_BACKLOG_CHUNKS * MUSE_AUDIO_CHUNK;
+    }
+#endif
+    s_rec = heap_caps_malloc(s_rec_cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_rec) {
         ESP_LOGE(TAG, "no memory to keep a note");
     }
@@ -4166,7 +4198,7 @@ static void voice_task(void *arg)
         }
 #endif
         muse_input_clear_call_pending(s_press_mark);
-        if (!can_record()) {
+        if (!can_record(synthetic)) {
             pending_down = false;
             if (synthetic) muse_wakeword_turn_ended();
             pre_reset();

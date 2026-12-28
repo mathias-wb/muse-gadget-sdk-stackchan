@@ -26,10 +26,11 @@
 CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y
 # No speech within 5 s: cancel, upload nothing. Then 2 s trailing
 # silence ends the note, so a natural pause mid-request does not cut it
-# short; 15 s hard cap, same as push-to-talk.
+# short; 30 s hard cap for Hey Muse only, while push-to-talk stays
+# at its 15 s cap. The recorder buffer grows only for a wake turn.
 CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000
 CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000
-CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000
+CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=30000
 # Quiet hours 22:00-07:00 local time by default. Hey Muse still listens;
 # output is silent/text-only, LEDs dim and the head stays still.
 # Settings > Sound > Quiet hours can change start/end, turn this off, or
