@@ -26,6 +26,7 @@
 #include "muse_settings.h"
 #include "muse_settings_ui.h"
 #include "muse_voice.h"
+#include "muse_voice_call.h"
 
 /* The preview drives modes directly; it has no call transport. */
 static bool s_in_call;
@@ -45,6 +46,10 @@ void muse_voice_set_stream_progress(float progress) { sim_services_set_sound_pro
 void sim_services_set_sound(bool on) { if (on && !s_sound_playing) s_sound_session++; s_sound_playing = on; if (!on) s_sound_progress = -1.0f; }
 void sim_services_set_sound_progress(float progress) { if (progress > 0 && s_sound_progress <= 0) s_sound_session++; s_sound_progress = progress; s_sound_playing = progress >= 0; }
 muse_voice_view_t muse_voice_call_view(void) { return s_in_call ? MUSE_VOICE_VIEW_SPEAKING : MUSE_VOICE_VIEW_NONE; }
+/* The page a live call's reply would come in, as a UI built with live calls asks it (0 until one does). */
+static size_t s_call_page;
+void muse_voice_call_set_page(size_t bytes) { s_call_page = bytes; }
+size_t sim_services_call_page(void) { return s_call_page; }
 
 #define SIM_DEFAULT_NAME "MuseGadget-SIM001"
 #define SIM_DEFAULT_SSID "Muse Simulator"
@@ -107,6 +112,7 @@ void sim_services_reset(void)
     s_brightness = 75;
     s_speaker = true;
     s_in_call = false;
+    s_call_page = 0;
 #if CONFIG_MUSE_UI_THEME
     s_ui_theme = MUSE_THEME_AUTO;
     s_ui_theme_default = MUSE_THEME_AUTO;

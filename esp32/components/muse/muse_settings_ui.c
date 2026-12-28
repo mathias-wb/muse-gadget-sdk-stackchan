@@ -2903,8 +2903,8 @@ static void on_haptics_sw(lv_event_t *e)
 
 static lv_obj_t *s_chat_main, *s_chat_side, *s_chat_side_row, *s_chat_note;
 
-#define CHAT_NOTE "Where your voice notes go. A side chat keeps them out of your main chat in the Muse app; " \
-                  "New side chat starts another."
+#define CHAT_NOTE "Where your voice notes and live calls go. A side chat keeps them out of your main chat in " \
+                  "the Muse app; New side chat starts another."
 #define CHAT_TAG 4   /* the id's first characters, to tell one side chat from the next */
 
 static void tick_chat(void)
@@ -2959,7 +2959,7 @@ static void on_chat_new(lv_event_t *e)
         ESP_LOGI("muse_settings_ui", "chat: %s", id);
         /* Nothing is sent yet: Muse makes the chat on its first message. */
         char text[96];
-        snprintf(text, sizeof(text), "New side chat %.*s starts with your next note.", CHAT_TAG, id);
+        snprintf(text, sizeof(text), "New side chat %.*s starts with your next note or call.", CHAT_TAG, id);
         set_text(s_chat_note, text);
     }
     tick_chat();
