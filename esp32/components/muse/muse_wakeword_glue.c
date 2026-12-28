@@ -491,13 +491,13 @@ static void snapshot_status(void)
     }
 }
 
-/* End-of-speech smoothing: one loud 20 ms chunk is a click, a servo
- * tick or a door, not speech resuming. Require three consecutive
- * voiced chunks (60 ms) before the core sees speech, so isolated
- * noise cannot keep resetting the trailing-silence timer and stretch
- * a finished request to the capture cap. The one-second pre-roll
- * covers the 40 ms this delays a genuine speech start. */
-static unsigned s_voiced_run;
+/* End-of-speech smoothing: a click can ring above the energy threshold
+ * for several 20 ms chunks, so the filter in muse_wakeword.h requires
+ * sustained, non-decaying speech before the core sees speech resuming.
+ * Short rejected runs are logged during a capture's trailing silence,
+ * so a click that still stretches a note leaves its run length and peak
+ * RMS in the log instead of failing silently. */
+static muse_wakeword_voiced_filter_t s_voiced_filter;
 
 static muse_wakeword_input_t next_input(const int16_t *pcm)
 {
@@ -512,10 +512,26 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
         .playback = s_applied_playback || s_applied_ptt_turn,
         .enabled = s_applied_enabled,
     };
-    bool raw_voiced = muse_wakeword_energy_voiced(pcm, MUSE_AUDIO_CHUNK,
-                                                  MUSE_WAKEWORD_ENERGY_RMS_DEFAULT);
-    s_voiced_run = raw_voiced ? s_voiced_run + 1 : 0;
-    in.voiced = s_voiced_run >= 3;
+    if (in.playback || !in.enabled) {
+        muse_wakeword_voiced_filter_reset(&s_voiced_filter);
+    }
+    unsigned run_before = s_voiced_filter.run_chunks;
+    uint32_t peak_rms_before = s_voiced_filter.peak_rms;
+    (void)peak_rms_before;   /* the log macro may discard its arguments */
+    uint32_t rms = 0, peak = 0;
+    muse_wakeword_energy_levels(pcm, MUSE_AUDIO_CHUNK, &rms, &peak);
+    unsigned confirm_chunks = muse_wakeword_core_state(&s_core) == MUSE_WW_ARMED
+                                  ? MUSE_WAKEWORD_VOICED_START_CHUNKS
+                                  : MUSE_WAKEWORD_VOICED_CONFIRM_CHUNKS;
+    in.voiced = muse_wakeword_voiced_filter_tick(&s_voiced_filter, rms, peak,
+                                                 MUSE_WAKEWORD_ENERGY_RMS_DEFAULT,
+                                                 confirm_chunks);
+    if (run_before >= 3 && !in.voiced && s_voiced_filter.run_chunks == 0 &&
+        muse_wakeword_core_state(&s_core) == MUSE_WW_CAPTURING &&
+        s_core.silence_chunks > 0) {
+        ESP_LOGI(TAG, "ignored short voiced run: %u chunks, peak RMS %u",
+                 run_before, (unsigned)peak_rms_before);
+    }
     in.event = ww_runner_feed(s_runner, pcm, MUSE_AUDIO_CHUNK);
     return in;
 }
@@ -551,7 +567,7 @@ static void wake_task(void *arg)
             /* The voice side dropped chunks while the tap was full: no seed
              * may span the gap or come from before it. */
             ESP_LOGW(TAG, "tap gap: audio dropped before chunk %" PRIu32, item.seq);
-            s_voiced_run = 0;   /* no speech run may span dropped audio */
+            muse_wakeword_voiced_filter_reset(&s_voiced_filter);   /* no speech run may span dropped audio */
             if (muse_wakeword_core_gap(&s_core, &s_pre)) {
                 muse_state_set_caption("%s", "");   /* the wake's prompt, as when no speech follows */
             }

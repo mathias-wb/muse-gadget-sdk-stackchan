@@ -1827,6 +1827,7 @@ static void stackchan_motion_task(void *arg)
     int speaking_start_yaw = YAW_CENTER, speaking_start_pitch = PITCH_CENTER;
     bool listening_was = false;
     bool in_call_was = false;
+    bool call_ending_was = false;
     int64_t listening_since_us = 0;
     int listening_start_yaw = YAW_CENTER, listening_start_pitch = PITCH_CENTER;
     /* A push-to-talk turn is lights-only from the press until its
@@ -1950,14 +1951,21 @@ static void stackchan_motion_task(void *arg)
         }
         quiet_hours_was = quiet_hours;
         bool wake_armed = muse_wakeword_armed();   /* one read a loop: every branch below agrees */
+        bool call_ending = muse_voice_call_view() == MUSE_VOICE_VIEW_ENDING;
+        if (call_ending) {
+            mode = MUSE_MODE_IDLE;   /* hang-up presents as idle at once */
+        }
         /* A streamed spoken reply can still be audible after the native
          * turn has left SPEAKING (it pre-empts the native wait): the
          * speaking pattern follows the audio, not only the mode, or the
          * reply plays with no speaking light at all. */
         bool stream_speaking = muse_voice_stream_audible() &&
+                               !muse_voice_in_call() &&
                                (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING);
-        bool speaking_now = mode == MUSE_MODE_SPEAKING || stream_speaking;
-        bool thinking_now = mode == MUSE_MODE_THINKING && !stream_speaking;
+        bool speaking_now = !call_ending &&
+                            (mode == MUSE_MODE_SPEAKING || stream_speaking);
+        bool thinking_now = !call_ending && mode == MUSE_MODE_THINKING &&
+                            !stream_speaking;
         bool mic_ring = muse_mic_ring_on();
         bool wake_turn = muse_state_wake_turn();
         bool wake_began = wake_armed && !prev_wake_armed;
@@ -2082,10 +2090,11 @@ static void stackchan_motion_task(void *arg)
          * still latch the variant, for its dimmed colours; only a
          * low or unread battery, or a dark screen, suppresses it
          * for that wake. */
-        if ((wake_armed && !wake_armed_was) ||
+        if (!muse_voice_in_call() &&
+            ((wake_armed && !wake_armed_was) ||
             (wake_turn_began && !wake_ack_lit && !wake_curious_lit &&
              !wake_ack_fading &&
-             (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_LISTENING))) {
+             (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_LISTENING)))) {
             wake_armed_was = true;
             if (low_battery || unread || muse_state_asleep()) {
                 wake_suppressed = true;
@@ -2245,6 +2254,33 @@ static void stackchan_motion_task(void *arg)
          * orange), Thinking between them. A call is never a
          * lights-only push-to-talk turn, however it was started. */
         bool in_call = muse_voice_in_call();
+        if ((call_ending && !call_ending_was) || (!in_call && in_call_was)) {
+            /* One clean owner after hang-up: cancel any head plan or
+             * Developer preview and clear every state latch, so
+             * thinking purple, speaking orange and wake blue cannot
+             * take turns driving the servos while idle settles. An
+             * explicit notification colour underneath may return. */
+            taskENTER_CRITICAL(&s_muse_lock);
+            bool hangup_ended = (s_animation.on || sc_head_busy(&s_muse_head)) &&
+                                muse_cancel_locked(false);
+            bool explicit_colour = s_muse_light.on;
+            taskEXIT_CRITICAL(&s_muse_lock);
+            if (!explicit_colour) {
+                (void)leds_black();   /* no stale state colour into idle */
+            }
+            muse_log_cancel(hangup_ended, false, "hang-up returns to idle");
+            wake_ack_lit = false;
+            wake_curious_lit = false;
+            wake_ack_fading = false;
+            wake_turn_seen = false;
+            ptt_lights_only = false;
+            ptt_reply_seen = false;
+            ptt_idle_since_us = 0;
+            listening_was = false;
+            thinking_was = false;
+            speaking_was = false;
+        }
+        call_ending_was = call_ending;
         if (in_call) {
             ptt_lights_only = false;
             ptt_reply_seen = false;
@@ -2260,9 +2296,11 @@ static void stackchan_motion_task(void *arg)
             }
         }
         in_call_was = in_call;
-        bool listening_now = (mic_ring || mode == MUSE_MODE_LISTENING) &&
-                             !wake_armed && !wake_turn && !wake_ack_lit &&
-                             !wake_curious_lit && !thinking_now && !speaking_now;
+        bool listening_now = !call_ending &&
+                             (mic_ring || mode == MUSE_MODE_LISTENING) &&
+                             (in_call || (!wake_armed && !wake_turn &&
+                                          !wake_ack_lit && !wake_curious_lit)) &&
+                             !thinking_now && !speaking_now;
         if (wake_began || wake_turn_began) {
             ptt_lights_only = false;   /* a wake turn supersedes it */
             ptt_reply_seen = false;
@@ -2377,7 +2415,8 @@ static void stackchan_motion_task(void *arg)
             .developer_animation = preview && (preview->led_rgb || preview->led_frame),
             .speaking = speaking_now,
             .thinking = thinking_now,
-            .wake_animation = (wake_armed && !wake_suppressed &&
+            .wake_animation = !in_call && !call_ending &&
+                              ((wake_armed && !wake_suppressed &&
                                !(wake_armed_in_quiet && !quiet_hours) &&
                                mode == MUSE_MODE_IDLE) ||
                               (wake_ack_fading && mode == MUSE_MODE_IDLE) ||
@@ -2386,7 +2425,7 @@ static void stackchan_motion_task(void *arg)
                                * wake_turn. A takeover or call clears the
                                * latch above, so blue cannot own those. */
                               ((wake_ack_lit || wake_curious_lit) &&
-                               mode == MUSE_MODE_LISTENING),
+                               mode == MUSE_MODE_LISTENING)),
             .listening = listening_now,
             .explicit_colour = s_muse_light.on,
         };

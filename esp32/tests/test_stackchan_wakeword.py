@@ -24,18 +24,77 @@ class StackChanWakeWordTest(unittest.TestCase):
         self.assertNotIn("CONFIG_MUSE_WAKEWORD_ENABLE=y", cfg)
         self.assertIn("off by default", cfg)
         glue = read("components", "muse", "muse_wakeword_glue.c")
-        self.assertIn("s_voiced_run >= 3", glue)
+        self.assertIn("muse_wakeword_voiced_filter_tick", glue)
+        self.assertIn("ignored short voiced run", glue)
         self.assertIn("end of speech", glue)
         voice = read("components", "muse", "muse_voice.c")
         self.assertIn("can_record(synthetic)", voice)
         self.assertIn("CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS", voice)
         self.assertIn("s_rec_cap", voice)
+        session = read("components", "muse", "muse_chat_session.cpp")
+        self.assertIn("CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS + 3000", session)
+        self.assertIn("voice note upload cap reached", session)
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
         self.assertIn("wake_blue_takeover", board)
         self.assertIn("wake_turn_seen", board)
         board = read("tools", "muse", "board.sh")
         self.assertIn("devices/sdkconfig.muse-$profile-wakeword", board)
         self.assertIn("stackchan) profile=m5stack-stackchan", board)
+
+    def test_voiced_filter_rejects_click_ringing(self):
+        harness = r'''
+#include <assert.h>
+#include <string.h>
+#include "muse_wakeword.h"
+int main(void) {
+    muse_wakeword_voiced_filter_t f = {0};
+    /* A click ringing for five chunks never confirms speech. */
+    for (int i = 0; i < 5; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 2400 >> i, 6000 >> i, 512, 10));
+    }
+    assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    /* A longer decaying ring still does not confirm at ten chunks. */
+    memset(&f, 0, sizeof(f));
+    for (int i = 0; i < 12; i++) {
+        uint32_t rms = 4000 - (uint32_t)i * 280;
+        assert(!muse_wakeword_voiced_filter_tick(&f, rms, rms * 2, 512, 10));
+    }
+    assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    /* Sustained speech confirms on the tenth chunk and bridges a
+     * two-chunk word gap, then releases after three quiet chunks. */
+    memset(&f, 0, sizeof(f));
+    for (int i = 0; i < 9; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    }
+    assert(muse_wakeword_voiced_filter_tick(&f, 1100, 3300, 512, 10));
+    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    assert(muse_wakeword_voiced_filter_tick(&f, 1000, 3000, 512, 10));
+    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    /* An impulse chunk does not start a run. */
+    memset(&f, 0, sizeof(f));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 1000, 20000, 512, 10));
+    assert(f.run_chunks == 0);
+    /* A short first command confirms in three chunks when armed. */
+    memset(&f, 0, sizeof(f));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 3));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 3));
+    assert(muse_wakeword_voiced_filter_tick(&f, 1100, 3300, 512, 3));
+    return 0;
+}
+'''
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"v.c", Path(tmp)/"v"
+            src.write_text(harness)
+            built = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                    "-I", str(ROOT/"components"/"muse_wakeword"/"include"),
+                                    str(src), str(ROOT/"components"/"muse_wakeword"/"muse_wakeword_core.c"),
+                                    "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
 
     def test_quiet_hour_helper_wraps_midnight(self):
         header = read("components", "muse_wakeword", "include", "muse_wakeword.h")

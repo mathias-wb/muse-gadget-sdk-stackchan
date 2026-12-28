@@ -2656,7 +2656,8 @@ static void call_view(muse_voice_view_t view)
     muse_mode_t mode = MUSE_MODE_THINKING;
     if (view == MUSE_VOICE_VIEW_LISTENING) mode = MUSE_MODE_LISTENING;
     else if (view == MUSE_VOICE_VIEW_SPEAKING) mode = MUSE_MODE_SPEAKING;
-    else if (view == MUSE_VOICE_VIEW_READY) mode = MUSE_MODE_IDLE;
+    else if (view == MUSE_VOICE_VIEW_READY ||
+             view == MUSE_VOICE_VIEW_ENDING) mode = MUSE_MODE_IDLE;   /* hang-up is not Thinking */
     muse_state_set_mode(mode);
 }
 

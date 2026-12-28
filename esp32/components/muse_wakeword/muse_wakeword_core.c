@@ -254,6 +254,43 @@ bool muse_wakeword_energy_voiced(const int16_t *pcm, size_t frames, int32_t rms_
     return sum_sq >= need;
 }
 
+void muse_wakeword_energy_levels(const int16_t *pcm, size_t frames,
+                                 uint32_t *rms_out, uint32_t *peak_out)
+{
+    uint64_t sum_sq = 0;
+    uint32_t peak = 0;
+    if (pcm) {
+        for (size_t i = 0; i < frames; i++) {
+            int32_t sample = pcm[i];
+            uint32_t level = sample < 0 ? (uint32_t)-sample : (uint32_t)sample;
+            sum_sq += (uint64_t)level * level;
+            if (level > peak) {
+                peak = level;
+            }
+        }
+    }
+    uint32_t rms = 0;
+    if (frames) {
+        uint64_t mean_sq = sum_sq / frames;
+        uint32_t lo = 0, hi = 32768;
+        while (lo + 1 < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if ((uint64_t)mid * mid <= mean_sq) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        rms = lo;
+    }
+    if (rms_out) {
+        *rms_out = rms;
+    }
+    if (peak_out) {
+        *peak_out = peak;
+    }
+}
+
 void muse_ww_ring_init(muse_ww_ring_t *ring, int16_t *storage, size_t capacity_frames)
 {
     if (!ring) {

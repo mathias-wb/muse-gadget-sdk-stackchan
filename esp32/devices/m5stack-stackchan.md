@@ -122,8 +122,8 @@ Stack-Chan's overlay
 sensitivity (easiest triggering: Low caught only about one in two of
 the owner's "Hey Muse"s on hardware), a 5 s no-speech cancel that uploads
 nothing, 2 s trailing silence (a natural pause mid-request does not
-cut it short; isolated loud clicks do not reset that timer, speech
-must run for three 20 ms chunks), a 30 s Hey Muse capture cap
+cut it short; a click and its ringing do not reset that timer, speech
+must sustain for ten 20 ms chunks without decaying away), a 30 s Hey Muse capture cap
 (push-to-talk keeps its 15 s cap), quiet hours
 22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
 for Link DMA headroom. Quiet hours are programmable on the device at

@@ -115,7 +115,7 @@ class PcmStreamBufferTest(unittest.TestCase):
 #define IN_BYTES (16000 * 2 * 8)
 static StreamBufferHandle_t s_in;
 """ + writer + r"""
-#define NOTE (16000 * 20)   /* 20 s, NOTE_MAX_BYTES */
+#define NOTE (16000 * 33)   /* 33 s: a 30 s wake capture plus pre-roll room */
 static uint8_t got[NOTE * 2 + 16];
 static size_t got_len;
 static void reader_step(void)

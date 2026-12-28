@@ -172,6 +172,85 @@ muse_wakeword_stats_t muse_wakeword_core_stats(const muse_wakeword_core_t *core)
  */
 #define MUSE_WAKEWORD_ENERGY_RMS_DEFAULT 512   /* about -36 dBFS */
 bool muse_wakeword_energy_voiced(const int16_t *pcm, size_t frames, int32_t rms_threshold);
+/* Chunk RMS and peak, for endpoint smoothing that must tell sustained
+ * speech from a click and its ringing decay. Either output may be NULL. */
+void muse_wakeword_energy_levels(const int16_t *pcm, size_t frames,
+                                 uint32_t *rms_out, uint32_t *peak_out);
+
+/*
+ * End-of-speech onset filter. A click can ring above the energy
+ * threshold for several 20 ms chunks, so three voiced chunks are not
+ * enough to call it speech resuming. Resumed speech must sustain ten
+ * chunks (200 ms) without decaying below half of the run's peak RMS,
+ * while a fresh capture may confirm in three so a short first command
+ * still starts. A
+ * chunk whose peak is over twelve times its RMS is treated as an
+ * impulse, not a voiced chunk. Once confirmed, speech stays active
+ * through gaps under three chunks, so ordinary word gaps do not make
+ * the trailing-silence timer flicker. The pre-roll covers the onset
+ * delay at capture start.
+ */
+#define MUSE_WAKEWORD_VOICED_CONFIRM_CHUNKS 10
+#define MUSE_WAKEWORD_VOICED_START_CHUNKS 3
+#define MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS 3
+typedef struct {
+    unsigned run_chunks;
+    unsigned quiet_chunks;
+    uint32_t peak_rms;
+    bool active;
+} muse_wakeword_voiced_filter_t;
+
+static inline void muse_wakeword_voiced_filter_reset(muse_wakeword_voiced_filter_t *f)
+{
+    if (f) {
+        f->run_chunks = 0;
+        f->quiet_chunks = 0;
+        f->peak_rms = 0;
+        f->active = false;
+    }
+}
+
+static inline bool muse_wakeword_voiced_filter_tick(muse_wakeword_voiced_filter_t *f,
+                                                    uint32_t rms, uint32_t peak,
+                                                    uint32_t rms_threshold,
+                                                    unsigned confirm_chunks)
+{
+    if (!f) {
+        return false;
+    }
+    bool voiced = rms >= rms_threshold && peak <= rms * 12;
+    if (!voiced) {
+        f->run_chunks = 0;
+        f->peak_rms = 0;
+        if (f->active && ++f->quiet_chunks >= MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS) {
+            f->active = false;
+            f->quiet_chunks = 0;
+        }
+        return f->active;
+    }
+    f->quiet_chunks = 0;
+    if (f->active) {
+        return true;
+    }
+    f->run_chunks++;
+    if (rms > f->peak_rms) {
+        f->peak_rms = rms;
+    }
+    if (f->run_chunks >= confirm_chunks && rms * 2 < f->peak_rms) {
+        /* A decaying run that failed to confirm must not poison the
+         * next onset with its peak: start a fresh candidate here. */
+        f->run_chunks = 1;
+        f->peak_rms = rms;
+        return false;
+    }
+    if (f->run_chunks >= confirm_chunks && rms * 2 >= f->peak_rms) {
+        f->active = true;
+        f->run_chunks = 0;
+        f->peak_rms = 0;
+        return true;
+    }
+    return false;
+}
 
 /*
  * Caller-owned frame ring for the upload pre-roll. Storage is the

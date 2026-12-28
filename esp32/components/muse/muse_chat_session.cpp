@@ -188,7 +188,18 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
  * server transcribes it. Set to 0 to stream to /api/voice/dictation instead.
  */
 #define VOICE_NOTE 1
-#define NOTE_MAX_BYTES (MIC_RATE * 2 * 20) /* 20 s of 16 kHz PCM; Muse stops at 15 */
+/* The upload cap must cover the longest note the recorder can make, or
+ * this task closes the request while the recorder is still listening and
+ * the rest of the speech is silently lost. A wake turn may run for
+ * CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS after speech starts, with the voice
+ * pre-roll, wake seed, backlog and release tail on top (under 3 s in
+ * total); push-to-talk stops at 15 s, so 20 s covers it without wake. */
+#if CONFIG_MUSE_WAKEWORD_ENABLE && CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS > 17000
+#define NOTE_MAX_MS (CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS + 3000)
+#else
+#define NOTE_MAX_MS 20000
+#endif
+#define NOTE_MAX_BYTES (MIC_RATE * 2 * NOTE_MAX_MS / 1000)
 #define NOTE_PART_BYTES (DICT_CHUNK_BYTES / 4 * 3)   /* staged PCM that base64s to one body chunk */
 
 #define MAX_MSGS 8
@@ -1992,6 +2003,10 @@ static bool record_note(void)
     }
     if (!s_turn.end_requested && s_turn.pcm_bytes < NOTE_MAX_BYTES) {
         return true;
+    }
+    if (!s_turn.end_requested) {
+        ESP_LOGW(TAG, "voice note upload cap reached at %.2fs; closing the note early",
+                 (double)s_turn.pcm_bytes / (MIC_RATE * 2));
     }
     if (!note_goes_on()) {
         return true;

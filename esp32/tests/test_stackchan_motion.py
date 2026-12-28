@@ -134,6 +134,9 @@ static int g_call_toggles;
 static bool muse_input_call_toggle(void) { g_call_toggles++; return true; }
 static bool g_in_call;
 static bool muse_voice_in_call(void) { return g_in_call; }
+typedef enum { MUSE_VOICE_VIEW_NONE, MUSE_VOICE_VIEW_ENDING } muse_voice_view_t;
+static muse_voice_view_t g_call_view;
+static muse_voice_view_t muse_voice_call_view(void) { return g_call_view; }
 static bool g_stream_audible;
 static bool muse_voice_stream_audible(void) { return g_stream_audible; }
 static uint32_t g_wake_draw = 1;   /* variant draw: 0 ack, else curious */
@@ -2901,6 +2904,13 @@ static void call_turns_animate(void) {
     g_mode = MUSE_MODE_IDLE;
     start();
     loops(40);   /* settled */
+    /* A Hey Muse reply still streaming orange, with its wake turn
+     * flag still set, must not fight the call's blue Listening. */
+    g_wake_turn = true;
+    g_stream_audible = true;
+    g_mode = MUSE_MODE_THINKING;
+    loops(10);
+    assert(last_led(0) != 0 && (last_led(0) >> 11) > 8);   /* orange */
     g_in_call = true;
     g_own_turn = true;
     g_ring = true;
@@ -2920,6 +2930,26 @@ static void call_turns_animate(void) {
     loops(40);
     assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);
     assert((last_led(0) & 0x1f) > 4);
+    /* Hang-up returns cleanly to idle: centre pose, LEDs dark, no
+     * thinking purple or wake blue latch left behind. The ending
+     * view wins even while the mode still says Thinking. */
+    g_mode = MUSE_MODE_THINKING;
+    g_call_view = MUSE_VOICE_VIEW_ENDING;
+    g_wake_armed = true;   /* a stale wake must not own hang-up idle */
+    loops(10);
+    assert(last_led(0) == 0);
+    g_call_view = MUSE_VOICE_VIEW_NONE;
+    g_wake_armed = false;
+    g_in_call = false;
+    g_wake_turn = false;
+    g_stream_audible = false;
+    g_ring = false;
+    g_own_turn = false;
+    g_mode = MUSE_MODE_IDLE;
+    loops(60);
+    assert(last_goal(g_nwrites, SERVO_ID_YAW) == YAW_CENTER);
+    assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);
+    assert(last_led(0) == 0);
 }
 
 int main(int argc, char **argv) {
