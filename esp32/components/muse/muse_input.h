@@ -123,6 +123,19 @@ void muse_input_wake(const char *why);
  * input queue had no room, or on a locked gadget (the keypad opens with "Unlock to call", as for a call press). Asked
  * while Wi-Fi naps, the call waits up to 10 s for Muse to be in reach (esp32/AGENTS.md). */
 bool muse_input_call(void);
+/* Toggles a hands-free live call from any task: asks for one as
+ * muse_input_call() when none is running or on its way, and queues an
+ * end-call edge when one is. False, asking nothing, in a build without
+ * live calls, if the input queue had no room, or (starting) on a locked
+ * gadget. A board's own explicit gesture only (Stack-Chan's top-panel
+ * double tap and its on-screen call button), never a wake word. */
+bool muse_input_call_toggle(void);
+/* The voice task entered (or refused) the call an ask started: that ask is
+ * no longer merely on its way, so a toggle now reads the call itself. */
+void muse_input_call_asked_done(int64_t at_us);
+/* A toggle said end after at_us: a call asked for or pressed at at_us
+ * must not start. */
+bool muse_input_call_cancelled_since(int64_t at_us);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 /* The wake word's ask for a call (muse_wakeword_glue.c), the same as muse_input_call() but marked as the wake's
  * (synthetic), with the disable generation listening was on in when the wake was heard (muse_wakeword_turn_wanted):

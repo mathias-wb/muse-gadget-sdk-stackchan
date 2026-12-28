@@ -405,9 +405,88 @@ void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level
     hue_rgb(hue, (int)(max_level * level), rgb);
 }
 
-bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread, bool wake_showing,
-                          bool explicit_light, bool error_or_listening)
+bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread)
 {
-    return !quiet_hours && !low_battery && !unread && !wake_showing && !explicit_light &&
-           !error_or_listening;
+    /* The rainbow takes priority over every other light setting while
+     * the dance runs: an explicit Muse colour (the yellow notification
+     * or a manual colour), a wake's ack/curious/afterglow and the
+     * error/listening patterns all give way, and the board redraws an
+     * explicit colour afterwards if it is still on. Quiet hours refuse
+     * the celebration outright, and a low or unread battery keeps the
+     * LEDs dark for safety. */
+    return !quiet_hours && !low_battery && !unread;
+}
+
+sc_top_tap_action_t sc_top_tap_classify(sc_top_tap_classifier_t *c, bool tap,
+                                        int64_t tap_down_since_us, bool contact_down,
+                                        int64_t contact_down_since_us, int64_t now_us)
+{
+    if (tap) {
+        if (c->pending && tap_down_since_us >= c->pending_since_us &&
+            tap_down_since_us - c->pending_since_us <= SC_TOP_DOUBLE_TAP_GAP_US) {
+            c->pending = false;
+            return SC_TOP_TAP_DOUBLE;
+        }
+        if (c->pending) {
+            /* Polls were missed while the gap passed: the held tap is a
+             * single, and this tap starts a new wait of its own. */
+            c->pending_since_us = now_us;
+            return SC_TOP_TAP_SINGLE;
+        }
+        c->pending = true;
+        c->pending_since_us = now_us;
+        return SC_TOP_TAP_NONE;
+    }
+    if (!c->pending) {
+        return SC_TOP_TAP_NONE;
+    }
+    if (contact_down && contact_down_since_us >= c->pending_since_us &&
+        contact_down_since_us - c->pending_since_us <= SC_TOP_DOUBLE_TAP_GAP_US) {
+        /* A possible second tap is still down: wait for its release,
+         * unless it has already lasted too long to be a tap. */
+        if (now_us - contact_down_since_us <= SC_TOP_TAP_MAX_US) {
+            return SC_TOP_TAP_NONE;
+        }
+    } else if (now_us - c->pending_since_us <= SC_TOP_DOUBLE_TAP_GAP_US) {
+        return SC_TOP_TAP_NONE;
+    }
+    c->pending = false;
+    return SC_TOP_TAP_SINGLE;
+}
+
+bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us, bool head_moving)
+{
+    int zone = -1, strength = 0;
+    for (int i = 0; i < 3; i++) {
+        int s = (output1 >> (i * 2)) & 0x03;
+        if (s > strength) {
+            strength = s;
+            zone = i;
+        }
+    }
+    if (strength == 0) {
+        if (!t->down) {
+            return false;
+        }
+        bool tap = t->samples >= 2 && t->peak >= 2 &&
+                   now_us - t->down_since_us <= SC_TOP_TAP_MAX_US &&
+                   t->max_zone - t->min_zone <= (head_moving ? 2 : 1);
+        t->down = false;
+        t->samples = 0;
+        t->peak = 0;
+        return tap;
+    }
+    if (!t->down) {
+        t->down = true;
+        t->samples = 1;
+        t->peak = strength;
+        t->min_zone = t->max_zone = zone;
+        t->down_since_us = now_us;
+    } else {
+        if (t->samples < 1000000) t->samples++;
+        if (strength > t->peak) t->peak = strength;
+        if (zone < t->min_zone) t->min_zone = zone;
+        if (zone > t->max_zone) t->max_zone = zone;
+    }
+    return false;
 }

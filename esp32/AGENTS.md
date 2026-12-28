@@ -1062,9 +1062,10 @@ builds, the DevKitC-1 default included, don't have the option and don't change.
   spinner beside its head in a warm scheme; an avatar that ignores the field
   shows THINKING.
 - Nothing plays and the mic doesn't open until `hatch.voice.session` names this
-  call's exact `call_id` and a `session_id`; a missing or wrong one fails the
-  call. Before that, an `error` event fails it too; after, only `session_dead`
-  does.
+  call's exact `call_id` and a `session_id`, and, for a call to a side chat
+  (the admission's `thread_id`), that chat as its `thread_id`; a missing or
+  wrong one fails the call. Before that, an `error` event fails it too; after,
+  only `session_dead` does.
 - Caller and reply text go to captions only, never the log.
 - A `MUSE_PTT_CALL` input event (`muse_input.h`, of the current
   `muse_input_call_epoch()`) starts a hands-free call at once, whatever the
@@ -1082,7 +1083,13 @@ builds, the DevKitC-1 default included, don't have the option and don't change.
   turning listening off (Settings, `wake.off`, Muse's `wakeword.disable`)
   drops the call wherever it waits to start and hangs it up once it runs, as
   for a hands-free note. A wake on a locked gadget starts no note in the call's
-  place. Tested on the SenseCAP Watcher.
+  place. Tested on the SenseCAP Watcher. A board's own
+  `devices/sdkconfig.muse-<profile>-calls` overlay loads after the shared
+  calls overlay; Stack-Chan's turns wake-started calls back off, so its
+  conversation mode starts only from an explicit tap and "Hey Muse" stays a
+  voice note. Voice replies off, or quiet hours without the speak override,
+  refuse a call before the mic opens and hang one up if either starts during
+  it (`call_muted_reason()` in `muse_voice.c`).
   A locked gadget starts no call: the keypad opens with "Unlock to call", as
   for a call press. The call takes the speaker from a client's playback. One that comes while
   the voice task is busy (a voice-note reply, which stops for it as for a
@@ -4376,8 +4383,9 @@ Where the ESP32 firmware adds to or departs from the common gadget behavior:
   not beside the apps; `boards/stackchan_commands.h`,
   `boards/stackchan_moves.c`): `stackchan.look`, `stackchan.gesture`,
   `stackchan.celebrate` (a dance move whose rainbow the motion task draws
-  per LED while it runs, giving way to an explicit colour, a wake and the
-  error pattern; refused in quiet hours like every head move) and
+  per LED while it runs, taking priority over every other light setting
+  and restoring an explicit colour still on afterwards; refused in quiet
+  hours like every head move) and
   `stackchan.lights` queue plans under a spinlock and answer at once (a move
   with `starts_in_ms` and `duration_ms`, estimates); the reply is built
   before the plan is queued. The motion task stays the servos' and LEDs'

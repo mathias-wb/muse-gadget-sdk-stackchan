@@ -37,6 +37,12 @@ This port brings Muse's conversational AI presence into a physical robot with ex
 | **Battery** | 550 mAh 3.7V Lithium Battery (integrated inside the robot base) |
 | **Servos** | 2x Feetech SCS0009 Serial Bus Servos (UART1 @ 1 Mbps, GPIO 6 TX / GPIO 7 RX) |
 | **RGB Lighting** | 12x WS2812C RGB LEDs (controlled via PY32L020 base coprocessor at I2C `0x6F`) |
+| **Head touch** | Three-zone Si12T capacitive panel on top (I2C `0x68`); a short tap clears the notification colour, a double tap toggles a call (calls builds) |
+| **Camera** | GC0308 0.3 MP (I2C `0x21`); present, not used yet, explicit capture only when it comes |
+| **Proximity / light** | LTR-553ALS-WA (I2C `0x23`); present, not used yet |
+| **IMU** | BMI270 accelerometer/gyroscope (I2C `0x69`) + BMM150 magnetometer behind it; present, not used yet |
+| **Storage / expansion** | microSD slot (SPI, shares the LCD bus), three Grove ports (A I2C, B GPIO, C UART); present, not used yet |
+| **Base extras** | Infrared transmitter/receiver (GPIO 5 / GPIO 10), ST25R3916 NFC (I2C `0x50`); present, not used yet |
 
 ---
 
@@ -45,17 +51,17 @@ This port brings Muse's conversational AI presence into a physical robot with ex
 ### 1. Expressive Head Movements & Stall Protection
 The pan/tilt servos dynamically reflect Muse's conversational state while staying within M5Stack's recommended safe range (`5°–85°` vertical; `Yaw 460`, `Pitch 690`, pitch clamped to `[636, 880]`):
 - **Idle (`MUSE_MODE_IDLE`):** Centers smoothly (`Yaw 460`, `Pitch 690`), settling into a natural neutral stance.
-- **Listening (`MUSE_MODE_LISTENING`):** Once the motion task sees listening, it sends no new posture: the head keeps the goals it was last sent, with no tilt or nod (a move already under way finishes). That helps a held `PWR` press or on-screen hold stay under the finger: both are on the CoreS3, which is the head.
-- **Thinking (`MUSE_MODE_THINKING`):** Curious tilted head posture (`Yaw ±25`, `Pitch +20 ± 12`) simulating active contemplation.
-- **Speaking (`MUSE_MODE_SPEAKING`):** Conversational nodding and tilting modulated in real time by voice energy levels (`muse_state_level()`).
+- **Listening (`MUSE_MODE_LISTENING`):** A push-to-talk turn sends no servo goals at all, through Thinking and Speaking as well as capture: the head stays where it was, with only each state's lights. That helps a held `PWR` press or on-screen hold stay under the finger: both are on the CoreS3, which is the head. A wake's curious or ack instead finishes its exact Developer travel and holds through capture, then Thinking and Speaking move normally.
+- **Thinking (`MUSE_MODE_THINKING`):** Enters up and to Stack-Chan's left, then arcs up-right and back repeatedly, searching the sky, exactly as the Developer Thinking preview shows (lights only in a push-to-talk turn).
+- **Speaking (`MUSE_MODE_SPEAKING`):** The Developer Speaking pose, entered gently over 1.2 s, and Purrito orange pulse, for native and streamed replies alike (lights only in a push-to-talk turn).
 - **Pitch Stall Protection:** Polls SCS0009 feedback (position, load, and current) during pitch motion and dynamically tightens runtime limits if a mechanical stall is detected inside the fixed window; a stall that contradicts the limit on the other side sends that one back to the fixed window, so the two never cross. Every goal is clamped to that window (pitch 636–880, yaw 200–720) where it is sent.
 
 ### 2. Auto-Torque Battery Conservation
 Feetech bus servos consume ~300–500 mA when holding PID position. To ensure long battery runtime and prevent servo heating:
 - When the robot enters `MUSE_MODE_IDLE`, servos settle in center for ~1.4 seconds before **automatically releasing holding torque** (`scs_set_torque(false)`).
 - Released servos stop drawing holding current (servo power stays on).
-- Active torque instantly re-engages the moment the user initiates listening, thinking, or speaking.
-- On low battery (≤ 20% or ≤ 3500 mV on battery power), servo torque is released and the LEDs turn off automatically. A reading with no percentage (the fuel gauge off, or its control not read) keeps the last percentage's verdict until a reading with one, or USB.
+- Active torque instantly re-engages the moment the user initiates listening, thinking, or speaking, except in quiet hours or a lights-only push-to-talk turn.
+- On low battery (≤ 20%, or a sustained voltage at or under its guard, on battery power), servo torque is released and the LEDs turn off automatically. The voltage guard is 3500 mV while no healthy percentage is known, and a critical 3300 mV once the gauge has read over 20%: this cell sits near 3.64 V at over 90%, so loaded sag through 3.5 V is not a low battery by itself. A reading with no percentage (the fuel gauge off, or its control not read) keeps the last percentage's verdict, healthy or low, until a reading with one, or USB.
 - While the screen is asleep (or the robot is powering off), torque is released and the LEDs are off, and nothing is written to the servos or LEDs until it wakes (but a black that didn't go, written again until it goes).
 
 ### 3. RGB LEDs (12x WS2812C, two rows of 6)
@@ -77,13 +83,19 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 - **Dark when it should be:** with the LEDs powered, they go dark at idle's settle even when torque was already
   off, and stay dark through a boot on a low battery or before the first battery reading.
 - **Idle:** Off to conserve battery (saves ~80 mA).
-- **Listening:** Glowing soft cyan/blue pulsing.
-- **Thinking:** Gentle purple/magenta shimmering glow.
-- **Speaking:** Responsive turquoise glow modulated by voice amplitude.
+- **Listening:** The blue Listening pulse for push-to-talk; curious wave or ack afterglow after a wake.
+- **Thinking:** The #9333EA purple chase travelling round the twelve LEDs, in time with the sky-search arc.
+- **Speaking:** Purrito orange (#FF7A1A) pulse.
 
 ### 4. Dual-Mode Input
-- Touch-to-talk: hold the on-screen mic.
-- Physical push-to-talk: press the lateral `PWR` button on the CoreS3.
+- Touch-to-talk: hold the on-screen mic (without live calls).
+- Physical push-to-talk: hold the lateral `PWR` button on the CoreS3.
+- Conversation mode, in a calls build (below): a big green call button
+  at the top left of the main screen replaces the mic icon, and a tap on
+  it starts a live call; it turns red in a call, and a tap ends it. A
+  short tap on the `PWR` button also starts a call and the next press
+  hangs up, a double tap on the top panel toggles a call, and holding
+  `PWR` still sends a voice note.
 - Optional wake word: build with `MUSE_WAKEWORD=1` (below), then opt in
   on the device. Push-to-talk is unchanged either way.
 
@@ -106,8 +118,9 @@ shows a mic icon while listening is on (lit while actively listening,
 dim while paused by playback, push-to-talk or resting; quiet hours do not pause it).
 
 Stack-Chan's overlay
-(`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
-sensitivity (fewest false wakes), a 5 s no-speech cancel that uploads
+(`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses High
+sensitivity (easiest triggering: Low caught only about one in two of
+the owner's "Hey Muse"s on hardware), a 5 s no-speech cancel that uploads
 nothing, 2 s trailing silence (a natural pause mid-request does not
 cut it short), the 15 s capture cap, quiet hours
 22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
@@ -119,9 +132,14 @@ The choice persists in NVS and applies at once; the Sound page note
 says when quiet is active now. Quiet hours never pause Hey Muse: it
 still arms and captures, and push-to-talk follows the same rule.
 Replies are silent and text-only on Latest Reply, other speaker
-sounds are muted, LEDs are capped dim, and the head stays still (no
-curious tilt, nod, thinking/speaking sway or celebration; a wake gets
-only the screen caption and a dim steady cyan LED). **Speak in quiet
+sounds are muted, LEDs are capped to the dimmest visible step, and
+the head stays still. Normal states write no servo goals and change
+no torque state in quiet hours, apart from one present-pose hold if
+quiet starts mid-travel so the head does not carry on to its last
+goal. The screen caption still shows, and the LEDs show a very dim
+version of each animation's own colours: the curious wave or ack
+pulse in listening blue, the Thinking purple chase, the Speaking
+Purrito orange pulse and the push-to-talk Listening pulse. **Speak in quiet
 hours** is an explicit override for speech only; generic sounds and
 chirps stay muted, and dim/minimal output remains. **Settings > Sound > Voice replies** is independent and
 persisted: off means no spoken voice at any time, text only always,
@@ -134,46 +152,86 @@ Detection is on-device (`hey_muse.pte`, ExecuTorch ESP-NN). Audio leaves
 only after a wake plus speech, as the same voice note push-to-talk
 sends, including at most 1 s pre-roll (so it includes "Hey Muse"). A
 false wake with no speech sends nothing; a false wake followed by
-conversation can upload one note, which Low sensitivity and the 5 s
-cancel reduce but do not eliminate. While listening is on, including
+conversation can upload one note, which the 5 s
+cancel reduces but does not eliminate. While listening is on, including
 quiet hours, mic/codecs stay powered, so battery life is much shorter.
 
 On a wake outside quiet hours, the screen wakes with
 `HEY MUSE HEARD - SPEAK NOW` and the head moves up and to its left:
 one wake in four gets the fast ack snap (about yaw -18, pitch +8)
-with a bright blue pulse (0,80,255) that decays over about 0.9 s to
-a dim afterglow hold at 30% of the peak (0,24,77) while the wake is
+with a bright listening-blue pulse (#1A2CFF, 26,44,255) that decays
+over about 0.9 s to a dim afterglow hold at 30% of the peak (8,13,77) while the wake is
 armed and through Listening capture; when the wake ends or is
 cancelled and the head eases back, the afterglow fades to dark over
 about 0.7 s. The other three get the slower curious tilt
 (yaw -25, pitch +10, easing in over about 0.7 s) with a peaceful
-blue wave, which carries through Listening capture as the ack
+wave in the same #1A2CFF, which carries through Listening capture as the ack
 afterglow does, so the two stay tellable apart once speech starts.
 The variant is drawn once per wake from a mixed random draw (never
 the RNG's low bits alone) and logged with running ack/curious
 counts. In quiet hours
-neither happens: only the caption and a dim steady cyan LED
-acknowledge it, with no head movement; quiet starting mid-ack masks
-the afterglow, and mid-curious masks the wave, with that same dim
-steady cyan, each resuming when quiet ends. If USB goes and the
+the variant still latches, so its own curious wave or ack pulse
+shows in listening blue at the dimmest step, with no head movement;
+quiet starting mid-ack or mid-curious dims the afterglow or wave
+the same way. When quiet ends, the ack hold resumes without re-pulsing and curious re-enters from the current pose. If USB goes and the
 battery gauge is unread mid-wake or mid-Listening, the LEDs go black
 and the head holds its pose with no servo goals; USB or a not-low
 reading returning resumes the 30% hold, never the pulse, or the
 curious wave. A wake armed
 while the gauge is unread is suppressed and writes black. If quiet
-hours or an unread gauge instead ends the afterglow once the wake is
-over, returning to idle or mid-fade, the LEDs go black at once, and
+hours instead dims the afterglow's fade once the wake is over, and
+an unread gauge ends it, returning to idle or mid-fade, the LEDs go black at once, and
 while unread the head holds its pose with no servo goals instead of
 recentring. An error
 ends the afterglow, so returning to idle stays dark with no fade.
 Once speech starts the mode becomes Listening
 (30% afterglow hold after an ack wake, the peaceful wave after a
-curious wake, otherwise a cyan pulse, dim steady cyan in quiet,
-black on a low or unread battery; head still). Speak the request
+curious wake, otherwise the Listening blue pulse; the same colours
+very dim for a quiet wake or quiet push-to-talk, black on a low or
+unread battery). Speak the request
 after the wake word; trailing silence submits it and Muse replies as
-for a voice note. This profile deliberately does not add
-`MUSE_CALLS=1`: a wake-started live call would stream the mic from the
-wake itself, so a false trigger uploads until the call idle limit.
+for a voice note. This wake profile on its own does not add live calls:
+a wake-started live call would stream the mic from the wake itself, so
+a false trigger uploads until the call idle limit.
+
+### 4b. Conversation mode (live call, explicit tap only)
+
+Build the wake and calls profile (its own build directory,
+`build-muse-m5stack-stackchan-wakeword-calls/`):
+
+```bash
+MUSE_WAKEWORD=1 MUSE_CALLS=1 ./tools/muse/board.sh build stackchan
+```
+
+Stack-Chan's calls overlay
+(`devices/sdkconfig.muse-m5stack-stackchan-calls`) loads after the
+shared realtime overlay and turns wake-started calls back off. The
+main screen's top-left mic icon becomes a big green call button (56 px,
+with 10 px more touch around it): a tap starts a hands-free live call
+over the Wi-Fi voice session, the button turns red while the call runs,
+and a tap ends it. A short tap, under the 250 ms hold threshold, on the
+lateral `PWR` talk button also starts a call and the next press hangs
+up, and a double tap on the top touch panel toggles a call either way.
+Holding `PWR` still sends a voice note, and "Hey Muse" still starts a voice note,
+never a call. In the call the turns animate: your turn is Listening
+(centred, blue pulse), Muse thinking is the purple sky-search arc, and
+Muse speaking is the raised Speaking pose with its Purrito orange pulse.
+The call is half-duplex on this board: the microphone
+shuts while Muse is audible and for 300 ms after, so turns are taken
+and a spoken interruption does not barge in. It ends on the next
+press, when Muse ends it, after 45 s with nothing said or played, or
+at the 15-minute length limit. Captions show the call state and the
+words heard and spoken; there is no greeting by default. The Muse VM
+must accept voice calls from the gadget's credentials, or the call
+will not connect.
+
+Voice replies off, or quiet hours without **Speak in quiet hours**,
+refuse a call before the microphone opens and hang one up if either
+starts during it, with the reason on screen once Muse is reachable. With the quiet speak
+override on, a call may run in quiet hours, but the head stays still
+and the LEDs stay dim. Speaker off or volume at zero still leaves a
+caption-only call; the microphone is open while the call is live and
+Muse is not audible, so press again to hang up when finished.
 
 ### 5. Muse control of the head and LEDs
 
@@ -199,31 +257,86 @@ ends there. Moves keep to the limits a pitch stall has set, too: after a stall t
 limit stopped the head. With torque off a move starts from where the servos say the head is (a servo that hasn't
 answered after five tries: from its last goal). A dim colour shows at least the LEDs' dimmest step.
 `stackchan.look` takes `{}` for every default; without params it's refused. A celebration queues like a gesture
-(the rainbow runs only while its dance does, never while it waits), and the rainbow gives way to an explicit
-`stackchan.lights` colour, a wake's acknowledgement or curious wave and the error pattern, resuming after them;
-when it ends the status colours (idle's dark) come back. In quiet hours a celebration is refused, like every
+(the rainbow runs only while its dance does, never while it waits), and the rainbow takes priority over every
+other light setting, overriding an explicit `stackchan.lights` colour, a wake's acknowledgement or curious
+wave and the error pattern; an explicit colour still on comes back when the dance ends, and otherwise the
+status colours (idle's dark) return. In quiet hours a celebration is refused, like every
 head move: no dance, and no rainbow either, rather than a dim one.
 
 A refused command answers `ok: false` with the reason as its error (for example "busy: four moves are waiting
 already" or "Stack-Chan is listening"). A dark screen wakes for a move or a colour (not for a colour's `hold_s` 0),
 and what was planned before it went dark ends first. The screen going dark (on battery the screen's own timeout,
 5 minutes unless set otherwise, so a hold longer than that ends with it), a power-off (from its goodbye on), a low
-battery (20 % or less, or 3.5 V or less, on battery) or a missing base ends or refuses them. Colours are refused
+battery (20 % or less, or a sustained voltage at or under its guard (3.5 V with no healthy percentage known, a critical 3.3 V once the gauge has read over 20 %), on battery) or a missing base ends or refuses them. Colours are refused
 when the body's 5 V didn't come on at boot (see the LEDs, above), and both commands when the body's power couldn't
 be confirmed. While it listens the head holds still where it is, from the talk press itself (the mic capturing,
 before the screen shows listening) to its end, and on builds with calls while a call's microphone is open: head
 commands are refused, a move under way or queued ends, and the head's own patterns wait too; the lights still
 work.
 
+### 5a. Top touch: tap to clear, double tap to call
+
+The three-zone Si12T capacitive panel on top of the head is polled locally
+by the motion task every 40 ms (I2C `0x68`, low sensitivity as M5Stack's
+firmware sets it; only when the base answers, so a bare CoreS3 never
+reprograms a Grove stranger at that address). A short firm tap, contact
+seen in at least two polls, reaching strength 2 (weak strength-1 bursts
+happen untouched and do not count), and released within 700 ms without
+travelling across
+all three zones (in a live call the head moves under the finger, so
+that drift still counts as a tap there), clears Muse's explicit LED
+colour: the yellow Feed
+notification, the green build-ready light, or any manual colour, and
+any named animation running over it. In a calls build the single tap
+waits out the 800 ms double-tap gap first: a second tap beginning inside
+it toggles conversation mode instead (start, or end a running call), and
+the notification stays. A long
+pet and a full swipe do not clear it. The tap moves nothing and makes no
+sound, so it works in quiet hours, and no touch data leaves the device.
+The Feed check may light the yellow again at its next run while its
+acknowledgement is still pending on the VM; telling Muse about the tap is
+a later step. The camera, proximity/light sensor, IMU, microSD, Grove
+ports, infrared and NFC are present but unused so far, in that rough
+order of safety; the camera will be explicit-capture only.
+
+### 5b. Developer animations
+
+Settings > Developer > Animations (Developer mode: five taps on About's
+FW card) runs the named animations on the spot, so each can be
+judged in the situation it is meant for. Default pose, the first
+row, travels back to centre, and every animation finishes there.
+Greet centres the head and
+nods once in green, and also runs once when Stack-Chan first turns on
+(outside quiet hours, on USB or a battery known not to be low). Nod is
+two nods in Purrito orange, #FF7A1A. Shake is the no/error sign: two
+shakes with two red pulses that settle briefly to a 30% red rest. Curious is the wake curious tilt with its peaceful wave, and
+ack is the wake ack snap with its bright pulse decaying to the 30%
+afterglow; both use the listening blue #1A2CFF. Listening, Thinking
+and Speaking previews render the same pose and LED timelines as the
+live states, then return to centre. Celebration is the rainbow
+dance, which keeps priority over every other light setting.
+The other animations likewise draw over an explicit colour, which
+returns afterwards if it is still on. Quiet hours, listening, a low
+battery and a power-off refuse or end them like other head moves.
+
 ### 6. Streaming spoken replies (`media.stream_file`)
 
 A spoken reply doesn't have to wait for synthesis to finish. The VM-side tool
 [`tools/muse/speak_stream.py`](../tools/muse/speak_stream.py) streams `tts` output into a growing MP3 in the
 workspace, and the gadget's `media.stream_file` command Range-polls that file and starts playing the prefix
-while the rest is still being synthesized. Playback prebuffers adaptively: a 0.4-second first phrase when TTS arrival
-proves at least 1.25x realtime headroom, else 0.8 seconds, then 0.75-second segments queued ahead of the
+while the rest is still being synthesized. Long text is synthesized in pieces appended to the same MP3, with a
+short first piece, so one long segment does not wait for the whole passage. Playback prebuffers adaptively: a
+0.25-second first phrase when TTS arrival proves at least 1.25x realtime headroom, else 0.5 seconds, then
+0.5-second segments queued ahead of the
 speaker, growing back to 2 seconds after any underrun so boundaries don't chop. Serial logs timestamp
-command received, first byte, first segment queued and audible start relative to the command. Latest Reply scrolls left only once audio is actually playing,
+command received, first byte, first segment queued and audible start relative to the command. When a
+stream segment queues while the voice task is still waiting for a native reply that has not started
+speaking, the native wait ends and the stream takes the speaker at once; the native turn is cancelled
+so its late audio cannot repeat the reply. Without this, a push-to-talk reply's streamed segment sat
+queued and silent until native synthesis finished. If synthesis fails part-way, a piece that produced no
+audio is retried with backoff on the VM; if it still fails, the gadget plays the partial MP3 that exists,
+marked truncated, instead of cutting speech at the failure, and Latest Reply reveals the unspoken rest at
+reading pace rather than jumping to the end. Latest Reply scrolls left only once audio is actually playing,
 and its text is revealed in step with playback progress, so the words appear as they are spoken rather than
 all at once up front.
 
@@ -376,4 +489,10 @@ The power is read every 2 s, with the screen lit or dark.
 - **The power key.** A press counts only from a complete read of the AXP2101's key latch (read, then cleared, both without an I2C error), and goes out only if, with that read, its clear and the hold-off update all done, no more than 0.25 s has passed since the last complete read began (for a new press the AXP2101 latched together with the release before it, which goes out a read later, since the read before the one that latched it). After a read or clear that failed, a read later than that (the input task held up), the first read after boot, or a low-battery power-off called off, the latch is drained first: read and cleared, then read again to check it's empty, and no press counts until that succeeds, however long it takes. A release a read saw still ends a press, once, even when the clear after it failed; a failed read reports nothing. The AXP2101's 10 s hold-to-off follows the key (off while PWR is held, whatever the press does (a talk can outlast it), on again at its release, also when a click was latched with it); an update of it that fails is tried again at each read until it's taken, and makes up no press or release.
 - **Not checked on hardware.** This cut-off has been host-tested only: it hasn't been run down to 5 % on a bench. The gauge's value right after a battery-only cold start (its register resets to 0 %) has not been checked on hardware, and with USB connected the low-battery cutoff never runs.
 - **Volume.** The speaker starts at 90 % until a volume is saved, in Settings or from the phone; a saved one always wins.
+- **Split swipe.** On the face, a vertical drag from the left half of the screen adjusts the volume and from the
+  right half the brightness: up increases, down decreases, with the Settings sliders' ranges and feel (volume
+  0-100 %, brightness from its floor to 100 %, so it never blacks the screen out), a labelled overlay with the
+  percentage and a bar over the half being dragged, a live preview, and the value saved when the finger lifts
+  (a lost drag saves nothing). Horizontal drags still turn the page, taps still tap, and Settings, the Latest
+  Reply page and the option picker keep their own touch: the split swipe is on the face alone.
 - **Power off** in Settings works as before, on USB too. Asked for together with a low-battery shutdown, Power off goes first: the low-battery run is ended and its marker for the next boot erased (best effort; a failed erase never holds the power-off up).

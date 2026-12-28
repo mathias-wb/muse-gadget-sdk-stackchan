@@ -546,6 +546,15 @@ bool muse_voice_sound_audible(void)
 #endif
 }
 
+bool muse_voice_stream_audible(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    return s_stream_progress > 0.0f;
+#else
+    return false;
+#endif
+}
+
 uint32_t muse_voice_clip_segment(void)
 {
 #if CONFIG_MUSE_SOUND_PLAY
@@ -564,6 +573,25 @@ bool muse_voice_clip_queued(void)
     return queued;
 #else
     return false;
+#endif
+}
+
+/* The queue sequence of a media.stream_file spoken reply waiting to play,
+ * or 0. Generic sound.play clips do not count: they must not cut a native
+ * reply short. The sequence lets a native reply ignore a stream that was
+ * already queued before its turn began. */
+static uint32_t stream_reply_queued_seq(void)
+{
+#if CONFIG_MUSE_SOUND_PLAY
+    taskENTER_CRITICAL(&s_clip_mux);
+    uint32_t seq = 0;
+    if (s_clip_next.pcm && s_clip_next.voice_reply) seq = s_clip_next.seq;
+    if (s_clip_resume.pcm && s_clip_resume.voice_reply && s_clip_resume.seq > seq)
+        seq = s_clip_resume.seq;
+    taskEXIT_CRITICAL(&s_clip_mux);
+    return seq;
+#else
+    return 0;
 #endif
 }
 
@@ -985,6 +1013,7 @@ static bool got_event(muse_ptt_t type)
              * the button's, ended by the finger's release, and a synthetic
              * release (endpointing that raced the press) no longer counts. */
             s_press_synthetic = false;
+            muse_state_set_wake_turn(false);   /* the finger's turn now */
             atomic_store(&s_guard_wake_owned, false);   /* its upload no longer asks about listening */
         }
         if (ev.type == type && edge_counts(&ev, type)) {
@@ -1344,6 +1373,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     }
 #endif
     muse_state_set_own_turn(true);   /* a press's turn: the panel stays lit until done */
+    muse_state_set_wake_turn(seeded);   /* hands-free, not push-to-talk */
     muse_state_set_mode(MUSE_MODE_LISTENING);
     muse_state_set_progress(0);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -1547,6 +1577,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
     float progress = 0;
     int64_t t0 = esp_timer_get_time();
     int64_t last_audio_us = t0;
+    uint32_t stream_baseline = stream_reply_queued_seq();
     *delivered = false;
     for (;;) {
         muse_state_poke();   /* an active turn is activity: no auto-sleep mid-reply (#286) */
@@ -1631,6 +1662,26 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
             return true;
         }
 #endif
+        if (!speaking && *delivered && stream_reply_queued_seq() > stream_baseline) {
+            /* Muse has already sent this reply as a media.stream_file stream
+             * and its first segment is queued. Waiting here for the native
+             * reply's audio (or its DONE) would hold that segment silent for
+             * as long as native synthesis takes, which is exactly the delay
+             * streaming exists to remove. Hand the speaker to the stream and
+             * cancel the native turn so its late audio cannot repeat the
+             * reply afterwards. Only once the note is delivered, so an
+             * unrelated stream cannot make a caller drop an unsent note.
+             * Once native speech has started it keeps the
+             * speaker, so a stream arriving late cannot restart the reply. */
+            ESP_LOGI(TAG, "streamed reply queued after %.2fs: native reply wait ends",
+                     (esp_timer_get_time() - t0) / 1e6);
+            atomic_store(&s_reply_waiting, false);
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            muse_wakeword_set_playback(false);
+            muse_chat_turn_cancel();
+            return false;
+        }
         size_t n = muse_chat_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
         if (n) {
             atomic_store(&s_reply_waiting, false);
@@ -1855,6 +1906,7 @@ static toggle_t toggle_gate(bool barge_in)
     s_pre_fill = 0;
     muse_mic_ring_set(true);
     muse_state_set_own_turn(true);   /* a press's turn: the panel stays lit until done */
+    muse_state_set_wake_turn(false);
     set_mode(MUSE_MODE_LISTENING);
     muse_state_set_progress(0);
     muse_state_set_caption("%s", "");   /* no "Listening" text: the ring says it */
@@ -2465,8 +2517,20 @@ void muse_voice_set_duplex_gate(bool on)
 #define CALL_END_WAIT_US (20LL * 1000000)   /* hung up: wait this long for the call to wind down */
 #define CALL_RELEASE_US 120000            /* bounded capture lag, as for voice notes */
 
+/* A live call is a spoken conversation, so Voice replies off and quiet
+ * hours without their speak override pause it before the mic opens and
+ * hang it up if either starts during one. The quiet override never
+ * overrides Voice replies off (muse_settings_voice_replies_muted). */
+static const char *call_muted_reason(void)
+{
+    if (!muse_settings_voice_replies()) return "Voice replies off: call paused";
+    if (muse_settings_quiet_speech_muted()) return "Quiet hours: call paused";
+    return NULL;
+}
+
 typedef struct {
     bool ptt, held, live, hung_up, server_hold, awaiting;
+    const char *muted_reason;   /* hung up by Voice replies off or quiet hours */
     unsigned press;
     uint32_t input_epoch;
     int64_t give_up, release_until;
@@ -2494,6 +2558,12 @@ static void finish_release(call_ui_t *c)
 static void call_input(call_ui_t *c)
 {
     muse_input_event_t ev;
+    const char *muted = call_muted_reason();
+    if (!c->hung_up && muted) {
+        ESP_LOGI(TAG, "call: hanging up (%s)", muted);
+        c->muted_reason = muted;
+        c->hung_up = true;
+    }
     if (c->input_epoch != muse_input_call_epoch()) c->hung_up = true;
     while (xQueueReceive(s_queue, &ev, 0) == pdTRUE) {
         muse_state_poke();
@@ -2564,9 +2634,29 @@ static void call_view(muse_voice_view_t view)
 static void run_call(bool ptt, size_t waking_chunks)
 {
     s_call_kept = false;   /* any call answers one asked for */
+    int64_t asked_us = s_call_asked.type == MUSE_PTT_CALL ? s_call_asked.at_us : s_press_at_us;
+    muse_input_call_asked_done(asked_us);   /* entered or refused: a toggle reads the call itself now */
+    if (muse_input_call_cancelled_since(asked_us)) {
+        /* Toggled off before it started, and the end-call edge was
+         * dropped by a drain that kept the ask: never open the mic. */
+        ESP_LOGI(TAG, "call: not starting (toggled off before it began)");
+        s_call_asked = (muse_input_event_t){ .type = MUSE_PTT_DOWN };
+        muse_input_clear_call_pending(s_press_mark);
+        go_idle("Call cancelled");
+        return;
+    }
+    const char *muted = call_muted_reason();
+    if (muted) {
+        /* Refused before the call starts or any captured audio goes up. */
+        ESP_LOGI(TAG, "call: not starting (%s)", muted);
+        s_call_asked = (muse_input_event_t){ .type = MUSE_PTT_DOWN };
+        muse_input_clear_call_pending(s_press_mark);
+        go_idle(muted);
+        return;
+    }
     static int16_t out[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
-    char text[96] = "";
+    char text[MUSE_VOICE_CALL_PAGE_MAX + 1] = "";   /* a reply's page (muse_voice_call_set_page) */
     call_ui_t c = { .ptt = ptt, .held = ptt, .input_epoch = s_press_input_epoch, .asked = s_call_asked };
     s_call_asked = (muse_input_event_t){ .type = MUSE_PTT_DOWN };   /* the next call is a press's unless it's asked */
     /* Hands-free on an echo-cancelled board: full duplex (the caller can barge in on a reply). The canceller's first
@@ -2878,10 +2968,12 @@ static void run_call(bool ptt, size_t waking_chunks)
     muse_state_set_level(0);
     s_monitor_db = -100.0f;
     if (!atomic_load(&s_shutdown)) {
-        const char *caption = ended && text[0] ? text : "Call ended";
+        const char *caption = c.muted_reason ? c.muted_reason :
+                              ended && text[0] ? text : "Call ended";
         /* A local hang-up may time out before the terminal event arrives.
-         * If it did arrive, its reason wins over the button and display text. */
-        bool transient = ended ? local_hangup : c.hung_up;
+         * If it did arrive, its reason wins over the button and display text,
+         * unless Voice replies off or quiet hours hung the call up. */
+        bool transient = c.muted_reason || (ended ? local_hangup : c.hung_up);
         go_idle_for(caption, transient ? CALL_ENDED_HINT_MS : 0);
     }
     atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
@@ -3066,6 +3158,7 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
      * start_mic is the phone's turn, but its capture wakes a dark panel:
      * the ring shows whenever the mic captures for the app. */
     muse_state_set_own_turn(!from_client && !in_call);
+    muse_state_set_wake_turn(false);   /* a press or a client, never seeded */
     if (from_client) {
         muse_input_wake("start_mic");
     }

@@ -45,6 +45,7 @@ static uint32_t s_reply_loaded;     /* lv_tick this reply arrived; audio grace s
 static bool s_audio_started;        /* actual native/clip playback has begun for this segment */
 static uint32_t s_audio_session;    /* sound session bound to this segment, 0 = none yet */
 static bool s_reveal_complete, s_was_speaking, s_reveal_timing;
+static float s_last_progress;   /* last audio progress seen for this segment */
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
 static muse_latest_reply_font_t s_font_for;
@@ -128,21 +129,31 @@ static void update_reveal(void)
         /* A new spoken segment (even same chat turn): rebind reveal to this
          * audio from its start, whatever a previous segment left behind. */
         s_audio_session = session;
+        s_last_progress = 0;
         s_audio_started = false;
         s_reveal_complete = false;
         s_reveal_timing = false;
         s_reveal_len = s_reveal_base;
         s_reply_loaded = lv_tick_get();
     }
+    if (clip_playing && clip_progress > s_last_progress) s_last_progress = clip_progress;
     if (speaking || clip_playing) s_audio_started = true;
     if (s_audio_started && !speaking && !clip_playing && mode == MUSE_MODE_IDLE) {
-        s_reveal_complete = true;
-        s_reveal_len = s_full_len;
-        show_reveal(lv_obj_get_scroll_bottom(s_scroll) <= 24);
-        return;
+        if (s_last_progress >= 0.999f || !s_last_progress) {
+            s_reveal_complete = true;
+            s_reveal_len = s_full_len;
+            show_reveal(lv_obj_get_scroll_bottom(s_scroll) <= 24);
+            return;
+        }
+        /* Audio ended part-way (synthesis failed): do not jump to the
+         * end. Reveal the unspoken rest at reading pace from here. */
+        s_audio_started = false;
+        s_reveal_timing = true;
+        s_reveal_started = lv_tick_get() -
+            (uint32_t)((s_reveal_len - s_reveal_base) * 1000 / 14);
     }
     s_was_speaking = speaking;
-    if (!s_audio_started && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_LISTENING || s_shown_streaming)) {
+    if (!s_audio_started && !s_reveal_timing && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_LISTENING || s_shown_streaming)) {
         if (s_reveal_len != s_reveal_base) { s_reveal_len = s_reveal_base; show_reveal(false); }
         return;   /* nothing before talking */
     }
@@ -153,7 +164,7 @@ static void update_reveal(void)
         if (progress <= 0.001f) return;   /* playback just started: first words only as progress moves */
         target = progress >= 0.999f ? s_full_len : s_reveal_base + (size_t)(progress * (float)(s_full_len - s_reveal_base));
     } else {
-        if (!s_audio_started && lv_tick_diff(now, s_reply_loaded) < AUDIO_GRACE_MS) {
+        if (!s_audio_started && !s_reveal_timing && lv_tick_diff(now, s_reply_loaded) < AUDIO_GRACE_MS) {
             if (s_reveal_len != s_reveal_base) { s_reveal_len = s_reveal_base; show_reveal(false); }
             return;   /* wait for TTS generation/download/playback */
         }
@@ -226,6 +237,7 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
             s_reveal_complete = false;
             s_was_speaking = false;
             s_audio_started = false;
+            s_last_progress = 0;
             s_audio_session = 0;
             s_reply_loaded = lv_tick_get();
         }

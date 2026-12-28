@@ -510,8 +510,9 @@ keyboard input, and can render scripted screenshots without a display server.
 On full-size LVGL displays at least 400 pixels wide, turning the speaker off
 shows replies in the original pixel caption font at twice its normal size
 (always on such boards without a speaker; not on boards with rim controls,
-such as the StopWatch). The text is centred beneath the smaller avatar;
-turning the speaker back on restores the compact captions. Live-call captions keep the latest whole words
+such as the StopWatch). The text is centred beneath the smaller avatar (a
+call's captions start just under it and fill downward); turning the speaker
+back on restores the compact captions. Live-call captions keep the latest whole words
 visible when the larger text fills the reading area.
 
 On PSRAM boards with the LVGL touchscreen UI, Muse's text-option questions
@@ -541,7 +542,10 @@ Muse speaks, in place of a note. The call starts at the wake rather than once
 speech follows it, so a false wake streams the microphone to Muse until the
 call ends: after the idle limit in a quiet room, up to the length limit while
 speech keeps it going. Turning listening off hangs the call up. It's off in
-every board overlay.
+every board overlay. Stack-Chan is the exception: its calls overlay keeps
+"Hey Muse" on the voice-note route, so conversation mode starts only from a
+tap on its big top-left call button, a short tap on the power talk button,
+or a double tap on the top panel, and the same gesture hangs up.
 
 On the screenless reSpeaker XVF3800 the profile compiles the wake word in,
 and listening is turned on over USB: the web flasher's Device settings, or

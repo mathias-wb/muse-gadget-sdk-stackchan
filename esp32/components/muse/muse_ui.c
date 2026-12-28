@@ -114,7 +114,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_wifi_portal.h"   /* setup from a phone holds the turn (orient_held) */
 #endif
 #endif
-#if CONFIG_MUSE_TAP_TO_INTERRUPT
+#if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
 #endif
 #include "muse_volume_swipe.h"
@@ -201,8 +201,18 @@ static bool s_swipe_enabled = true;
 static bool s_touch_talk_down;
 static volatile bool s_volume_swiping;   /* input task: suppress screen-hold PTT */
 static muse_volume_swipe_t s_volume_swipe;
+/* Stack-Chan's split front screen: a vertical drag from the left half is
+ * volume, from the right half brightness (muse_volume_swipe.h). Other
+ * boards keep the whole-face volume swipe. */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+#define SWIPE_SPLIT 1
+#else
+#define SWIPE_SPLIT 0
+#endif
+static bool s_swipe_brightness;   /* this drag adjusts brightness, not volume */
+static bool s_swipe_speaker_live; /* the speaker switch the drag wants; persisted only on release */
 static lv_obj_t *s_volume_hint;
-static lv_obj_t *s_volume_percent, *s_volume_bar;
+static lv_obj_t *s_volume_label, *s_volume_percent, *s_volume_bar;
 #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
 static bool s_note_listening;   /* a toggled note is recording: keep its face up */
 #endif
@@ -1386,9 +1396,77 @@ static void color_mic(lv_obj_t *icon, uint32_t color)
     }
 }
 
+/* Stack-Chan's top-left call button in place of the mic icon
+ * (muse_board_t.talk_hint_call_button), in realtime-call builds only:
+ * without live calls the mic icon and its hold-to-talk stay. */
+static bool call_button(void)
+{
+#if CONFIG_MUSE_REALTIME_VOICE
+    return muse_board->talk_hint_call_button;
+#else
+    return false;
+#endif
+}
+
+static lv_obj_t *s_call_btn_icon;
+static int s_call_btn_shown = -1;   /* -1 unshown, else in-call or not */
+
+static void show_call_button(void)
+{
+    if (!s_mic_icon || !call_button()) {
+        return;
+    }
+    int in_call = muse_voice_in_call() ? 1 : 0;
+    if (in_call == s_call_btn_shown) {
+        return;
+    }
+    s_call_btn_shown = in_call;
+    muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(in_call ? 0xe0393b : 0x2fbf71), 0);
+    if (s_call_btn_icon) {
+        /* Both glyphs sit 90 degrees clockwise from LVGL's phone.
+         * In a call, a further 135 degrees turns it down to hang up
+         * on the red disc. LVGL rotations are in tenths of a degree. */
+        lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
+        lv_obj_set_style_transform_rotation(s_call_btn_icon, in_call ? 2250 : 900, 0);
+    }
+}
+
 static void set_mic_color(uint32_t color)
 {
+    if (call_button()) {
+        show_call_button();
+        return;
+    }
     color_mic(s_mic_icon, color);   /* legacy face icon only */
+}
+
+static void on_call_button(lv_event_t *e)
+{
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_PRESSED:
+        s_touch_talk_down = true;   /* no page swipe from the button */
+        update_tileview_swipe();
+        break;
+    case LV_EVENT_CLICKED:   /* a slow deliberate press counts too */
+        if (!muse_input_talk_ok(touch_real())) {
+            ESP_LOGW(TAG, "call button: a bench press: real press needed");
+            break;
+        }
+        if (touch_real()) {
+            muse_input_press(MUSE_PRESS_PANEL);   /* a finger's press, as the mic's */
+        }
+        ESP_LOGI(TAG, "call button: %s", muse_input_call_toggle() ? "call toggled" : "call not toggled");
+        s_call_btn_shown = -1;
+        show_call_button();
+        break;
+    case LV_EVENT_RELEASED:
+    case LV_EVENT_PRESS_LOST:
+        s_touch_talk_down = false;
+        update_tileview_swipe();
+        break;
+    default:
+        break;
+    }
 }
 
 static void on_touch_mic(lv_event_t *e)
@@ -1422,10 +1500,34 @@ static void build_button_icons(lv_obj_t *face)
 {
     if (muse_board->rim_controls) return;   /* dedicated rim hints below */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
-    s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
-    lv_obj_align(s_mic_icon, t->align, t->x, t->y);
-    set_mic_color(COLOR_DIM);
-    if (muse_board->touch_talk) {
+    if (call_button()) {
+        /* A big disc, easy to press: 56 px with 10 px more of touch
+         * around it, green to start a call and red to end one. */
+        int d = 56;   /* big, easy to press, on every panel that shows it */
+        s_mic_icon = lv_obj_create(face);
+        lv_obj_remove_style_all(s_mic_icon);
+        lv_obj_set_size(s_mic_icon, d, d);
+        lv_obj_set_style_radius(s_mic_icon, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(s_mic_icon, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(s_mic_icon, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(s_mic_icon, 10);
+        lv_obj_align(s_mic_icon, t->align, t->x, t->y);
+        s_call_btn_icon = make_label(s_mic_icon, &lv_font_montserrat_28, 0xffffff);
+        lv_obj_set_style_transform_pivot_x(s_call_btn_icon, lv_pct(50), 0);
+        lv_obj_set_style_transform_pivot_y(s_call_btn_icon, lv_pct(50), 0);
+        lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
+        lv_obj_center(s_call_btn_icon);
+        lv_obj_remove_flag(s_call_btn_icon, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_mic_icon, on_call_button, LV_EVENT_ALL, NULL);
+        s_call_btn_shown = -1;
+        show_call_button();
+    } else {
+        s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
+        lv_obj_align(s_mic_icon, t->align, t->x, t->y);
+        set_mic_color(COLOR_DIM);
+    }
+    if (!call_button() && muse_board->touch_talk) {
         lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(s_mic_icon, 12);
         for (uint32_t i = 0; i < lv_obj_get_child_count(s_mic_icon); i++) {
@@ -1815,15 +1917,14 @@ static int reply_glyph_px(uint32_t letter, uint32_t next)
     return lv_font_get_glyph_width(s_answers[layout].font, letter, next) * s_answers[layout].scale;
 }
 
-/* Live captions are a rolling tail, not paged voice-note replies. Keep the
- * latest whole words visible when the larger reading font fills its box. */
-static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
+/* Live captions are a rolling tail, not paged voice-note replies: the latest
+ * whole words of `text` that fit w x h px of `font`. */
+static const char *caption_tail(const char *text, const lv_font_t *font, int32_t line_space, int32_t w, int32_t h)
 {
     lv_point_t size;
     for (;;) {
-        lv_text_get_size(&size, text, font, 0, CAPTION_LINE_SPACE,
-                         layout->w / layout->scale, LV_TEXT_FLAG_NONE);
-        if (size.y * layout->scale <= layout->h || !*text) return text;
+        lv_text_get_size(&size, text, font, 0, line_space, w, LV_TEXT_FLAG_NONE);
+        if (size.y <= h || !*text) return text;
         const char *next = text;
         while (*next && *next != ' ' && *next != '\n') next++;
         if (!*next) {   /* a long word: discard one complete UTF-8 character */
@@ -1833,6 +1934,21 @@ static const char *live_caption_tail(const char *text, const answer_layout_t *la
         while (*next == ' ' || *next == '\n') next++;
         text = next;
     }
+}
+
+/* Keep the latest whole words visible when the larger reading font fills its box. */
+static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
+{
+    return caption_tail(text, font, CAPTION_LINE_SPACE, layout->w / layout->scale, layout->h / layout->scale);
+}
+
+/* As much of a call's caption as the caption label under Muse shows, from its end. */
+static const char *caption_label_tail(const char *text)
+{
+    lv_obj_update_layout(s_caption_lbl);   /* its font and size for this caption */
+    return caption_tail(text, lv_obj_get_style_text_font(s_caption_lbl, 0),
+                        lv_obj_get_style_text_line_space(s_caption_lbl, 0), lv_obj_get_content_width(s_caption_lbl),
+                        lv_obj_get_content_height(s_caption_lbl));
 }
 
 static void update_control_hints(muse_mode_t mode);
@@ -2617,11 +2733,14 @@ static void apply_text_size(void)
 #endif
 
 /* Only the face background and avatar register this callback. Buttons, reply
- * paging, Settings, images and the wake cover keep their own touch handling. */
+ * paging, Settings (its sliders win there), the Latest Reply page, the
+ * option picker, images and the wake cover keep their own touch handling:
+ * the split swipe lives on the face alone, and a horizontal-dominant drag
+ * is rejected whole, so page swipes and taps are untouched. */
 static bool volume_swipe_allowed(void)
 {
     if (!muse_board->audio_init || !s_face_active || !s_swipe_enabled ||
-        s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() ||
+        s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() || muse_options_ui_open() ||
         s_image_dsc.data || !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) ||
         !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN) ||
         (s_tv && lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(s_face))) return false;
@@ -2647,24 +2766,69 @@ static void volume_hint_faded(lv_anim_t *animation)
     lv_obj_add_flag(animation->var, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void show_volume_hint(int volume)
+/* The overlay, as the Settings sliders read: a label, the value in percent
+ * and a bar over the value's range. On Stack-Chan it sits over the half
+ * being dragged; elsewhere volume's hint keeps its place right of centre. */
+static void show_swipe_hint(bool brightness, int value)
 {
     /* A fresh drag immediately restores the indicator, even midway through
      * the previous drag's fade. Children inherit the panel's opacity. */
     lv_anim_delete(s_volume_hint, volume_hint_opacity);
     lv_obj_set_style_opa(s_volume_hint, LV_OPA_COVER, 0);
-    lv_label_set_text_fmt(s_volume_percent, "%d%%", volume);
-    lv_bar_set_value(s_volume_bar, volume, LV_ANIM_OFF);
+    if (s_volume_label) {
+        static bool label_brightness, label_set;
+        if (!label_set || label_brightness != brightness) {
+            label_set = true;
+            label_brightness = brightness;
+            lv_label_set_text(s_volume_label, brightness ? "Brightness" : "Volume");
+        }
+    }
+    lv_obj_align(s_volume_hint, LV_ALIGN_CENTER,
+                 SWIPE_SPLIT && !brightness ? -s_w / 4 : s_w / 4, 0);
+    lv_label_set_text_fmt(s_volume_percent, "%d%%", value);
+    lv_bar_set_range(s_volume_bar, brightness ? muse_settings_brightness_min() : 0, 100);
+    lv_bar_set_value(s_volume_bar, value, LV_ANIM_OFF);
     lv_obj_remove_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void finish_volume_swipe(void)
+static void show_volume_hint(int volume)
+{
+    show_swipe_hint(false, volume);
+}
+
+/* commit: the finger lifted, so the previewed value is saved once (never
+ * flash on every touch sample), as the Settings sliders save on release.
+ * A lost drag (press lost, or the face taken from under it) saves nothing
+ * and puts the preview back, as a lost slider drag does. */
+static void finish_volume_swipe(bool commit)
 {
     if (s_volume_swiping) {
-        /* Preview uses the codec only; persist once, rather than writing flash
-         * on every touch sample. Reaching zero mutes separately below. */
-        if (s_volume_swipe.value != muse_settings_volume()) {
-            muse_settings_set_volume(s_volume_swipe.value);
+        if (s_swipe_brightness) {
+            if (commit && s_volume_swipe.value != muse_settings_brightness()) {
+                muse_settings_set_brightness(s_volume_swipe.value);
+            }
+            muse_ui_preview_brightness(-1);   /* the saved level (or the old one) applies */
+        } else if (commit) {
+            bool changed = s_volume_swipe.value != muse_settings_volume();
+            if (changed) {
+                muse_settings_set_volume(s_volume_swipe.value);
+            }
+            /* The speaker switch the drag previewed, persisted once here
+             * rather than on every sample that crossed zero. */
+            if (muse_settings_speaker_on() != s_swipe_speaker_live) {
+                muse_settings_set_speaker_on(s_swipe_speaker_live);
+            }
+            /* As the volume slider's release, on Stack-Chan only: other
+             * boards' swipe never chirped, and an unchanged value is no
+             * change to announce. */
+            if (SWIPE_SPLIT && changed) {
+                muse_voice_request_chirp();
+            }
+        } else {
+            muse_audio_set_volume(muse_settings_volume());
+            /* Nothing was persisted, so the icon goes back to the switch
+             * as it stands (an outside change during the drag stands). */
+            if (s_speaker) show_speaker(muse_settings_speaker_on());
         }
         lv_anim_t fade;
         lv_anim_init(&fade);
@@ -2720,15 +2884,26 @@ static void on_volume_swipe(lv_event_t *e)
     switch (code) {
     case LV_EVENT_PRESSED:
         s_volume_swipe = (muse_volume_swipe_t){0};
+        s_swipe_brightness = false;
         if (volume_swipe_allowed()) {
             lv_indev_get_point(lv_indev_active(), &point);
-            muse_volume_swipe_begin(&s_volume_swipe, point.x, point.y, s_h, muse_settings_volume());
+            s_swipe_speaker_live = muse_settings_speaker_on();
+            /* The side the finger went down on decides, for the whole drag:
+             * left volume, right brightness, each over its slider's range. */
+            s_swipe_brightness = SWIPE_SPLIT && muse_swipe_side(point.x, s_w) == MUSE_SWIPE_RIGHT;
+            if (s_swipe_brightness) {
+                muse_volume_swipe_begin_range(&s_volume_swipe, point.x, point.y, s_h,
+                                              muse_settings_brightness_min(), 100,
+                                              muse_settings_brightness());
+            } else {
+                muse_volume_swipe_begin(&s_volume_swipe, point.x, point.y, s_h, muse_settings_volume());
+            }
         }
         break;
     case LV_EVENT_PRESSING:
         if (!s_volume_swipe.tracking) break;
         if (!volume_swipe_allowed()) {
-            finish_volume_swipe();
+            finish_volume_swipe(false);   /* the face went from under it: saves nothing */
             break;
         }
         lv_indev_get_point(lv_indev_active(), &point);
@@ -2736,15 +2911,24 @@ static void on_volume_swipe(lv_event_t *e)
         if (muse_volume_swipe_move(&s_volume_swipe, point.x, point.y)) {
             s_volume_swiping = true;
             update_tileview_swipe();
-            if (old_value != s_volume_swipe.value) muse_audio_set_volume(s_volume_swipe.value);
-            bool speaker_on = muse_settings_speaker_on();
-            if ((s_volume_swipe.value == 0 && speaker_on) ||
-                (s_volume_swipe.value > old_value && !speaker_on)) {
-                speaker_on = s_volume_swipe.value > 0;
-                muse_settings_set_speaker_on(speaker_on);
-                if (s_speaker) show_speaker(speaker_on);
+            if (s_swipe_brightness) {
+                /* Previewed live, as the Brightness slider previews; saved
+                 * on release. The floor is the slider's, so the screen
+                 * never goes black under the finger. */
+                if (old_value != s_volume_swipe.value) {
+                    muse_ui_preview_brightness(s_volume_swipe.value);
+                }
+            } else {
+                if (old_value != s_volume_swipe.value) muse_audio_set_volume(s_volume_swipe.value);
+                /* Zero mutes, rising from it unmutes: previewed in the
+                 * icon now, persisted on release (finish_volume_swipe). */
+                if ((s_volume_swipe.value == 0 && s_swipe_speaker_live) ||
+                    (s_volume_swipe.value > old_value && !s_swipe_speaker_live)) {
+                    s_swipe_speaker_live = s_volume_swipe.value > 0;
+                    if (s_speaker) show_speaker(s_swipe_speaker_live);
+                }
             }
-            show_volume_hint(s_volume_swipe.value);
+            show_swipe_hint(s_swipe_brightness, s_volume_swipe.value);
         }
         break;
     case LV_EVENT_LONG_PRESSED:
@@ -2752,8 +2936,13 @@ static void on_volume_swipe(lv_event_t *e)
         if (!s_volume_swipe.claimed) s_volume_swipe.tracking = false;
         break;
     case LV_EVENT_RELEASED:
+        /* Commit only if the face is still the swipe's: a release that
+         * arrives after a menu, picker or page took the screen (with no
+         * pressing sample to notice) saves nothing, as a lost drag. */
+        finish_volume_swipe(volume_swipe_allowed());
+        break;
     case LV_EVENT_PRESS_LOST:
-        finish_volume_swipe();
+        finish_volume_swipe(false);   /* as a lost slider drag: nothing saved */
         break;
     default:
         break;
@@ -3657,8 +3846,9 @@ static void build_volume_hint(void)
     const lv_font_t *font = font_pick(&lv_font_montserrat_20, FONT_COMPACT);
     s_volume_hint = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_volume_hint);
-    lv_obj_set_size(s_volume_hint, s_small ? 48 : 64,
-                    bar_height + lv_font_get_line_height(font) + pad * 3);
+    /* Wider on Stack-Chan, where the label ("Brightness") has to fit. */
+    lv_obj_set_size(s_volume_hint, SWIPE_SPLIT ? 88 : s_small ? 48 : 64,
+                    bar_height + lv_font_get_line_height(font) * (SWIPE_SPLIT ? 2 : 1) + pad * 3);
     muse_theme_set_style_bg_color(s_volume_hint, lv_color_hex(0x201a35), 0);
     lv_obj_set_style_bg_opa(s_volume_hint, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_volume_hint, pad, 0);
@@ -3666,8 +3856,14 @@ static void build_volume_hint(void)
     lv_obj_align(s_volume_hint, LV_ALIGN_CENTER, s_w / 4, 0);
     lv_obj_remove_flag(s_volume_hint, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
+    if (SWIPE_SPLIT) {
+        s_volume_label = make_label(s_volume_hint, FONT_COMPACT, COLOR_LIT);
+        lv_obj_align(s_volume_label, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_remove_flag(s_volume_label, LV_OBJ_FLAG_CLICKABLE);
+    }
     s_volume_percent = make_label(s_volume_hint, font, COLOR_LIT);
-    lv_obj_align(s_volume_percent, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_align(s_volume_percent, LV_ALIGN_TOP_MID, 0,
+                 SWIPE_SPLIT ? lv_font_get_line_height(FONT_COMPACT) : 0);
     lv_obj_remove_flag(s_volume_percent, LV_OBJ_FLAG_CLICKABLE);
     s_volume_bar = lv_bar_create(s_volume_hint);
     lv_obj_set_size(s_volume_bar, s_small ? 12 : 20, bar_height);
@@ -4377,7 +4573,11 @@ static void update_chrome(float now)
     ask_hidden();
 #endif
 
-    bool speaker = muse_settings_speaker_on();   /* also set from settings, the phone and serial */
+    /* Also set from settings, the phone and serial; while a volume swipe
+     * is claimed, its previewed switch stands instead, so this tick
+     * doesn't revert the icon mid-drag (persisted on release). */
+    bool speaker = s_volume_swiping && !s_swipe_brightness ? s_swipe_speaker_live
+                                                            : muse_settings_speaker_on();
     if (s_speaker && (int)speaker != s_shown_speaker) {
         show_speaker(speaker);
     }
@@ -4395,6 +4595,7 @@ static void update_chrome(float now)
     /* Unpaired, a press only says "SET UP MUSE FIRST", so the mic goes too.
      * While a reply's layout is up it decides; that's only ever paired. A
      * microphone without a speaker (mic_init) still talks. */
+    show_call_button();   /* green to start, red while a call runs */
     bool mic = talks && (muse_board->audio_init || muse_board->mic_init);
     if (s_mic_icon && !muse_board->rim_controls && s_answer < 0 && mic == lv_obj_has_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_set_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN, !mic);
@@ -4778,6 +4979,9 @@ static void update_status(muse_mode_t mode, float now)
         }
         if (answer >= 0 && muse_voice_in_call()) {
             shown = live_caption_tail(shown, &s_answers[answer], lv_obj_get_style_text_font(lbl, 0));
+        } else if (s_reply_lbl && shown == caption && muse_voice_in_call()) {
+            /* The reply's page under Muse once it stops speaking: its last words, not its first. */
+            shown = caption_label_tail(shown);
         }
         lv_label_set_text(lbl, shown);
         if (answer == ANSWER_READ) {
@@ -4786,11 +4990,23 @@ static void update_status(muse_mode_t mode, float now)
             const lv_font_t *font = lv_obj_get_style_text_font(lbl, 0);
             lv_text_get_size(&size, shown, font, 0, CAPTION_LINE_SPACE,
                              l->w / l->scale, LV_TEXT_FLAG_NONE);
-            int height = size.y < l->h / l->scale ? size.y : l->h / l->scale;
+            /* +2: the CJK fallback's glyphs (Noto, line_height 31) hang
+             * below the primary font's 16 px line box, so a label exactly
+             * size.y tall clips the last line's bottom row. The pad is
+             * unscaled (4 px on screen at scale 2) and costs no line. */
+            int height = size.y + 2 < l->h / l->scale + 2 ? size.y + 2 : l->h / l->scale + 2;
             if (height < 1) height = 1;
             lv_obj_set_height(lbl, height);
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
-            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
+            /* In a call the subtitle is a rolling tail: anchor it just
+             * under the small avatar and let lines fill downward, instead
+             * of centring a short line low in the read box (and shifting
+             * the block up as lines are added). The text scales about its
+             * pivot, height / 2, so its top is that times the scale above
+             * the centre, whether the height is odd or even. */
+            int cy = muse_voice_in_call() ? s_read_top + l->scale * (height / 2)
+                                          : l->top + l->h / 2;
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, cy);
         }
 #if CONFIG_MUSE_SMALL_FULL_REPLY
         if (s_full_reply) {
@@ -5668,6 +5884,12 @@ esp_err_t muse_ui_start(void)
     muse_theme_lvgl_init();
     muse_pixel_set_background(muse_theme_background());
     build_screen();
+#if CONFIG_MUSE_REALTIME_VOICE
+    /* A call's reply comes in pages. With a reply box (full-size screens) each label a call's caption shows on
+     * keeps its latest words (live_caption_tail, caption_label_tail), so a page can fill the box; the small
+     * screens' band and the home's state line show a caption whole, so their pages fit them. */
+    muse_voice_call_set_page(s_reply_lbl && !s_home ? MUSE_VOICE_CALL_PAGE_MAX : MUSE_VOICE_CALL_PAGE);
+#endif
     if (s_home && s_status) {   /* the Status page is the home's */
         muse_status_build(s_status);
     }

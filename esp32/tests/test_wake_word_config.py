@@ -334,6 +334,29 @@ int main(void) {
         self.assertIn('[ -z "${gadget:-}" ] && [ -z "${extra:-}" ]', calls)
         self.assertLess(script.index('if [ -n "${MUSE_WAKEWORD:-}" ]; then'),
                         script.index('if [ -n "${MUSE_CALLS:-}" ]; then'))
+        # A board's own calls overlay loads after the shared one, so it can
+        # keep a safer wake route. Stack-Chan does: conversation mode starts
+        # from an explicit tap, while "Hey Muse" remains a voice note.
+        self.assertIn('devices/sdkconfig.muse-$profile-calls', calls)
+        self.assertLess(calls.index("devices/sdkconfig.muse-realtime-voice"),
+                        calls.index('devices/sdkconfig.muse-$profile-calls'))
+        self.assertRegex(read("devices", "sdkconfig.muse-m5stack-stackchan-calls"),
+                         r"(?m)^CONFIG_MUSE_WAKEWORD_STARTS_CALL=n$")
+
+    def test_a_muted_spoken_reply_pauses_a_live_call(self):
+        # Voice replies off and quiet hours without the speak override are
+        # explicit no-speech states: a call must not open the mic in either,
+        # and entering either during a call hangs it up.
+        voice = code(read("components", "muse", "muse_voice.c"))
+        reason = c_function(voice, "static const char *call_muted_reason(void)")
+        self.assertIn("!muse_settings_voice_replies()", reason)
+        self.assertIn("muse_settings_quiet_speech_muted()", reason)
+        run = c_function(voice, "static void run_call(bool ptt, size_t waking_chunks)")
+        self.assertLess(run.index("call_muted_reason()"), run.index("muse_voice_call_start"))
+        self.assertLess(run.index("call_muted_reason()"), run.index("muse_voice_call_audio"))
+        call_input = c_function(voice, "static void call_input(call_ui_t *c)")
+        self.assertLess(call_input.index("call_muted_reason()"),
+                        call_input.index("xQueueReceive(s_queue"))
 
     def test_watcher_keeps_link_above_the_dma_floor_with_the_wake_word(self):
         # With the runner's internal RAM a connected session left 14.8 KB of DMA RAM on the Watcher, under the

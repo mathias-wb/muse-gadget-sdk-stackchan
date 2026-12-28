@@ -63,6 +63,11 @@ bool muse_voice_sound_playing(void);
  * or an open media.stream_file stream still prebuffering at progress 0.
  * Latest Reply auto-nav gates on this. Any task. */
 bool muse_voice_sound_audible(void);
+/* A media.stream_file spoken reply is audible now (its cumulative
+ * progress has moved past 0), unlike a generic sound.play clip. The
+ * streamed reply can outlive the native SPEAKING mode, so boards key
+ * their speaking pattern on this as well as the mode. Any task. */
+bool muse_voice_stream_audible(void);
 /* Monotonic count of clips/stream segments started; the stream worker syncs
  * its cumulative reveal progress to segment transitions with it. Any task. */
 uint32_t muse_voice_clip_segment(void);

@@ -266,6 +266,9 @@ BaseType_t xTaskCreate(void (*fn)(void *), const char *name, unsigned stack, voi
 static bool own_turn;
 void muse_state_set_own_turn(bool v) { own_turn=v; }
 bool muse_state_own_turn(void) { return own_turn; }
+static bool wake_turn;
+void muse_state_set_wake_turn(bool v) { wake_turn=v; }
+bool muse_state_wake_turn(void) { return wake_turn; }
 static bool on_battery;   /* 93: asleep on battery, the voice task rests */
 bool muse_state_on_battery(void) { return on_battery; }
 static bool speaker_off;   /* 96: the speaker setting off */
@@ -278,6 +281,10 @@ void muse_passcode_request_keypad(muse_pass_why_t why) { assert(why==MUSE_PASS_W
 static int rest_waits;   /* 93: the voice task resting (a few, then the run stops) */
 void muse_state_wait_awake(uint32_t ms) { vTaskDelay(ms); if(scenario==93 && ++rest_waits>3) longjmp(finish,1); }
 bool muse_settings_voice_notes(void) { return notes_mode; }
+bool muse_settings_voice_replies(void) { return true; }
+bool muse_settings_quiet_hours_active(void) { return false; }
+bool muse_settings_quiet_speech_muted(void) { return false; }
+bool muse_settings_voice_replies_muted(void) { return false; }
 bool muse_settings_haptics(void) { return false; }
 static bool board_echo_cancelled(void) { return true; }   /* scenarios 83-84: the board's mic is echo-cancelled */
 static muse_board_t voice_board;   /* no motor */
@@ -307,6 +314,8 @@ void muse_audio_selftest(void) {}
 void muse_audio_chirp(int v) { (void)v; }
 static int write_ends, write_drops;
 void muse_audio_write_end(void) { ++write_ends; }   /* the speech chain's tail (chat_reply, a clip) */
+esp_err_t muse_audio_write_voice(const int16_t *pcm, size_t frames) { return muse_audio_write(pcm, frames); }
+void muse_audio_write_voice_end(void) { ++write_ends; }
 /* 247: the talk key pressed (as the input task posts it) as a clip drops its tail to hand over to a reply. */
 static bool press_at_handover;
 void muse_audio_write_drop(void) {   /* ...dropped (a clip cut off) */
@@ -3554,7 +3563,7 @@ int main(int argc,char **argv) {
         bool ptt=CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !notes_mode;
         post(MUSE_PTT_DOWN,true); push(MUSE_PTT_UP);
         if(scenario==36) post(MUSE_PTT_DOWN,false);
-        assert((atomic_load(&s_call_pending)!=0)==ptt);
+        assert(atomic_load(&s_call_pending)!=0);   /* tap-to-call boards mark it too */
         terminate_task=true;
         if(!setjmp(finish)) voice_task(NULL);
         if(scenario==35) assert(!(atomic_load(&s_call_pending)!=0) && !starts && pending_at_ready==-1);
@@ -3570,7 +3579,7 @@ int main(int argc,char **argv) {
         inject_armed=true;
         set_resting(true);
         assert(injected_pending==2 && queue.n==1 && queue.items[0].type==MUSE_PTT_DOWN);
-        assert((atomic_load(&s_call_pending)!=0)==ptt);
+        assert((atomic_load(&s_call_pending)!=0));
         assert(!ptt || atomic_load(&s_call_pending)==queue.items[0].mark);
         return 0;
     }
@@ -3894,11 +3903,11 @@ int main(int argc,char **argv) {
         /* Going to rest drops presses from before sleeping, and their mark,
          * but not a press that just woke Muse. */
         bool ptt=CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !notes_mode;
-        post(MUSE_PTT_DOWN,false); assert((atomic_load(&s_call_pending)!=0)==ptt);
+        post(MUSE_PTT_DOWN,false); assert((atomic_load(&s_call_pending)!=0));
         set_resting(true); assert(!queue.n && !(atomic_load(&s_call_pending)!=0));
         set_resting(false);
         post(MUSE_PTT_DOWN,true); set_resting(true);
-        assert(queue.n==1 && queue.items[0].wake && (atomic_load(&s_call_pending)!=0)==ptt);
+        assert(queue.n==1 && queue.items[0].wake && (atomic_load(&s_call_pending)!=0));
         return 0;
     }
 #endif

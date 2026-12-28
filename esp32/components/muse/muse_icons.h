@@ -75,6 +75,8 @@ void muse_icon_set(lv_obj_t *img, muse_icon_t icon, int px, uint32_t color);
 static inline const char *muse_icon_symbol(muse_icon_t icon)
 {
     switch (icon) {
+    case MUSE_ICON_CALL: return LV_SYMBOL_CALL;
+    case MUSE_ICON_CALL_END: return LV_SYMBOL_CALL;   /* the disc's red says end */
     case MUSE_ICON_VOLUME_UP: return LV_SYMBOL_VOLUME_MAX;
     case MUSE_ICON_VOLUME_OFF: return LV_SYMBOL_MUTE;
     case MUSE_ICON_MIC: return LV_SYMBOL_AUDIO;

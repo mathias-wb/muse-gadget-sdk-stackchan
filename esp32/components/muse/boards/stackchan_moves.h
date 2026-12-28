@@ -139,13 +139,64 @@ void sc_light_redraw(sc_light_t *l);
 
 /* One LED's colour elapsed_ms into a celebration of total_ms. */
 void sc_rainbow_rgb(int64_t elapsed_ms, int64_t total_ms, int led, int max_level, uint8_t rgb[3]);
-/* Whether the rainbow may show now: it gives way to quiet hours, a low or
- * unread battery, a wake's ack/curious/afterglow, an explicit Muse colour
- * (the unread yellow among them) and the error/listening patterns. The
- * dance itself is a head move, so quiet/listening/low/dark already end it
- * through the plan's own guards; this is the LEDs' half. */
-bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread, bool wake_showing,
-                          bool explicit_light, bool error_or_listening);
+/* Whether the rainbow may show now: it takes priority over every other
+ * light setting while the dance runs, overriding an explicit Muse colour
+ * (the yellow notification or a manual colour), a wake's
+ * ack/curious/afterglow and the error/listening patterns; the board
+ * redraws an explicit colour afterwards if it is still on. Only quiet
+ * hours (which refuse the celebration) and a low or unread battery
+ * (LEDs dark for safety) suppress it. */
+bool sc_celebration_shows(bool quiet_hours, bool low_battery, bool unread);
+
+/*
+ * The three-zone Si12T touch panel on top of the head. Its OUTPUT1 register
+ * carries a two-bit strength (0 none to 3 high) for each zone. A tap is a
+ * contact seen in at least two polls, reaching strength 2 (weak strength-1
+ * bursts happen untouched and must not clear a notification), released
+ * within 700 ms, without travelling across all three zones: a long pet or
+ * a full swipe is not a tap.
+ * The board polls it and uses a tap to clear an explicit notification colour.
+ */
+typedef struct {
+    bool down;
+    int samples;
+    int peak;
+    int min_zone, max_zone;
+    int64_t down_since_us;
+} sc_top_touch_t;
+
+/* Feed one OUTPUT1 sample. True once, on the release that completes a tap.
+ * head_moving (a live call's Listening/Speaking animation): the panel
+ * travels under the finger, so a tap may drift across all three zones
+ * and still count; at rest that drift is a swipe, not a tap. */
+bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us, bool head_moving);
+
+/* Two taps whose second contact begins within this long of the first tap's
+ * release are a double tap. A single tap is held back for that long (longer
+ * while a possible second contact is still down) so it can be told apart. */
+#define SC_TOP_DOUBLE_TAP_GAP_US 800000
+#define SC_TOP_TAP_MAX_US        700000
+
+typedef enum {
+    SC_TOP_TAP_NONE,
+    SC_TOP_TAP_SINGLE,
+    SC_TOP_TAP_DOUBLE,
+} sc_top_tap_action_t;
+
+typedef struct {
+    bool pending;              /* a first tap waiting out the gap */
+    int64_t pending_since_us;  /* when that tap was released */
+} sc_top_tap_classifier_t;
+
+/* Classify top-panel taps on each good poll. tap: sc_top_touch_tap() just
+ * fired, with tap_down_since_us that contact's start. contact_down and
+ * contact_down_since_us: a contact in progress now. Returns SINGLE once
+ * the gap passes with no second tap, DOUBLE on the second tap, else NONE.
+ * A second contact that turns into a long pet or swipe releases the held
+ * single instead of swallowing it. */
+sc_top_tap_action_t sc_top_tap_classify(sc_top_tap_classifier_t *c, bool tap,
+                                        int64_t tap_down_since_us, bool contact_down,
+                                        int64_t contact_down_since_us, int64_t now_us);
 
 #ifdef __cplusplus
 }

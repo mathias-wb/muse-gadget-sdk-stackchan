@@ -7,10 +7,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def read(*p): return (ROOT.joinpath(*p)).read_text()
 
 class StackChanWakeWordTest(unittest.TestCase):
-    def test_overlay_low_sensitivity_quiet_and_timeouts(self):
+    def test_overlay_high_sensitivity_quiet_and_timeouts(self):
         cfg = read("devices", "sdkconfig.muse-m5stack-stackchan-wakeword")
         for line in [
-            "CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y",
+            "CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y",
             "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000",
             "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000",
             "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000",
@@ -100,13 +100,13 @@ int main(void) {
         self.assertIn('#include "muse_wakeword_glue.h"', board)
         self.assertIn("bool wake_armed = muse_wakeword_armed();", board)
         self.assertIn("wake_armed && quiet_hours", board)
-        self.assertIn("wake_armed && !low_battery", board)
+        self.assertIn("wake_armed && !quiet_hours", board)
         self.assertIn("quiet_dim_rgb", board)
         self.assertIn("quiet hours: head moves are paused", board)
         self.assertIn("HEY MUSE HEARD", read("devices", "m5stack-stackchan.md"))
 
     def test_wake_ack_variants_one_in_four(self):
-        header = read("components", "muse", "boards", "stackchan_wake_ack.h")
+        header = read("components", "muse", "boards", "stackchan_animations", "wake.h")
         harness = header.replace("#pragma once", "") + r"""
 #include <assert.h>
 int main(void) {
@@ -165,20 +165,20 @@ int main(void) {
     assert(sc_wake_ack_fade_percent(-9, 0) == 0);
     uint8_t r, g, b;
     sc_wake_ack_rgb(100, &r, &g, &b);
-    assert(r == 0 && g == 80 && b == 255 && g < b);
+    assert(r == 26 && g == 44 && b == 255 && g < b);
     sc_wake_ack_rgb(SC_WAKE_ACK_AFTERGLOW_PERCENT, &r, &g, &b);
-    assert(r == 0 && g == 24 && b == 77);   /* exactly 30% of the peak, rounded */
+    assert(r == 8 && g == 13 && b == 77);   /* exactly 30% of the peak, rounded */
     sc_wake_ack_rgb(0, &r, &g, &b);
     assert(r == 0 && g == 0 && b == 0);
     /* Curious peaceful wave unchanged, and dimmer than the ack peak. */
     sc_wake_curious_rgb(1.0f, &r, &g, &b);
-    assert(r == 0 && b == 130 && g < b);
+    assert(r == 13 && g == 22 && b == 130 && g < b);
     sc_wake_curious_rgb(0.0f, &r, &g, &b);
-    assert(b == 60);
+    assert(r == 6 && g == 11 && b == 61);
     /* Out-of-range levels/phases clamp, never wrap. */
-    sc_wake_ack_rgb(999, &r, &g, &b); assert(g == 80 && b == 255);
-    sc_wake_ack_rgb(-9, &r, &g, &b); assert(g == 0 && b == 0);
-    sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(b == 60);
+    sc_wake_ack_rgb(999, &r, &g, &b); assert(r == 26 && g == 44 && b == 255);
+    sc_wake_ack_rgb(-9, &r, &g, &b); assert(r == 0 && g == 0 && b == 0);
+    sc_wake_curious_rgb(-9.0f, &r, &g, &b); assert(r == 6 && g == 11 && b == 61);
     return 0;
 }
 """
@@ -194,15 +194,17 @@ int main(void) {
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
         for phrase in ["sc_wake_variant_choose(draw)", "esp_random()",
                        "sc_wake_variant_bucket(draw)", "wake_armed_was",
-                       "SC_WAKE_ACK_YAW_STEPS", "SC_WAKE_CURIOUS_YAW_STEPS",
-                       "sc_wake_ack_rgb", "sc_wake_curious_rgb",
+                       "animation_pose_target(wake_animation",
+                       "wake_animation->live_rgb", "wake_animation->live_pose",
                        "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",
                        "wake_ack_lit", "wake_curious_lit", "wake_ack_fading",
                        "wake_ack_count", "unread_masked",
                        "wake_armed && unread", "low_battery || unread",
                        "MUSE_MODE_ERROR || mode == MUSE_MODE_OFF",
-                       "wake_armed && quiet_hours", "leds_pattern(0, 6, QUIET_LED_MAX)"]:
+                       "wake_armed && quiet_hours", "wake_armed_in_quiet",
+                       "ptt_lights_only", "leds_frame_pattern"]:
             self.assertIn(phrase, board)
+        self.assertNotIn("leds_pattern(0, 4, QUIET_LED_MAX)", board)
 
     def test_quiet_hours_programmable_in_settings(self):
         settings = read("components", "muse", "muse_settings.c")
@@ -251,7 +253,7 @@ int main(void) {
                        "false wake with no speech sends nothing",
                        "does not add", "22:00-07:00", "Settings > Sound > Quiet hours", "quarter-hour",
                        "never pause Hey Muse", "Voice replies", "Speak in quiet",
-                       "30% afterglow hold", "0,24,77", "fades to dark",
+                       "30% afterglow hold", "8,13,77", "fades to dark",
                        "battery gauge is unread", "never the pulse",
                        "go black at once", "error\nends the afterglow"]:
             self.assertIn(phrase, doc)

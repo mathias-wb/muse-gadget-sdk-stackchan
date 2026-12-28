@@ -37,7 +37,9 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "stackchan_animations/registry.h"
 #include "stackchan_moves.h"
+#include "stackchan_animations/presentation.h"
 
 /* board_m5stack_stackchan.c's window */
 static const sc_window_t WIN = { .yaw = { 200, 460, 720 }, .pitch = { 636, 690, 880 } };
@@ -237,14 +239,235 @@ static void celebration(void) {
     sc_rainbow_rgb(-40, 3600, 0, 168, a);
     assert(a[0] == 0 && a[1] == 0 && a[2] == 0);
 
-    /* Every guard suppresses it; none of them, it shows. */
-    assert(sc_celebration_shows(false, false, false, false, false, false));
-    assert(!sc_celebration_shows(true, false, false, false, false, false));   /* quiet hours */
-    assert(!sc_celebration_shows(false, true, false, false, false, false));   /* low battery */
-    assert(!sc_celebration_shows(false, false, true, false, false, false));   /* unread gauge */
-    assert(!sc_celebration_shows(false, false, false, true, false, false));   /* wake ack/curious */
-    assert(!sc_celebration_shows(false, false, false, false, true, false));   /* explicit colour */
-    assert(!sc_celebration_shows(false, false, false, false, false, true));   /* error/listening */
+    /* It shows unless quiet hours or the battery guards suppress it:
+     * every other light setting gives way to the rainbow. */
+    assert(sc_celebration_shows(false, false, false));
+    assert(!sc_celebration_shows(true, false, false));   /* quiet hours */
+    assert(!sc_celebration_shows(false, true, false));   /* low battery */
+    assert(!sc_celebration_shows(false, false, true));   /* unread gauge */
+}
+
+/* The top touch panel: a short tap in one zone (or drifting to its
+ * neighbour) counts once, on release; one stray sample, a long pet and a
+ * swipe across all three zones do not. OUTPUT1: two bits a zone. */
+static void top_touch(void) {
+    sc_top_touch_t t;
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x00, 0, false));
+    assert(!sc_top_touch_tap(&t, 0x04, 0, false));          /* middle zone, strength 1 */
+    assert(!sc_top_touch_tap(&t, 0x08, 40 * MS, false));    /* middle, strength 2 */
+    assert(sc_top_touch_tap(&t, 0x00, 120 * MS, false));    /* released: a tap */
+    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS, false));   /* once only */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x02, 0, false));
+    assert(!sc_top_touch_tap(&t, 0x00, 40 * MS, false));    /* one sample: noise, not a tap */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x04, 0, false));          /* weak burst, strength 1 */
+    assert(!sc_top_touch_tap(&t, 0x04, 80 * MS, false));
+    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS, false));   /* untouched noise: no tap */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x20, 0, false));          /* right zone, strength 2 */
+    assert(!sc_top_touch_tap(&t, 0x20, 400 * MS, false));
+    assert(!sc_top_touch_tap(&t, 0x00, 900 * MS, false));   /* a long pet */
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x02, 0, false));          /* left, strength 2 */
+    assert(!sc_top_touch_tap(&t, 0x08, 80 * MS, false));    /* middle */
+    assert(!sc_top_touch_tap(&t, 0x20, 160 * MS, false));   /* right: a swipe */
+    assert(!sc_top_touch_tap(&t, 0x00, 240 * MS, false));
+
+    /* The same drift while the head moves in a call is a tap: the
+     * panel travels under the finger. */
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x02, 0, true));
+    assert(!sc_top_touch_tap(&t, 0x08, 80 * MS, true));
+    assert(!sc_top_touch_tap(&t, 0x20, 160 * MS, true));
+    assert(sc_top_touch_tap(&t, 0x00, 240 * MS, true));
+
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x08, 0, false));
+    assert(!sc_top_touch_tap(&t, 0x21, 80 * MS, false));    /* strongest zone wins: right */
+    assert(sc_top_touch_tap(&t, 0x00, 160 * MS, false));    /* neighbour drift still taps */
+
+    /* Single against double: a lone tap is held for the gap, then single. */
+    sc_top_tap_classifier_t c;
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 900 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 940 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1000 * MS) == SC_TOP_TAP_NONE);
+
+    /* A second tap beginning inside the gap is a double, even released
+     * after it; the held single never fires. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 500 * MS, 640 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, true, 500 * MS, false, 500 * MS, 900 * MS) == SC_TOP_TAP_DOUBLE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1500 * MS) == SC_TOP_TAP_NONE);
+
+    /* A second contact that becomes a long pet releases the held single. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 300 * MS, 900 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 300 * MS, 1040 * MS) == SC_TOP_TAP_SINGLE);
+
+    /* A second tap beginning 680 ms after the first release is
+     * still a double: the gap is a forgiving 800 ms. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, true, 800 * MS, false, 800 * MS, 920 * MS) == SC_TOP_TAP_DOUBLE);
+
+    /* Two taps further apart are two singles. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 1000 * MS, 1040 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, true, 1000 * MS, false, 1000 * MS, 1120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1960 * MS) == SC_TOP_TAP_SINGLE);
+}
+
+
+/* The registered animations: one descriptor each, with durations,
+ * colours, head steps and live-state functions. Developer settings
+ * and callers by ID both read this same registry. */
+static const sc_animation_descriptor_t *animation(const char *id) {
+    const sc_animation_descriptor_t *a = sc_animation_registry_find(id);
+    assert(a);
+    return a;
+}
+static void animations(void) {
+    uint8_t rgb[3];
+    assert(sc_animation_registry_count() == 10);
+    assert(sc_animation_registry_visible_count() == 10);
+    assert(!sc_animation_registry_find("nope"));
+    assert(!sc_animation_registry_at(-1));
+    assert(!sc_animation_registry_at(sc_animation_registry_count()));
+    for (int i = 0; i < sc_animation_registry_count(); i++) {
+        const sc_animation_descriptor_t *a = sc_animation_registry_at(i);
+        assert(a && a->id && a->name && a->detail && a->developer_visible);
+        assert(a->duration_ms > 0);
+        if (a->live_pose) {
+            assert(a->step_count == 0 && !a->return_to_default);
+            assert(a->entry_ms > 0 && a->pose_hold_ms >= a->entry_ms);
+            assert(a->pose_hold_ms < a->duration_ms);
+            assert(a->live_rgb || a->live_frame);
+            assert(a->led_rgb || a->led_frame);
+        } else {
+            assert(a->steps && a->step_count >= 1 && a->step_count <= 4);
+            assert(!a->return_to_default || a->step_count < 4);
+        }
+        for (int j = i + 1; j < sc_animation_registry_count(); j++) {
+            assert(strcmp(a->id, sc_animation_registry_at(j)->id));
+        }
+    }
+    assert(animation("default")->duration_ms == 600);
+    assert(animation("greet")->duration_ms == 1200);
+    assert(animation("nod")->duration_ms == 2000);
+    assert(animation("shake")->duration_ms == 2400);
+    assert(animation("curious")->duration_ms == 2000);
+    assert(animation("celebration")->duration_ms == 4200);
+    assert(animation("ack")->duration_ms == 2400);
+    assert(animation("listening")->duration_ms == 2400);
+    assert(animation("thinking")->duration_ms == 4500);
+    assert(animation("speaking")->duration_ms == 3000);
+    assert(animation("speaking")->entry_ms == 1200);   /* gentle entry */
+    assert(animation("speaking")->pose_hold_ms == 2200);
+    assert(sc_animation_descriptor_rgb(animation("greet"), 600, rgb));
+    assert(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0);
+    assert(sc_animation_descriptor_rgb(animation("nod"), 700, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* #FF7A1A */
+    assert(sc_animation_descriptor_rgb(animation("shake"), 450, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0);
+    assert(sc_animation_descriptor_rgb(animation("shake"), 2000, rgb));
+    assert(rgb[0] == 77 && rgb[1] == 0 && rgb[2] == 0);   /* 30% red rest */
+    assert(sc_animation_descriptor_rgb(animation("ack"), 0, rgb));
+    assert(rgb[0] == 26 && rgb[1] == 44 && rgb[2] == 255);   /* #1A2CFF */
+    assert(sc_animation_descriptor_rgb(animation("ack"), 1200, rgb));
+    assert(rgb[0] == 8 && rgb[1] == 13 && rgb[2] == 77);   /* 30% hold */
+    assert(sc_animation_descriptor_rgb(animation("curious"), 700, rgb));
+    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0] && rgb[2] <= 130);
+    assert(sc_animation_descriptor_rgb(animation("listening"), 900, rgb));
+    assert(rgb[2] > rgb[1] && rgb[1] > rgb[0]);   /* blue swell */
+    assert(animation("listening")->live_rgb);     /* push-to-talk lights only */
+    assert(!sc_animation_descriptor_rgb(animation("thinking"), 400, rgb));
+    assert(!animation("thinking")->live_rgb && animation("thinking")->live_frame);
+    uint8_t frame[SC_ANIMATION_LED_COUNT][3];
+    assert(sc_animation_descriptor_frame(animation("thinking"), 400, frame));
+    assert(frame[0][0] == 147 && frame[0][1] == 51 && frame[0][2] == 234);
+    assert(frame[6][0] == 26 && frame[6][1] == 9 && frame[6][2] == 42);
+    uint8_t live_frame[SC_ANIMATION_LED_COUNT][3];
+    animation("thinking")->live_frame(400, live_frame);
+    assert(!memcmp(frame, live_frame, sizeof(frame)));   /* #9333EA chase */
+    assert(sc_animation_descriptor_rgb(animation("speaking"), 450, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);   /* Purrito orange peak */
+    assert(!sc_animation_descriptor_rgb(animation("celebration"), 100, rgb));
+    assert(!sc_animation_descriptor_rgb(animation("nod"), 2000, rgb));
+    assert(!sc_animation_descriptor_rgb(animation("nod"), -1, rgb));
+
+    /* Thinking enters up-left, arcs up-right and back, repeating,
+     * with the pitch rising through each arc. */
+    float yaw_deg, pitch_deg;
+    animation("thinking")->live_pose(0, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(700, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(1500, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 0.0f && pitch_deg == 14.0f);
+    animation("thinking")->live_pose(2300, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(3100, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 0.0f && pitch_deg == 14.0f);
+    animation("thinking")->live_pose(3900, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == -26.0f && pitch_deg == 10.0f);
+    animation("thinking")->live_pose(5500, &yaw_deg, &pitch_deg);
+    assert(yaw_deg == 26.0f && pitch_deg == 10.0f);
+
+    /* The live LED timelines are the Developer timelines, apart
+     * from the preview's fade-out at the very end. */
+    const char *live_ids[] = { "curious", "listening", "speaking" };
+    for (unsigned i = 0; i < sizeof(live_ids) / sizeof(live_ids[0]); i++) {
+        const sc_animation_descriptor_t *a = animation(live_ids[i]);
+        for (int elapsed = 0; elapsed <= 1800 && elapsed <= a->duration_ms - 250;
+             elapsed += 100) {
+            uint8_t preview[3], live[3];
+            assert(sc_animation_descriptor_rgb(a, elapsed, preview));
+            a->live_rgb(elapsed, 0, live);
+            assert(!memcmp(preview, live, sizeof(preview)));
+        }
+    }
+}
+
+/* One presentation owner: safety, celebration, Developer preview,
+ * speaking, thinking, wake curious/ack, push-to-talk listening,
+ * explicit colour, then legacy.
+ * Legacy and explicit colour never overwrite an animation owner. */
+static void presentation(void) {
+    sc_presentation_inputs_t in = { 0 };
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_LEGACY);
+    in.explicit_colour = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_EXPLICIT);
+    in.listening = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_LISTENING);
+    in.wake_animation = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_WAKE);
+    in.thinking = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_THINKING);
+    in.speaking = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_SPEAKING);
+    in.developer_animation = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_DEVELOPER);
+    in.celebration = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_CELEBRATION);
+    in.safety = true;
+    assert(sc_presentation_owner(&in) == SC_PRESENTATION_SAFETY);
+    assert(sc_presentation_is_animation(SC_PRESENTATION_WAKE));
+    assert(sc_presentation_is_animation(SC_PRESENTATION_LISTENING));
+    assert(sc_presentation_is_animation(SC_PRESENTATION_THINKING));
+    assert(sc_presentation_is_animation(SC_PRESENTATION_SPEAKING));
+    assert(!sc_presentation_is_animation(SC_PRESENTATION_EXPLICIT));
+    assert(!sc_presentation_is_animation(SC_PRESENTATION_LEGACY));
 }
 
 int main(int argc, char **argv) {
@@ -257,6 +480,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "fuzz")) anything_stays_inside();
     else if (!strcmp(argv[1], "light")) light();
     else if (!strcmp(argv[1], "celebration")) celebration();
+    else if (!strcmp(argv[1], "top_touch")) top_touch();
+    else if (!strcmp(argv[1], "animations")) animations();
+    else if (!strcmp(argv[1], "presentation")) presentation();
     else return 2;
     return 0;
 }
@@ -275,7 +501,8 @@ class StackChanMovesTest(unittest.TestCase):
         (out / "harness.c").write_text(HARNESS)
         cls.exe = out / "moves"
         subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", *sanitizer_flags(), "-I", str(BOARDS),
-                        str(out / "harness.c"), str(BOARDS / "stackchan_moves.c"), "-o", str(cls.exe), "-lm"],
+                        str(out / "harness.c"), str(BOARDS / "stackchan_moves.c"),
+                        str(BOARDS / "stackchan_animations" / "registry.c"), "-o", str(cls.exe), "-lm"],
                        check=True)
 
     def run_case(self, case):
@@ -305,6 +532,15 @@ class StackChanMovesTest(unittest.TestCase):
 
     def test_celebration_dance_and_rainbow(self):
         self.run_case("celebration")
+
+    def test_top_touch_tap(self):
+        self.run_case("top_touch")
+
+    def test_the_named_animations_have_their_colours_and_durations(self):
+        self.run_case("animations")
+
+    def test_one_presentation_owner_wins_over_legacy_and_explicit_colour(self):
+        self.run_case("presentation")
 
 
 if __name__ == "__main__":
