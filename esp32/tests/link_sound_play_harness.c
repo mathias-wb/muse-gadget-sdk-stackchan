@@ -1457,15 +1457,15 @@ static void test_media_stream_file_polls_and_queues_segments(void) {
           cJSON_PrintUnformatted(g_result));
     CHECK(!strcmp(g_review_text, "hello from the stream"), "text stored: %s", g_review_text);
     CHECK(g_stream_creates == 1 && g_stream_segments >= 2, "segments %d", g_stream_segments);
-    CHECK(g_clip_requests == 2, "queued %d segments (0.5 s first + tail)", g_clip_requests);
+    CHECK(g_clip_requests == 2, "queued %d segments (0.75 s first + tail)", g_clip_requests);
     // Decoder overshoot regression: whole chunks return more frames than the
     // segment target. Excess carries into the next segment, and no sample is
     // lost or reordered across boundaries (sequence modulo 32768).
-    CHECK(g_queued_count == 2 && g_queued_frames[0] == 8000 && g_queued_frames[1] == 32000,
+    CHECK(g_queued_count == 2 && g_queued_frames[0] == 12000 && g_queued_frames[1] == 28000,
           "segment frames %u + %u", (unsigned)g_queued_frames[0],
           (unsigned)g_queued_frames[1]);
-    CHECK(g_queued_first[0] == 0 && g_queued_last[0] == 7999 &&
-          g_queued_first[1] == 8000 && g_queued_last[1] == 39999 % 32768,
+    CHECK(g_queued_first[0] == 0 && g_queued_last[0] == 11999 &&
+          g_queued_first[1] == 12000 && g_queued_last[1] == 39999 % 32768,
           "segment samples %d..%d then %d..%d", g_queued_first[0], g_queued_last[0],
           g_queued_first[1], g_queued_last[1]);
     CHECK(g_stream_progress_max == 1.0f && g_stream_progress == -1, "progress %f then %f",

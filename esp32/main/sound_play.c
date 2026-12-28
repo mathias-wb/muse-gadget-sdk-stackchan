@@ -549,14 +549,16 @@ static void run(job_t *job)
 #define STREAM_NO_GROWTH_US (90 * 1000000LL)   /* covers VM retry backoff on an overloaded piece */
 /* First-speech latency: sentence-level segments start after a 0.25 s first
  * phrase when TTS arrival proves at least 1.25x realtime headroom, else
- * 0.5 s. Later segments are 0.5 s, growing back to 2 s after any underrun.
+ * 0.75 s. Later segments are 1 s, growing back to 2 s after any underrun:
+ * at 0.5 s a short reply underran near its end because the next segment
+ * was still being fetched and decoded while the current one played out.
  * Segments queue into the voice task's next slot while the current one
  * plays, and whole sentence jobs queue behind the running stream, so the
  * first sentence can speak while later sentences are still synthesizing. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
 #define STREAM_FIRST_FAST_FRAMES (SOUND_RATE / 4)       /* 0.25 s */
-#define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE / 2)       /* 0.5 s */
-#define STREAM_LATER_FRAMES (SOUND_RATE / 2)            /* 0.5 s */
+#define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE * 3 / 4)   /* 0.75 s */
+#define STREAM_LATER_FRAMES (SOUND_RATE)                /* 1 s */
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed
@@ -656,8 +658,11 @@ static void stream_check_underrun(stream_t *st)
         if (!st->underrun_since) {
             st->underrun_since = esp_timer_get_time();
             st->underruns++;
-            ESP_LOGW(TAG, "media.stream_file underrun %d: speaker idle at %u frames decoded",
-                     st->underruns, (unsigned)st->decoded_frames);
+            ESP_LOGW(TAG, "media.stream_file underrun %d: speaker idle at %u frames decoded "
+                          "(offset %u bytes, pending %u frames, queued %d, current %u)",
+                     st->underruns, (unsigned)st->decoded_frames, (unsigned)st->offset,
+                     (unsigned)st->pending_frames, st->queued_count,
+                     (unsigned)st->current_frames);
         }
     } else if (st->underrun_since) {
         ESP_LOGW(TAG, "media.stream_file underrun ended after %d ms",

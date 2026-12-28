@@ -336,8 +336,8 @@ A spoken reply doesn't have to wait for synthesis to finish. The VM-side tool
 workspace, and the gadget's `media.stream_file` command Range-polls that file and starts playing the prefix
 while the rest is still being synthesized. Long text is synthesized in pieces appended to the same MP3, with a
 short first piece, so one long segment does not wait for the whole passage. Playback prebuffers adaptively: a
-0.25-second first phrase when TTS arrival proves at least 1.25x realtime headroom, else 0.5 seconds, then
-0.5-second segments queued ahead of the
+0.25-second first phrase when TTS arrival proves at least 1.25x realtime headroom, else 0.75 seconds, then
+1-second segments queued ahead of the
 speaker, growing back to 2 seconds after any underrun so boundaries don't chop. Serial logs timestamp
 command received, first byte, first segment queued and audible start relative to the command. When a
 stream segment queues while the voice task is still waiting for a native reply that has not started

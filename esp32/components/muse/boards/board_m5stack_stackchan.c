@@ -1861,8 +1861,32 @@ static void stackchan_motion_task(void *arg)
     const sc_animation_descriptor_t *listening_animation =
         sc_animation_registry_find("listening");
 
+    int64_t loop_start_us = 0;   /* previous loop's start, for period compensation */
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
+        /* 25 Hz loop, period-compensated: the delay is what is left of
+         * 40 ms after the last loop's work, not a fixed 40 ms on top of
+         * it. A fixed delay made the real period 40 ms plus I2C, servo
+         * feedback and LED time, and under live-capture load (wake
+         * capture, chat stream, display at full brightness) that
+         * stretched far enough to read as curious halting for about
+         * half a second before finishing its travel. The animation
+         * timelines are wall-clock, so catching up keeps the pose on
+         * its timeline instead of lagging behind it. */
+        int64_t wait_from = esp_timer_get_time();
+        int wait_ms = 40;
+        if (loop_start_us) {
+            int64_t spent_ms = (wait_from - loop_start_us) / 1000;
+            wait_ms = spent_ms >= 39 ? 1 : (int)(40 - spent_ms);
+            static int64_t gap_logged_us;   /* rate-limit the diagnostic itself */
+            if (spent_ms > 80 && wait_from - gap_logged_us > 1000000) {
+                gap_logged_us = wait_from;
+                ESP_LOGW(TAG, "motion loop work %lld ms (wake armed %d, mode %d)",
+                         (long long)spent_ms, (int)muse_wakeword_armed(),
+                         (int)muse_state_mode(NULL));
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        loop_start_us = esp_timer_get_time();
         unsigned parked = motion_park();
         if (parked && atomic_load(&s_motion_released) == parked) {
             quiet = true;   /* the power-off released torque and turned the LEDs off, as far as its black went */
@@ -3143,10 +3167,13 @@ static esp_err_t init(void)
     /* Initialize Servos UART (1 Mbps, GPIO 6 TX / GPIO 7 RX) */
     scs_uart_init();
 
-    /* Spawn background motion & LED task */
-    BaseType_t res = xTaskCreateWithCaps(stackchan_motion_task, "stk_act", 4096, NULL, 2, &s_motion_task, MUSE_BIG_CAPS);
+    /* Spawn background motion & LED task. Priority 4, below voice (6)
+     * and UI/chat (5) but above background work: at 2 a live wake
+     * capture could starve it long enough for curious to halt
+     * mid-travel, while the Developer preview played clean. */
+    BaseType_t res = xTaskCreateWithCaps(stackchan_motion_task, "stk_act", 4096, NULL, 4, &s_motion_task, MUSE_BIG_CAPS);
     if (res != pdPASS) {
-        res = xTaskCreate(stackchan_motion_task, "stk_act", 4096, NULL, 2, &s_motion_task);
+        res = xTaskCreate(stackchan_motion_task, "stk_act", 4096, NULL, 4, &s_motion_task);
         if (res != pdPASS) {
             ESP_LOGW(TAG, "Failed to create Stack-Chan motion task");
         }

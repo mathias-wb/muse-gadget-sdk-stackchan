@@ -261,6 +261,15 @@ static esp_err_t poll_key(unsigned *seen)
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = rd(REG_INTSTS2, &sts);
+    if (err == ESP_ERR_TIMEOUT) {
+        /* One retry: the PMU shares its I2C bus with the LED expander
+         * and head touch panel, and under speaker/display load a single
+         * 50 ms timeout was seen mid-capture. The latch holds its edges
+         * until cleared, so re-reading after a short pause loses
+         * nothing and keeps a bus hiccup from marking the key stale. */
+        vTaskDelay(pdMS_TO_TICKS(5));
+        err = rd(REG_INTSTS2, &sts);
+    }
     if (err != ESP_OK) {
         return err;
     }
@@ -318,7 +327,22 @@ esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen)
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = poll_key(seen);
-    if (err != ESP_OK) {
+    static unsigned timeouts;   /* consecutive, for the log */
+    if (err == ESP_OK) {
+        timeouts = 0;
+    } else if (err == ESP_ERR_TIMEOUT) {
+        /* A timeout that survived the retry is a bus hiccup, not a
+         * dead PMU: warn with the run length, error only if it
+         * persists. The caller already treats it as stale keys. */
+        if (++timeouts >= 5) {
+            ESP_LOGE(TAG, "power-key %s: %s (%u in a row)", *seen ? "clear" : "status",
+                     esp_err_to_name(err), timeouts);
+        } else {
+            ESP_LOGW(TAG, "power-key %s: %s (%u in a row)", *seen ? "clear" : "status",
+                     esp_err_to_name(err), timeouts);
+        }
+    } else {
+        timeouts = 0;
         /* A failed clear (what the read saw in *seen) is not a no-edge read; it may or may not have cleared them. */
         ESP_LOGE(TAG, "power-key %s: %s", *seen ? "clear" : "status", esp_err_to_name(err));
     }
