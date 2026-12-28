@@ -45,6 +45,7 @@ static uint32_t s_reply_loaded;     /* lv_tick this reply arrived; audio grace s
 static bool s_audio_started;        /* actual native/clip playback has begun for this segment */
 static uint32_t s_audio_session;    /* sound session bound to this segment, 0 = none yet */
 static bool s_reveal_complete, s_was_speaking, s_reveal_timing;
+static bool s_follow_bottom = true;
 static float s_last_progress;   /* last audio progress seen for this segment */
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
@@ -133,7 +134,7 @@ static void update_reveal(void)
         s_audio_started = false;
         s_reveal_complete = false;
         s_reveal_timing = false;
-        s_reveal_len = s_reveal_base;
+        if (s_reveal_len < s_reveal_base) s_reveal_len = s_reveal_base;   /* monotonic: appended segment never rewinds */
         s_reply_loaded = lv_tick_get();
     }
     if (clip_playing && clip_progress > s_last_progress) s_last_progress = clip_progress;
@@ -142,7 +143,7 @@ static void update_reveal(void)
         if (s_last_progress >= 0.999f || !s_last_progress) {
             s_reveal_complete = true;
             s_reveal_len = s_full_len;
-            show_reveal(lv_obj_get_scroll_bottom(s_scroll) <= 24);
+            show_reveal(s_follow_bottom);
             return;
         }
         /* Audio ended part-way (synthesis failed): do not jump to the
@@ -174,7 +175,7 @@ static void update_reveal(void)
     }
     if (target > s_full_len) target = s_full_len;
     if (target <= s_reveal_len) return;
-    bool follow = lv_obj_get_scroll_bottom(s_scroll) <= 24;
+    bool follow = s_follow_bottom;
     int y = lv_obj_get_scroll_y(s_scroll);
     s_reveal_len = target;
     if (target >= s_full_len && !s_shown_streaming) s_reveal_complete = true;
@@ -225,14 +226,14 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
          * append after audio ended starts a fresh segment. Partials during
          * audio keep the running reveal. */
         bool audio_live = muse_state_mode(NULL) == MUSE_MODE_SPEAKING || muse_voice_sound_progress() >= 0.0f;
-        bool new_segment = !same_turn ||
+        bool append = was_available && old_prefix && old_full_len && old_full_len < s_full_len &&
+                      !memcmp(old_prefix, s_display, old_full_len);
+        bool new_segment = (!same_turn && !append) ||
             (revision_changed && (!audio_live ? (!snapshot.streaming || !s_audio_started || s_reveal_complete)
                                               : s_reveal_complete));
         if (new_segment) {
-            bool append = same_turn && old_prefix && old_full_len && old_full_len < s_full_len &&
-                          !memcmp(old_prefix, s_display, old_full_len);
             s_reveal_base = append ? old_full_len : 0;
-            s_reveal_len = s_reveal_base;
+            s_reveal_len = append && s_reveal_len > s_reveal_base ? s_reveal_len : s_reveal_base;
             s_reveal_started = 0; s_reveal_timing = false;
             s_reveal_complete = false;
             s_was_speaking = false;
@@ -252,6 +253,10 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
     lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(s_label);
     lv_obj_update_layout(s_scroll);
+    if (snapshot.available && !(same_turn || (was_available && old_prefix && old_full_len && old_full_len <= s_full_len && !memcmp(old_prefix, s_display, old_full_len)))) {
+        scroll_y = 0; follow_bottom = false; s_follow_bottom = false;
+    }
+    ESP_LOGI("latest_reply", "desync t=%u load revision=%u turn=%u bytes=%u scroll_y=%d follow=%d", (unsigned)lv_tick_get(), (unsigned)s_revision, (unsigned)s_shown_turn, (unsigned)s_full_len, scroll_y, (int)follow_bottom);
     if (follow_bottom) {
         lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
     } else {
@@ -259,14 +264,21 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
     }
 }
 
-static void load_reply(void) { load_reply_at(0, false); }
+static void load_reply(void) { load_reply_at(s_scroll ? lv_obj_get_scroll_y(s_scroll) : 0, s_follow_bottom); }
 
 /* A streaming update of the reply on show: replace the text in place, keeping
  * the reader's place; follow the tail only if they were already at the end. */
 static void load_streaming(void)
 {
-    bool follow = !s_shown_available || lv_obj_get_scroll_bottom(s_scroll) <= 24;
-    load_reply_at(lv_obj_get_scroll_y(s_scroll), follow);
+    if (!s_scroll) { load_reply(); return; }
+    load_reply_at(lv_obj_get_scroll_y(s_scroll), s_follow_bottom);
+}
+
+static void scroll_event_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!lv_indev_get_act()) return;   /* programmatic scroll: not reader choice */
+    s_follow_bottom = lv_obj_get_scroll_bottom(s_scroll) <= 24;
 }
 
 static void scroll_reply(void *object, int32_t value)
@@ -378,6 +390,7 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
     muse_theme_set_style_bg_color(s_scroll, lv_color_hex(0x8b84a8), LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(s_scroll, LV_OPA_COVER, LV_PART_SCROLLBAR);
     lv_obj_set_style_width(s_scroll, 2, LV_PART_SCROLLBAR);
+    lv_obj_add_event_cb(s_scroll, scroll_event_cb, LV_EVENT_SCROLL, NULL);
 
     s_label = lv_label_create(s_scroll);
     lv_obj_set_width(s_label, s_label_width);
@@ -454,7 +467,7 @@ void muse_latest_reply_tick(void)
     if (snapshot.epoch != s_epoch || snapshot.withdrawn != s_withdrawn ||
         (snapshot.available && snapshot.revision != s_revision)) {
         /* Newest reply replaces the old automatically, visible or not. */
-        if (s_visible && snapshot.turn == s_shown_turn) load_streaming(); else load_reply();
+        load_streaming();   /* append detection inside preserves place across turn ids */
         return;
     }
     if (s_visible) update_reveal();

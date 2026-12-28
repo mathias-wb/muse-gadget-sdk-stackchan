@@ -671,6 +671,7 @@ static void shut_down(bool low_battery)
      * toggled note. */
     muse_voice_note_stop();
     muse_voice_shutdown(3000);   /* bounded best effort; never drop power before requesting end-call */
+    if (!low_battery && muse_board->power_off_animation) muse_board->power_off_animation();
     muse_state_set_asleep(false);
     update_power();
     muse_state_set_progress(0);

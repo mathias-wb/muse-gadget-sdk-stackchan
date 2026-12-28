@@ -2751,6 +2751,8 @@ static void run_call(bool ptt, size_t waking_chunks)
     muse_vc_talk_reset(&c.talk);
     bool ended = false, local_hangup = false;
     int64_t caption_until = 0;
+    int64_t assistant_busy_until = 0;
+    bool prev_mic_ring = false, prev_speaking = false, prev_working = false, prev_awaiting = false;
     int64_t say_again_until = 0;   /* CAPTION_SAY_AGAIN shows (a hint) until then */
     unsigned say_again_press = 0;  /* the press it came in; a later one clears it */
 #if CONFIG_LV_USE_SNAPSHOT
@@ -2814,12 +2816,15 @@ static void run_call(bool ptt, size_t waking_chunks)
                 muse_state_set_caption(ptt ? "Hold yellow to talk" : "In a call, press to hang up");
                 break;
             case MUSE_VOICE_CALL_EV_HEARD:
+                ESP_LOGI(TAG, "desync t=%lld heard-final caption bytes=%u", (long long)(now/1000), (unsigned)strlen(text));
                 caption_until = 0;
                 say_again_until = 0;   /* its caption replaces the hint */
                 muse_state_set_caption("\"%s\"", text);
                 break;
             case MUSE_VOICE_CALL_EV_REPLY_START:
             case MUSE_VOICE_CALL_EV_REPLY:
+                assistant_busy_until = now + 1500000;
+                ESP_LOGI(TAG, "desync t=%lld %s caption bytes=%u awaiting=%d working=%d", (long long)(now/1000), ev==MUSE_VOICE_CALL_EV_REPLY_START?"reply-start":"caption", (unsigned)strlen(text), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working());
                 if (!ptt && c.live && !c.hung_up && !c.server_hold) {
                     /* Text can lead the first audible chunk. Give even a
                      * text-only phrase time to appear, independently of AEC. */
@@ -2902,9 +2907,16 @@ static void run_call(bool ptt, size_t waking_chunks)
          * silence, so none of it is sent in a later frame. */
         bool aec_mic = aec && captured && c.live && !c.hung_up && !c.server_hold &&
                        c.input_epoch == muse_input_call_epoch();
-        muse_mic_ring_set(mic || aec_mic);   /* AEC's open mic captures for Muse too: the ring */
+        {
+            bool ring = mic || aec_mic;
+            if (ring != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", ring?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
+            prev_mic_ring = ring;
+            muse_mic_ring_set(ring);
+        }
 #else
-        muse_mic_ring_set(mic);   /* the call's mic open: what goes to Muse this chunk */
+        if (mic != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", mic?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
+        prev_mic_ring = mic;
+        muse_mic_ring_set(mic);   /* capture-only: steady whole-call would imply capture while half-duplex mic is paused */
 #endif
         if (ptt && mic) {
             c.awaiting = true;
@@ -2990,7 +3002,15 @@ static void run_call(bool ptt, size_t waking_chunks)
             ((!status.heard && !status.reply_open) || (status.reply_done && !audible_tail))) c.awaiting = false;
         if (ptt && (status.heard || status.reply_open) && !status.reply_done) c.awaiting = true;
         bool user_speaking = !ptt && muse_voice_call_user_speaking();
-        if (user_speaking) caption_until = 0;   /* the caller's turn beats a caption hold */
+        bool working_now = muse_voice_call_working();
+        bool awaiting_now = muse_voice_call_awaiting_reply();
+        if (speaking || audible_tail || now < caption_until || working_now || awaiting_now) assistant_busy_until = now + 1500000;
+        if (speaking != prev_speaking || working_now != prev_working || awaiting_now != prev_awaiting) {
+            ESP_LOGI(TAG, "desync t=%lld state speaking=%d audible_tail=%d caption_hold=%d working=%d awaiting=%d user=%d mic=%d busy_until=%lld queue_frames=%u", (long long)(now/1000), (int)speaking,(int)audible_tail,(int)(now<caption_until),(int)working_now,(int)awaiting_now,(int)user_speaking,(int)mic,(long long)(assistant_busy_until/1000),(unsigned)n);
+            prev_speaking=speaking; prev_working=working_now; prev_awaiting=awaiting_now;
+        }
+        bool genuine_user_turn = user_speaking && mic && !speaking && !audible_tail && now >= caption_until && !awaiting_now && now >= assistant_busy_until;
+        if (genuine_user_turn) caption_until = 0;
         muse_voice_view_t view;
         const char *view_why;
         if (c.hung_up) {
@@ -3002,17 +3022,16 @@ static void run_call(bool ptt, size_t waking_chunks)
         } else if (ptt && c.held) {
             view = mic ? MUSE_VOICE_VIEW_LISTENING : MUSE_VOICE_VIEW_THINKING;
             view_why = mic ? "push-to-talk held, mic open" : "push-to-talk held, mic shut";
-        } else if (user_speaking) {
-            view = MUSE_VOICE_VIEW_LISTENING; view_why = "caller speaking";
+        } else if (genuine_user_turn) {
+            view = MUSE_VOICE_VIEW_LISTENING; view_why = "caller speaking, assistant idle";
         } else if (speaking) {
             view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply playback sounding";
         } else if (now < caption_until) {
             view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply caption hold";
         } else if (!ptt) {
-            bool working = muse_voice_call_working();
-            view = working ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING;
-            view_why = working ? (muse_voice_call_awaiting_reply() ? "awaiting first reply" : "caller turn open")
-                               : "caller turn";
+            bool busy = working_now || awaiting_now || now < assistant_busy_until;
+            view = busy ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING;
+            view_why = busy ? (awaiting_now ? "awaiting reply" : "assistant busy latch") : "caller turn";
         } else if (c.release_until || c.awaiting || status.sending) {
             view = MUSE_VOICE_VIEW_THINKING; view_why = "push-to-talk awaiting reply";
         } else if (status.working) {
@@ -3768,7 +3787,7 @@ static void play_clip(void)
         if (!pcm) {
             return;
         }
-        ESP_LOGI(TAG, "sound.play: segment %u started (%u to %u frames)", (unsigned)seq,
+        ESP_LOGI(TAG, "desync t=%lld sound.play: segment %u started (%u to %u frames)", (long long)(esp_timer_get_time()/1000), (unsigned)seq,
                  (unsigned)from, (unsigned)n);
         bool woke = false;
         const char *stop = NULL;
@@ -3830,7 +3849,7 @@ static void play_clip(void)
             ESP_LOGW(TAG, "sound.play: segment %u tail skipped, resume slot holds segment %u",
                      (unsigned)seq, (unsigned)resume_held_seq);
         }
-        ESP_LOGI(TAG, "sound.play: segment %u played %.2f to %.2f of %.2f s%s%s%s", (unsigned)seq,
+        ESP_LOGI(TAG, "desync t=%lld sound.play: segment %u played %.2f to %.2f of %.2f s%s%s%s", (long long)(esp_timer_get_time()/1000), (unsigned)seq,
                  from / (double)MUSE_AUDIO_RATE,
                  played / (double)MUSE_AUDIO_RATE, n / (double)MUSE_AUDIO_RATE, stop ? ", stopped: " : "",
                  stop ? stop : "", pcm ? "" : " (goes on after it)");
@@ -4611,7 +4630,7 @@ static muse_voice_clip_t request_clip(int16_t *pcm, size_t frames, unsigned owne
     uint32_t queued_seq = r == MUSE_VOICE_CLIP_QUEUED ? s_clip_next.seq : 0;
     taskEXIT_CRITICAL(&s_clip_mux);
     if (r == MUSE_VOICE_CLIP_QUEUED) {
-        ESP_LOGI(TAG, "sound.play: segment %u queued (%u frames%s)", (unsigned)queued_seq,
+        ESP_LOGI(TAG, "desync t=%lld sound.play: segment %u queued (%u frames%s)", (long long)(esp_timer_get_time()/1000), (unsigned)queued_seq,
                  (unsigned)frames, allow_next ? ", next slot" : "");
         muse_state_nudge();
     }

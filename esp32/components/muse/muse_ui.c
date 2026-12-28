@@ -58,6 +58,9 @@
 #include "muse_subs.h"
 #endif
 #include "muse_icons.h"
+#if CONFIG_MUSE_REALTIME_VOICE
+#include "muse_call_icons_phosphor.h"
+#endif
 #include "muse_input.h"
 #include "muse_chat.h"
 #include "muse_console.h"
@@ -1421,13 +1424,16 @@ static void show_call_button(void)
         return;
     }
     s_call_btn_shown = in_call;
-    muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(in_call ? 0xe0393b : 0x2fbf71), 0);
+    muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(0x1d1733), 0);
+    lv_obj_set_style_border_width(s_mic_icon, 2, 0);
+    lv_obj_set_style_border_color(s_mic_icon, lv_color_hex(0x3a3052), 0);
     if (s_call_btn_icon) {
-        /* Both glyphs sit 90 degrees clockwise from LVGL's phone.
-         * In a call, a further 135 degrees turns it down to hang up
-         * on the red disc. LVGL rotations are in tenths of a degree. */
-        lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
-        lv_obj_set_style_transform_rotation(s_call_btn_icon, in_call ? 2250 : 900, 0);
+#if CONFIG_MUSE_REALTIME_VOICE
+        lv_image_set_src(s_call_btn_icon, in_call ? &muse_phosphor_phone_disconnect_fill_32 : &muse_phosphor_phone_fill_32);
+        lv_obj_set_style_image_recolor(s_call_btn_icon, lv_color_hex(in_call ? 0xff6e6e : 0x5865f2), 0);
+        lv_obj_set_style_image_recolor_opa(s_call_btn_icon, LV_OPA_COVER, 0);
+#endif
+        lv_obj_center(s_call_btn_icon);
     }
 }
 
@@ -1502,7 +1508,7 @@ static void build_button_icons(lv_obj_t *face)
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
     if (call_button()) {
         /* A big disc, easy to press: 56 px with 10 px more of touch
-         * around it, green to start a call and red to end one. */
+         * around it, dark themed disc, Discord-blue Phosphor phone to start and soft-red disconnect to end. */
         int d = 56;   /* big, easy to press, on every panel that shows it */
         s_mic_icon = lv_obj_create(face);
         lv_obj_remove_style_all(s_mic_icon);
@@ -1513,10 +1519,13 @@ static void build_button_icons(lv_obj_t *face)
         lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(s_mic_icon, 10);
         lv_obj_align(s_mic_icon, t->align, t->x, t->y);
-        s_call_btn_icon = make_label(s_mic_icon, &lv_font_montserrat_28, 0xffffff);
-        lv_obj_set_style_transform_pivot_x(s_call_btn_icon, lv_pct(50), 0);
-        lv_obj_set_style_transform_pivot_y(s_call_btn_icon, lv_pct(50), 0);
+#if CONFIG_MUSE_REALTIME_VOICE
+        s_call_btn_icon = lv_image_create(s_mic_icon);
+        lv_image_set_src(s_call_btn_icon, &muse_phosphor_phone_fill_32);
+#else
+        s_call_btn_icon = make_label(s_mic_icon, &lv_font_montserrat_28, 0x5865f2);
         lv_label_set_text(s_call_btn_icon, LV_SYMBOL_CALL);
+#endif
         lv_obj_center(s_call_btn_icon);
         lv_obj_remove_flag(s_call_btn_icon, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_mic_icon, on_call_button, LV_EVENT_ALL, NULL);
@@ -4595,7 +4604,7 @@ static void update_chrome(float now)
     /* Unpaired, a press only says "SET UP MUSE FIRST", so the mic goes too.
      * While a reply's layout is up it decides; that's only ever paired. A
      * microphone without a speaker (mic_init) still talks. */
-    show_call_button();   /* green to start, red while a call runs */
+    show_call_button();   /* Phosphor phone, then disconnect while a call runs */
     bool mic = talks && (muse_board->audio_init || muse_board->mic_init);
     if (s_mic_icon && !muse_board->rim_controls && s_answer < 0 && mic == lv_obj_has_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_set_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN, !mic);

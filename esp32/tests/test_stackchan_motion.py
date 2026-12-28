@@ -3001,6 +3001,16 @@ static void led_overlay(void) {
     loops(3);
     assert(last_led_at(0) == red);            /* LED 0 only */
     assert(last_led_at(1) == yellow && last_led_at(6) == yellow && last_led_at(11) == yellow);
+    /* Independent LEDs coexist; clearing one leaves the others. */
+    assert(stackchan_lights_led(1, 0, 0, 255, 600000, &why) == ESP_OK);
+    assert(stackchan_lights_led(2, 0, 255, 0, 600000, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == red && last_led_at(1) == led565(0,0,168) && last_led_at(2) == led565(0,168,0));
+    assert(stackchan_lights_led(1, 0, 0, 0, 0, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == red && last_led_at(1) == yellow && last_led_at(2) == led565(0,168,0));
+    assert(stackchan_lights_led(2, 0, 0, 0, 0, &why) == ESP_OK);
+    loops(3);
     /* Clear: yellow everywhere again. */
     assert(stackchan_lights_led(0, 0, 0, 0, 0, &why) == ESP_OK);
     loops(3);

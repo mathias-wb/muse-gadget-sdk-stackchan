@@ -3251,7 +3251,7 @@ static void store_unowned_text(const char *id, const char *text, bool shortened)
         muse_review_store_reply(s_unowned_turn, id, text, shortened);
         if (!s_unowned_logged) {
             s_unowned_logged = true;
-            ESP_LOGI(TAG, "latest reply kept from unowned chat reply %s (%u chars)", id,
+            ESP_LOGI(TAG, "desync t=%lld latest reply kept from unowned chat reply %s (%u chars)", (long long)(now_us()/1000), id,
                      (unsigned)strlen(text));
         }
     }
@@ -3264,7 +3264,7 @@ static void flush_held_unowned_reply(void)
     if (muse_voice_call_active()) return;
 #endif
     if (!s_held_id[0] || !s_held_text) return;
-    ESP_LOGI(TAG, "latest reply held during call stored after hang-up %s (%u chars, %d updates%s)",
+    ESP_LOGI(TAG, "desync t=%lld latest reply held during call stored after hang-up %s (%u chars, %d updates%s)", (long long)(now_us()/1000),
              s_held_id, (unsigned)strlen(s_held_text), s_held_updates,
              s_held_shortened ? ", shortened" : "");
     store_unowned_text(s_held_id, s_held_text, s_held_shortened);

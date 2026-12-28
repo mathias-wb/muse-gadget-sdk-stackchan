@@ -231,11 +231,10 @@ static sc_light_t s_muse_light;
  * it. Under s_muse_lock; dirty asks the motion loop to redraw the base
  * frame when nothing else is writing. */
 static struct {
-    bool on;
     bool dirty;
-    uint8_t led, r, g, b;
-    int64_t until_us;   /* 0: until cleared */
+    struct { bool on; uint8_t r, g, b; int64_t until_us; } led[PY32_LED_COUNT];
 } s_led_overlay;
+static bool led_overlay_any_locked(void) { for (int i=0;i<PY32_LED_COUNT;i++) if (s_led_overlay.led[i].on) return true; return false; }
 /* The registered animation running (Developer > Animations, greet
  * at boot, or any caller by ID): its LED timeline and head steps.
  * Under s_muse_lock; s_animation_ended tells the motion task to restore
@@ -1093,9 +1092,9 @@ static void top_tap_single(void)
     if (was_on) {
         sc_light_cancel(&s_muse_light);
     }
-    bool overlay_was_on = s_led_overlay.on;
+    bool overlay_was_on = led_overlay_any_locked();
     if (overlay_was_on) {
-        s_led_overlay.on = false;   /* a tap acknowledges the job light too */
+        for (int i=0;i<PY32_LED_COUNT;i++) s_led_overlay.led[i].on=false; /* tap acknowledges all per-LED notifications */
         s_led_overlay.dirty = true;
     }
     /* A tap stops the animation itself, head move included, not only
@@ -1217,25 +1216,20 @@ static esp_err_t stackchan_set_leds_frame(const uint8_t rgb[PY32_LED_COUNT][3])
      * powering-off head. Quiet hours dim it to the same cap. */
     uint8_t frame[PY32_LED_COUNT][3];
     memcpy(frame, rgb, sizeof(frame));
+    typeof(s_led_overlay.led) overlays;
     taskENTER_CRITICAL(&s_muse_lock);
-    bool overlay = s_led_overlay.on && !s_muse_low &&
+    bool overlay = led_overlay_any_locked() && !s_muse_low &&
                    !(s_muse_head.running && s_muse_head.cur.kind == SC_MOVE_CELEBRATE) &&
                    atomic_load(&s_motion_req) == 0;
-    uint8_t o_led = s_led_overlay.led, o_r = s_led_overlay.r;
-    uint8_t o_g = s_led_overlay.g, o_b = s_led_overlay.b;
+    memcpy(overlays, s_led_overlay.led, sizeof(overlays));
     taskEXIT_CRITICAL(&s_muse_lock);
     if (overlay && !muse_state_asleep() && muse_state_mode(NULL) != MUSE_MODE_OFF) {
-        if (muse_settings_quiet_hours_active()) {
-            int max = o_r > o_g ? (o_r > o_b ? o_r : o_b) : (o_g > o_b ? o_g : o_b);
-            if (max > QUIET_LED_MAX) {
-                o_r = (uint8_t)((o_r * QUIET_LED_MAX + max / 2) / max);
-                o_g = (uint8_t)((o_g * QUIET_LED_MAX + max / 2) / max);
-                o_b = (uint8_t)((o_b * QUIET_LED_MAX + max / 2) / max);
-            }
+        bool quiet = muse_settings_quiet_hours_active();
+        for (int i=0;i<PY32_LED_COUNT;i++) if (overlays[i].on) {
+            int r=overlays[i].r,g=overlays[i].g,b=overlays[i].b;
+            if (quiet) { int max=r>g?(r>b?r:b):(g>b?g:b); if(max>QUIET_LED_MAX){r=r*QUIET_LED_MAX/max;g=g*QUIET_LED_MAX/max;b=b*QUIET_LED_MAX/max;} }
+            frame[i][0]=(uint8_t)r; frame[i][1]=(uint8_t)g; frame[i][2]=(uint8_t)b;
         }
-        frame[o_led][0] = o_r;
-        frame[o_led][1] = o_g;
-        frame[o_led][2] = o_b;
     }
     uint8_t ram[PY32_LED_COUNT * 2];
     for (int i = 0; i < PY32_LED_COUNT; i++) {
@@ -1341,7 +1335,7 @@ static void muse_cancel(void)
 {
     taskENTER_CRITICAL(&s_muse_lock);
     bool on = muse_cancel_locked(true);
-    s_led_overlay.on = false;   /* a power-off ends the job light too */
+    for (int i=0;i<PY32_LED_COUNT;i++) s_led_overlay.led[i].on=false;
     s_led_overlay.dirty = true;
     taskEXIT_CRITICAL(&s_muse_lock);
     s_muse_pose_tries = 0;   /* the next move asks the servos from its first try */
@@ -1825,13 +1819,12 @@ esp_err_t stackchan_lights_led(int led, int r, int g, int b, int hold_ms, const 
     muse_mode_t mode = muse_state_mode(NULL);
     bool low = s_muse_low, off = atomic_load(&s_motion_req) != 0 || mode == MUSE_MODE_OFF;
     if (!low && !off) {
-        s_led_overlay.on = hold_ms != 0;
         s_led_overlay.dirty = true;
-        s_led_overlay.led = (uint8_t)led;
-        s_led_overlay.r = (uint8_t)r;
-        s_led_overlay.g = (uint8_t)g;
-        s_led_overlay.b = (uint8_t)b;
-        s_led_overlay.until_us = hold_ms > 0 ? esp_timer_get_time() + (int64_t)hold_ms * 1000 : 0;
+        s_led_overlay.led[led].on = hold_ms != 0;
+        s_led_overlay.led[led].r = (uint8_t)r;
+        s_led_overlay.led[led].g = (uint8_t)g;
+        s_led_overlay.led[led].b = (uint8_t)b;
+        s_led_overlay.led[led].until_us = hold_ms > 0 ? esp_timer_get_time() + (int64_t)hold_ms * 1000 : 0;
     }
     taskEXIT_CRITICAL(&s_muse_lock);
     if (low || off) {
@@ -2312,7 +2305,7 @@ static void stackchan_motion_task(void *arg)
         taskENTER_CRITICAL(&s_muse_lock);
         s_muse_low = low_battery;
         bool low_ended = low_battery && muse_cancel_locked(true);
-        if (low_battery != low_battery_was && s_led_overlay.on) {
+        if (low_battery != low_battery_was && led_overlay_any_locked()) {
             s_led_overlay.dirty = true;   /* suppressed on low, restored after */
         }
         taskEXIT_CRITICAL(&s_muse_lock);
@@ -2344,7 +2337,7 @@ static void stackchan_motion_task(void *arg)
             /* The overlay dims or brightens with quiet hours even when
              * no explicit colour is lit underneath it. */
             taskENTER_CRITICAL(&s_muse_lock);
-            if (s_led_overlay.on) s_led_overlay.dirty = true;
+            if (led_overlay_any_locked()) s_led_overlay.dirty = true;
             taskEXIT_CRITICAL(&s_muse_lock);
         }
         quiet_hours_was = quiet_hours;
@@ -2628,7 +2621,7 @@ static void stackchan_motion_task(void *arg)
         if (woke) {
             listening_was = false;   /* its pulse restarts visibly below */
             taskENTER_CRITICAL(&s_muse_lock);
-            if (s_led_overlay.on) s_led_overlay.dirty = true;   /* suppressed while dark, back on wake */
+            if (led_overlay_any_locked()) s_led_overlay.dirty = true;   /* suppressed while dark, back on wake */
             taskEXIT_CRITICAL(&s_muse_lock);
         }
         bool torque_was_on = torque_active;   /* a Muse move this loop starts from where the servos say, if not */
@@ -2898,10 +2891,7 @@ static void stackchan_motion_task(void *arg)
          * once when it changes under a legacy or explicit owner. An
          * animation owner applies it on its next frame by itself. */
         taskENTER_CRITICAL(&s_muse_lock);
-        if (s_led_overlay.on && s_led_overlay.until_us && now >= s_led_overlay.until_us) {
-            s_led_overlay.on = false;
-            s_led_overlay.dirty = true;
-        }
+        for (int i=0;i<PY32_LED_COUNT;i++) if (s_led_overlay.led[i].on && s_led_overlay.led[i].until_us && now >= s_led_overlay.led[i].until_us) { s_led_overlay.led[i].on=false; s_led_overlay.dirty=true; }
         bool overlay_dirty = s_led_overlay.dirty;
         if (overlay_dirty && (owner == SC_PRESENTATION_LEGACY ||
                               owner == SC_PRESENTATION_EXPLICIT ||
@@ -4003,6 +3993,25 @@ static void motion_resume(void)
     }
 }
 
+static void power_off_animation(void)
+{
+    if (muse_settings_quiet_hours_active()) return;   /* quiet: no servo/LED greet */
+    const char *why = NULL;
+    if (stackchan_animation_run_id("greet", &why) != ESP_OK) {
+        ESP_LOGI(TAG, "power-down greet skipped: %s", why ? why : "not now");
+        return;
+    }
+    ESP_LOGI(TAG, "power-down greet: green, centre and nod");
+    int64_t deadline = esp_timer_get_time() + 1400000;   /* bounded: shutdown proceeds regardless */
+    while (esp_timer_get_time() < deadline) {
+        taskENTER_CRITICAL(&s_muse_lock);
+        bool on = s_animation.on;
+        taskEXIT_CRITICAL(&s_muse_lock);
+        if (!on) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
 static esp_err_t power_off(void)
 {
     ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
@@ -4112,6 +4121,7 @@ static const muse_board_t s_board = {
     .charged = MUSE_CHARGED_DONE,   /* the AXP2101's charge-done state */
     .screen_on_external_power = true,
     .power_off = power_off,
+    .power_off_animation = power_off_animation,
     .power_off_low_battery = power_off_low_battery,
     .battery_shutdown_below_pct = BATTERY_OFF_BELOW_PCT,
     .keys_stale = keys_stale,

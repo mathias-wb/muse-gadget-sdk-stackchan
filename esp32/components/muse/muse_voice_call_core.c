@@ -1086,8 +1086,11 @@ static uint32_t progress(muse_vc_call_t *c, int64_t now_us)
     if (c->end_call_pending) {
         acts |= MUSE_VC_ACT_END_CALL;
     }
-    /* As the reference client does: the end-call first, then the half-close. */
-    if (c->media_open && !c->half_closed && !c->end_call_pending && !c->end_call_open) {
+    /* End-call first. If it stays unanswered for 1 s, half-close media
+     * alongside it: a busy server may wait for media EOF before answering
+     * end-call, and waiting the full end-call timeout deadlocks cleanup. */
+    bool end_waited = c->end_call_open && now_us - c->end_call_at_us > 1000000;
+    if (c->media_open && !c->half_closed && (!c->end_call_pending && (!c->end_call_open || end_waited))) {
         c->half_closed = true;
         c->half_closed_at_us = now_us;
         acts |= MUSE_VC_ACT_HALF_CLOSE;

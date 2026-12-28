@@ -301,6 +301,10 @@ typedef struct {
     /* Turns the board off; returns only on failure. NULL: it can't from
      * software (a physical switch does), and Settings has no Power off. */
     esp_err_t (*power_off)(void);
+    /* Optional bounded goodbye animation, called before mode OFF on a
+     * person-requested power-off. Must return promptly and never prevent
+     * shutdown; NULL: none. */
+    void (*power_off_animation)(void);
     /* power_off works only on battery (USB power holds the board on, as
      * the ESP-Mosaico's PWR_SW latch): offered to a client only then. */
     bool power_off_battery_only;

@@ -155,6 +155,10 @@ typedef struct {
     uint32_t capture_chunks;
     uint32_t silence_chunks;
     uint32_t candidate_pause_chunks;
+    uint32_t armed_quiet_chunks;
+    uint32_t armed_speech_chunks;
+    uint32_t armed_speech_total_chunks;
+    bool armed_gap_seen;
     muse_wakeword_stats_t stats;
 } muse_wakeword_core_t;
 
