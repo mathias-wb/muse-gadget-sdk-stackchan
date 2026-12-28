@@ -132,6 +132,7 @@ static inline bool muse_wakeword_quiet_hour(int hour, int start, int end)
 typedef struct {
     ww_event_t event;
     bool voiced;      /* confirmed speech judgement of this chunk */
+    bool voiced_raw;  /* this chunk itself is over threshold, no hangover */
     bool speech_candidate; /* unconfirmed speech-like run: timers may pause briefly */
     bool ptt_down;    /* a real talk-button press arrived this chunk */
     bool ptt_up;      /* a real talk-button release arrived this chunk */

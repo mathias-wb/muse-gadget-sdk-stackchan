@@ -90,9 +90,9 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 ### 4. Dual-Mode Input
 - Touch-to-talk: hold the on-screen mic (without live calls).
 - Physical push-to-talk: hold the lateral `PWR` button on the CoreS3.
-- Conversation mode, in a calls build (below): a big green call button
+- Conversation mode, in a calls build (below): a bare Phosphor handset
   at the top right of the main screen replaces the mic icon, and a tap on
-  it starts a live call; it turns red in a call, and a tap ends it. A
+  it starts a live call; it turns soft red in a call, and a tap ends it. A
   short tap on the `PWR` button also starts a call and the next press
   hangs up, a double tap on the top panel toggles a call, and holding
   `PWR` still sends a voice note.
@@ -219,9 +219,9 @@ MUSE_WAKEWORD=1 MUSE_CALLS=1 ./tools/muse/board.sh build stackchan
 Stack-Chan's calls overlay
 (`devices/sdkconfig.muse-m5stack-stackchan-calls`) loads after the
 shared realtime overlay and turns wake-started calls back off. The
-main screen's top-right corner holds a big green call button in place of the mic icon (56 px,
-with 10 px more touch around it): a tap starts a hands-free live call
-over the Wi-Fi voice session, the button turns red while the call runs,
+main screen's top-right corner holds a bare Phosphor handset in place of the mic icon (32 px
+at native size inside an invisible 56 px touch target, with 10 px more touch around it):
+a tap starts a hands-free live call over the Wi-Fi voice session, the handset turns soft red while the call runs,
 and a tap ends it. A short tap, under the 250 ms hold threshold, on the
 lateral `PWR` talk button also starts a call and the next press hangs
 up, and a double tap on the top touch panel toggles a call either way.
@@ -242,12 +242,12 @@ previous state's duration, the general mode and the call view, and a
 rate-limited timing summary separates LVGL lock wait and hold, frame
 render, flush submit and flush wait, motion period and work, top-touch,
 LED and power polling. Hang-up ignores late call media (a server stop
-goodbye still plays), waits up to 15 s for the end-call answer, and
+goodbye still plays), half-closes media after 250 ms unanswered and waits up to 6 s for the end-call answer before keeping it for cleanup, and
 Latest Reply holds the newest unowned chat row during the call instead
 of churning on every streaming partial, storing it once after hang-up.
 Streamed spoken replies queue a 1 s first segment, a 1 s second segment
 and 2 s later segments, and flush a decoded partial segment early when
-less than 0.75 s is buffered ahead of the speaker. It ends on the next
+less than 1.5 s is buffered ahead and at least 0.5 s is decoded of the speaker. It ends on the next
 press, when Muse ends it, after 45 s with nothing said or played, or
 at the 15-minute length limit. Captions show the call state and the
 words heard and spoken; there is no greeting by default. The Muse VM

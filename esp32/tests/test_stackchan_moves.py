@@ -339,8 +339,8 @@ static const sc_animation_descriptor_t *animation(const char *id) {
 }
 static void animations(void) {
     uint8_t rgb[3];
-    assert(sc_animation_registry_count() == 10);
-    assert(sc_animation_registry_visible_count() == 10);
+    assert(sc_animation_registry_count() == 12);
+    assert(sc_animation_registry_visible_count() == 12);
     assert(!sc_animation_registry_find("nope"));
     assert(!sc_animation_registry_at(-1));
     assert(!sc_animation_registry_at(sc_animation_registry_count()));
@@ -372,6 +372,14 @@ static void animations(void) {
     assert(animation("listening")->duration_ms == 2400);
     assert(animation("thinking")->duration_ms == 4500);
     assert(animation("speaking")->duration_ms == 3000);
+    assert(animation("sleep")->duration_ms == 3600);
+    assert(!animation("sleep")->return_to_default);
+    assert(animation("surprised")->duration_ms == 2001);
+    assert(animation("surprised")->return_to_default);
+    assert(sc_animation_descriptor_rgb(animation("sleep"), 200, rgb));
+    assert(rgb[0] == 255 && rgb[1] == 122 && rgb[2] == 26);
+    assert(sc_animation_descriptor_rgb(animation("sleep"), 3599, rgb));
+    assert(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0);
     assert(animation("speaking")->entry_ms == 1200);   /* gentle entry */
     assert(animation("speaking")->pose_hold_ms == 2200);
     assert(sc_animation_descriptor_rgb(animation("greet"), 600, rgb));

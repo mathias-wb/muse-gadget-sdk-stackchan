@@ -2900,6 +2900,7 @@ static void run_call(bool ptt, size_t waking_chunks)
                          (double)coup_db, (double)over_db, (double)MUSE_VC_TALK_OVER_DB);
             }
         }
+        bool mic_eligible = mic;
         if (mic) mic = muse_voice_call_audio(s_chunk, MUSE_AUDIO_CHUNK);
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
         /* AEC sends its cleaned frames below, so `mic` is false in this mode.
@@ -2907,17 +2908,20 @@ static void run_call(bool ptt, size_t waking_chunks)
          * silence, so none of it is sent in a later frame. */
         bool aec_mic = aec && captured && c.live && !c.hung_up && !c.server_hold &&
                        c.input_epoch == muse_input_call_epoch();
-        {
-            bool ring = mic || aec_mic;
-            if (ring != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", ring?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
-            prev_mic_ring = ring;
-            muse_mic_ring_set(ring);
-        }
+        bool capture_now = mic_eligible || aec_mic;
 #else
-        if (mic != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", mic?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
-        prev_mic_ring = mic;
-        muse_mic_ring_set(mic);   /* capture-only: steady whole-call would imply capture while half-duplex mic is paused */
+        bool capture_now = mic_eligible;
 #endif
+        /* Eligibility, not enqueue success: the ring flapped about
+         * 315 ms on and 105 ms off when it followed accepted chunks,
+         * because a saturated uplink backlog rejects chunks while the
+         * mic stays open. Any loss of eligibility (PTT release, gate
+         * closure, hold, hang-up, epoch or capture-window end) turns
+         * it off at once, so it never claims capture while paused. */
+        bool ring = capture_now;
+        if (ring != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", ring?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
+        prev_mic_ring = ring;
+        muse_mic_ring_set(ring);
         if (ptt && mic) {
             c.awaiting = true;
             if (c.release_until) {

@@ -1424,9 +1424,8 @@ static void show_call_button(void)
         return;
     }
     s_call_btn_shown = in_call;
-    muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(0x1d1733), 0);
-    lv_obj_set_style_border_width(s_mic_icon, 2, 0);
-    lv_obj_set_style_border_color(s_mic_icon, lv_color_hex(0x3a3052), 0);
+    lv_obj_set_style_bg_opa(s_mic_icon, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_mic_icon, 0, 0);
     if (s_call_btn_icon) {
 #if CONFIG_MUSE_REALTIME_VOICE
         lv_image_set_src(s_call_btn_icon, in_call ? &muse_phosphor_phone_disconnect_fill_32 : &muse_phosphor_phone_fill_32);
@@ -1507,14 +1506,16 @@ static void build_button_icons(lv_obj_t *face)
     if (muse_board->rim_controls) return;   /* dedicated rim hints below */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
     if (call_button()) {
-        /* A big disc, easy to press: 56 px with 10 px more of touch
-         * around it, dark themed disc, Discord-blue Phosphor phone to start and soft-red disconnect to end. */
+        /* A bare Phosphor handset, no disc or circle behind it: the
+         * invisible 56 px touch target has 10 px more around it, and
+         * the 32 px A8 mask is shown at native size so it stays crisp. */
         int d = 56;   /* big, easy to press, on every panel that shows it */
         s_mic_icon = lv_obj_create(face);
         lv_obj_remove_style_all(s_mic_icon);
         lv_obj_set_size(s_mic_icon, d, d);
-        lv_obj_set_style_radius(s_mic_icon, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(s_mic_icon, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_mic_icon, 0, 0);
+        lv_obj_set_style_bg_opa(s_mic_icon, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(s_mic_icon, 0, 0);
         lv_obj_remove_flag(s_mic_icon, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(s_mic_icon, 10);

@@ -46,6 +46,8 @@ static bool s_audio_started;        /* actual native/clip playback has begun for
 static uint32_t s_audio_session;    /* sound session bound to this segment, 0 = none yet */
 static bool s_reveal_complete, s_was_speaking, s_reveal_timing;
 static bool s_follow_bottom = true;
+static bool s_reader_scrolled_away;   /* manual scroll latch for this reply */
+static bool s_programmatic_scroll;    /* internal scroll: never reader choice */
 static float s_last_progress;   /* last audio progress seen for this segment */
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static uint32_t s_withdrawn;   /* muse_review_snapshot_t.withdrawn when the copy shown was taken */
@@ -80,10 +82,16 @@ static void prepare_display(char *text, bool shortened)
 }
 
 /* Keep the main screen's caption font and let LVGL measure the full label. */
+static void scroll_internal(int32_t y)
+{
+    s_programmatic_scroll = true;
+    lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
+    s_programmatic_scroll = false;
+}
 static void layout_reply(void)
 {
     lv_obj_update_layout(s_scroll);
-    lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
+    scroll_internal(0);
 }
 
 
@@ -107,7 +115,10 @@ static void show_reveal(bool follow_bottom)
     lv_label_set_text_static(s_label, s_reveal);
     lv_obj_update_layout(s_label);
     lv_obj_update_layout(s_scroll);
-    if (follow_bottom) lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    if (follow_bottom && !s_reader_scrolled_away) {
+        scroll_internal(LV_COORD_MAX);
+        lv_obj_update_layout(s_scroll);
+    }
 }
 
 /* Reveal only with actual audio. Native replies use muse_state_progress()
@@ -180,7 +191,7 @@ static void update_reveal(void)
     s_reveal_len = target;
     if (target >= s_full_len && !s_shown_streaming) s_reveal_complete = true;
     show_reveal(follow);
-    if (!follow) lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
+    if (!follow) scroll_internal(y);
 }
 
 static void load_reply_at(int scroll_y, bool follow_bottom)
@@ -232,6 +243,7 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
             (revision_changed && (!audio_live ? (!snapshot.streaming || !s_audio_started || s_reveal_complete)
                                               : s_reveal_complete));
         if (new_segment) {
+            if (!append) { s_reader_scrolled_away = false; s_follow_bottom = true; follow_bottom = true; }
             s_reveal_base = append ? old_full_len : 0;
             s_reveal_len = append && s_reveal_len > s_reveal_base ? s_reveal_len : s_reveal_base;
             s_reveal_started = 0; s_reveal_timing = false;
@@ -254,13 +266,14 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
     lv_obj_update_layout(s_label);
     lv_obj_update_layout(s_scroll);
     if (snapshot.available && !(same_turn || (was_available && old_prefix && old_full_len && old_full_len <= s_full_len && !memcmp(old_prefix, s_display, old_full_len)))) {
-        scroll_y = 0; follow_bottom = false; s_follow_bottom = false;
+        scroll_y = 0;
+        if (!s_reader_scrolled_away) { follow_bottom = true; s_follow_bottom = true; }
     }
     ESP_LOGI("latest_reply", "desync t=%u load revision=%u turn=%u bytes=%u scroll_y=%d follow=%d", (unsigned)lv_tick_get(), (unsigned)s_revision, (unsigned)s_shown_turn, (unsigned)s_full_len, scroll_y, (int)follow_bottom);
-    if (follow_bottom) {
-        lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    if (follow_bottom && !s_reader_scrolled_away) {
+        scroll_internal(LV_COORD_MAX);
     } else {
-        lv_obj_scroll_to_y(s_scroll, scroll_y, LV_ANIM_OFF);
+        scroll_internal(scroll_y);
     }
 }
 
@@ -277,13 +290,15 @@ static void load_streaming(void)
 static void scroll_event_cb(lv_event_t *event)
 {
     (void)event;
-    if (!lv_indev_get_act()) return;   /* programmatic scroll: not reader choice */
+    if (s_programmatic_scroll || !lv_indev_get_act()) return;
     s_follow_bottom = lv_obj_get_scroll_bottom(s_scroll) <= 24;
+    s_reader_scrolled_away = !s_follow_bottom;
 }
 
 static void scroll_reply(void *object, int32_t value)
 {
-    lv_obj_scroll_to_y(object, value, LV_ANIM_OFF);
+    (void)object;
+    scroll_internal(value);
 }
 
 static void finish_transition(lv_anim_t *animation)
@@ -295,7 +310,7 @@ static void finish_transition(lv_anim_t *animation)
     s_previous_display = NULL;
     s_transition = false;
     lv_obj_update_layout(s_scroll);
-    lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
+    scroll_internal(0);
 }
 
 static void new_reply_cb(lv_event_t *event)
@@ -322,6 +337,8 @@ static void new_reply_cb(lv_event_t *event)
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
     s_shown_available = true;
+    s_reader_scrolled_away = false;
+    s_follow_bottom = true;
     /* Put the new answer before the old one. Offset the viewport by the same
      * amount, so tapping doesn't jump the text under the reader's finger.
      * Scrolling to zero then brings the new answer into view naturally. */
@@ -338,7 +355,7 @@ static void new_reply_cb(lv_event_t *event)
     int shift = lv_obj_get_height(s_label) + 24;
     lv_obj_set_y(s_previous_label, shift);
     lv_obj_update_layout(s_scroll);
-    lv_obj_scroll_to_y(s_scroll, old_y + shift, LV_ANIM_OFF);
+    scroll_internal(old_y + shift);
     lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
     s_transition = true;
     lv_anim_t animation;
@@ -477,6 +494,7 @@ void muse_latest_reply_tick(void)
 void muse_latest_reply_show_newest(void)
 {
     if (!s_tile) return;
+    s_visible = true;   /* auto-navigation is authoritative even if tile event lags */
     muse_review_snapshot_t snapshot;
     muse_review_snapshot(NULL, 0, &snapshot);
     if (!snapshot.available) return;

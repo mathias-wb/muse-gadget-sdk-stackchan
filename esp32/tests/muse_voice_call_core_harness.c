@@ -746,8 +746,8 @@ static void unit_lifecycle(void)
     acts = muse_vc_call_hang_up(&c, MUSE_VC_END_LOCAL, now);
     assert(acts == MUSE_VC_ACT_END_CALL);
     muse_vc_call_end_call_sent(&c, now);
-    assert(muse_vc_call_poll(&c, now + 1000000) == 0);
-    acts = muse_vc_call_poll(&c, now + 1000001);
+    assert(muse_vc_call_poll(&c, now + 250000) == 0);
+    acts = muse_vc_call_poll(&c, now + 250001);
     assert(acts == MUSE_VC_ACT_HALF_CLOSE);
     acts = muse_vc_call_poll(&c, now + LIMITS.end_call_us + 1);
     assert(acts == (MUSE_VC_ACT_RESET_END_CALL | MUSE_VC_ACT_RESET_MEDIA | MUSE_VC_ACT_ENDED) && c.state == MUSE_VC_IDLE);

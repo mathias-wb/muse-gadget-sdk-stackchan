@@ -622,6 +622,7 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
     unsigned confirm_chunks = muse_wakeword_core_state(&s_core) == MUSE_WW_ARMED
                                   ? MUSE_WAKEWORD_VOICED_START_CHUNKS
                                   : MUSE_WAKEWORD_VOICED_CONFIRM_CHUNKS;
+    in.voiced_raw = rms >= MUSE_WAKEWORD_ENERGY_RMS_DEFAULT && peak <= rms * 12;
     in.voiced = muse_wakeword_voiced_filter_tick(&s_voiced_filter, rms, peak,
                                                  MUSE_WAKEWORD_ENERGY_RMS_DEFAULT,
                                                  confirm_chunks);
@@ -641,7 +642,7 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
             } else {
                 s_diag.capture_chunks++;
             }
-            bool raw_voiced = rms >= MUSE_WAKEWORD_ENERGY_RMS_DEFAULT && peak <= rms * 12;
+            bool raw_voiced = in.voiced_raw;
             if (raw_voiced) {
                 s_diag.raw_voiced_chunks++;
                 if (s_diag.first_raw_chunk < 0) {
@@ -695,6 +696,7 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
          * afresh, and a wake with no command cancels unsent. */
         muse_wakeword_voiced_filter_reset(&s_voiced_filter);
         in.voiced = false;
+        in.voiced_raw = false;
         in.speech_candidate = false;
     }
     return in;

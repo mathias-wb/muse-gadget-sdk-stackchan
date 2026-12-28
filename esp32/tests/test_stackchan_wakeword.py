@@ -258,34 +258,54 @@ int main(void) {
         }
         assert(act == MUSE_WW_ACTION_CANCELLED);
     }
+    /* Integrated filter plus core: a raw phrase tail's hangover must
+     * not open capture. It cancels at the full 5 s deadline unsent. */
+    {
+        muse_wakeword_config_t cfg = {.start_timeout_chunks=250,.end_silence_chunks=100,.max_capture_chunks=1500,.energy_endpointing=true};
+        const int tails[] = {3, 13, 23};
+        for (unsigned t = 0; t < sizeof(tails)/sizeof(tails[0]); t++) {
+            muse_wakeword_core_t core; muse_wakeword_core_init(&core,&cfg);
+            muse_wakeword_voiced_filter_t filter = {0};
+            muse_wakeword_input_t wake={.enabled=true,.event=WW_EVENT_WAKE};
+            assert(muse_wakeword_core_tick(&core,&wake)==MUSE_WW_ACTION_NONE);
+            uint32_t act=MUSE_WW_ACTION_NONE;
+            for(int i=0;i<300 && act==MUSE_WW_ACTION_NONE;i++) {
+                bool raw=i<tails[t];
+                bool voiced=muse_wakeword_voiced_filter_tick(&filter, raw?1200:100, raw?3600:200, 512, MUSE_WAKEWORD_VOICED_START_CHUNKS);
+                muse_wakeword_input_t in={.enabled=true,.voiced=voiced,.voiced_raw=raw,.speech_candidate=!voiced && filter.run_chunks>=1};
+                act=muse_wakeword_core_tick(&core,&in);
+            }
+            assert(act==MUSE_WW_ACTION_CANCELLED);
+        }
+    }
     /* Long start wait: phrase tail alone must not open capture;
      * delayed speech after a quiet gap does, say-nothing cancels,
      * and sustained immediate speech opens without a gap. */
     {
         muse_wakeword_config_t cfg = {.start_timeout_chunks=250,.end_silence_chunks=100,.max_capture_chunks=1500,.energy_endpointing=true};
         muse_wakeword_core_t core; muse_wakeword_core_init(&core,&cfg);
-        muse_wakeword_input_t wake={.enabled=true,.event=WW_EVENT_WAKE}, quiet={.enabled=true}, speech={.enabled=true,.voiced=true};
+        muse_wakeword_input_t wake={.enabled=true,.event=WW_EVENT_WAKE}, quiet={.enabled=true}, speech={.enabled=true,.voiced=true,.voiced_raw=true};
         assert(muse_wakeword_core_tick(&core,&wake)==MUSE_WW_ACTION_NONE);
-        for(int i=0;i<7;i++) assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_NONE);
+        for(int i=0;i<23;i++) assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_NONE);
         for(int i=0;i<220;i++) assert(muse_wakeword_core_tick(&core,&quiet)==MUSE_WW_ACTION_NONE);
         assert(muse_wakeword_core_state(&core)==MUSE_WW_ARMED);
         assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_POST_PTT_DOWN);
         muse_wakeword_core_init(&core,&cfg);
         assert(muse_wakeword_core_tick(&core,&wake)==MUSE_WW_ACTION_NONE);
-        for(int i=0;i<7;i++) assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_NONE);
+        for(int i=0;i<23;i++) assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_NONE);
         uint32_t act=MUSE_WW_ACTION_NONE;
         for(int i=0;i<300 && act==MUSE_WW_ACTION_NONE;i++) act=muse_wakeword_core_tick(&core,&quiet);
         assert(act==MUSE_WW_ACTION_CANCELLED);
         muse_wakeword_core_init(&core,&cfg);
         assert(muse_wakeword_core_tick(&core,&wake)==MUSE_WW_ACTION_NONE);
         act=MUSE_WW_ACTION_NONE;
-        for(int i=0;i<40 && act==MUSE_WW_ACTION_NONE;i++) act=muse_wakeword_core_tick(&core,&speech);
+        for(int i=0;i<34 && act==MUSE_WW_ACTION_NONE;i++) act=muse_wakeword_core_tick(&core,&speech);
         assert(act==MUSE_WW_ACTION_POST_PTT_DOWN);
         /* Short immediate command ending before sustained threshold:
          * speech-then-gap opens from pre-roll. */
         muse_wakeword_core_init(&core,&cfg);
         assert(muse_wakeword_core_tick(&core,&wake)==MUSE_WW_ACTION_NONE);
-        for(int i=0;i<20;i++) assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_NONE);
+        for(int i=0;i<28;i++) assert(muse_wakeword_core_tick(&core,&speech)==MUSE_WW_ACTION_NONE);
         act=MUSE_WW_ACTION_NONE;
         for(int i=0;i<15 && act==MUSE_WW_ACTION_NONE;i++) act=muse_wakeword_core_tick(&core,&quiet);
         assert(act==MUSE_WW_ACTION_POST_PTT_DOWN);

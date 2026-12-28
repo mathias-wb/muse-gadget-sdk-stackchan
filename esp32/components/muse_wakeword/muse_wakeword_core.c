@@ -214,6 +214,7 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
             core->candidate_pause_chunks = 0;
             core->armed_quiet_chunks = 0;
             core->armed_speech_chunks = 0;
+            core->armed_speech_total_chunks = 0;
             core->armed_gap_seen = false;
             core->stats.wakes++;
         }
@@ -227,14 +228,18 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
         if (speech_now(core, in)) {
             core->armed_quiet_chunks = 0;
             core->armed_speech_chunks++;
-            core->armed_speech_total_chunks++;
-            /* With a long start wait, the tail of "Hey Muse" itself can
-             * confirm as speech. Opening then starts trailing silence
-             * and ends capture before a delayed command. Require either
-             * a quiet gap after the phrase, after which new speech is a
-             * command, or 700 ms sustained speech for an immediate
-             * continuous command (pre-roll preserves its start). */
-            if (!tail_guard || core->armed_gap_seen || core->armed_speech_chunks >= 35) {
+            /* Count only raw over-threshold chunks here. The voiced
+             * filter stays active through 14 hangover chunks, so
+             * counting its output made a 60 ms phrase tail look like
+             * 300 ms of speech and opened capture before a delayed
+             * command. Raw totals distinguish the tail from a command
+             * while still bridging syllable dips. */
+            if (in->voiced_raw) core->armed_speech_total_chunks++;
+            /* With a long start wait, require either a quiet gap after
+             * the phrase, after which new speech is a command, or
+             * 680 ms of raw speech for an immediate continuous command
+             * (pre-roll preserves its start). */
+            if (!tail_guard || core->armed_gap_seen || core->armed_speech_total_chunks >= 34) {
                 core->state = MUSE_WW_CAPTURING;
                 core->capture_chunks = 0;
                 core->silence_chunks = 0;
@@ -248,11 +253,12 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
             core->armed_speech_chunks = 0;
             if (++core->armed_quiet_chunks >= 10) {
                 /* A short immediate command ("Hey Muse, stop") may end
-                 * before the sustained threshold. Speech totalling at
-                 * least 300 ms before this gap is more than the phrase
-                 * tail: open now, seeded from pre-roll. A tail alone
-                 * stays armed for a delayed command or say-nothing. */
-                if (tail_guard && !core->armed_gap_seen && core->armed_speech_total_chunks >= 15) {
+                 * before the sustained threshold. Raw speech totalling
+                 * at least 520 ms before this gap is more than the
+                 * phrase tail: open now, seeded from pre-roll. A tail
+                 * alone stays armed for a delayed command or
+                 * say-nothing, and cancels at the full start deadline. */
+                if (tail_guard && !core->armed_gap_seen && core->armed_speech_total_chunks >= 26) {
                     core->state = MUSE_WW_CAPTURING;
                     core->capture_chunks = 0;
                     core->silence_chunks = 0;

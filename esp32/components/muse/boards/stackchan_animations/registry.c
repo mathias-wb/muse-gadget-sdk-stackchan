@@ -95,6 +95,26 @@ static bool greet_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
     return true;
 }
 
+static bool sleep_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
+{
+    /* Purrito orange at full strength briefly, then a slow smooth
+     * fade to black across the droop and hold. */
+    int level = elapsed_ms < 400 ? 100 : fade_out_percent(elapsed_ms - 400, duration_ms - 400, duration_ms - 400);
+    const uint8_t orange[3] = { SC_PURRITO_ORANGE_R, SC_PURRITO_ORANGE_G,
+                                SC_PURRITO_ORANGE_B };
+    scale_rgb(orange, level, rgb);
+    return true;
+}
+
+static bool surprised_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
+{
+    int level = envelope(elapsed_ms, duration_ms, 180);
+    rgb[0] = (uint8_t)sc_animation_scale(255, level);
+    rgb[1] = (uint8_t)sc_animation_scale(210, level);
+    rgb[2] = (uint8_t)sc_animation_scale(64, level);
+    return true;
+}
+
 static bool nod_led(int64_t elapsed_ms, int duration_ms, uint8_t rgb[3])
 {
     const uint8_t orange[3] = { SC_PURRITO_ORANGE_R, SC_PURRITO_ORANGE_G,
@@ -287,6 +307,21 @@ static const sc_animation_descriptor_t REGISTRY[] = {
         .duration_ms = 1200, .developer_visible = true,
         STEPS(LOOK(0, 0, 500, 0), GESTURE(SC_ANIMATION_STEP_NOD, 1)),
         .led_rgb = greet_led,
+    },
+    {
+        .id = "sleep", .name = "Sleep", .detail = "#FF7A1A to black",
+        .duration_ms = 3600, .developer_visible = true,
+        STEPS(LOOK(0, -15, 2000, 1600)),
+        .led_rgb = sleep_led,
+    },
+    {
+        .id = "surprised", .name = "Surprised jump", .detail = "Notification tap",
+        .duration_ms = 2001, .developer_visible = true, .return_to_default = true,
+        /* A gesture plays during the preceding look's hold, so the
+         * dummy same-pose look makes the 250 ms hold happen first. */
+        STEPS(LOOK(0, 25, 250, 250), LOOK(0, 25, 1, 0),
+              GESTURE(SC_ANIMATION_STEP_SHAKE, 1)),
+        .led_rgb = surprised_led,
     },
     {
         .id = "nod", .name = "Nod", .detail = "#FF7A1A",

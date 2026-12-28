@@ -1083,8 +1083,9 @@ static void si12t_init(i2c_master_bus_handle_t bus)
 
 /* A single top tap: clears Muse's explicit colour, the yellow
  * notification or the green build-ready light, and stops a named
- * animation or celebration. No head move of its own and no sound, so it
- * is safe in quiet hours too. */
+ * animation or celebration. Clearing a notification plays the
+ * surprised jump, except in quiet hours where the animation run is
+ * refused and only the light clears. */
 static void top_tap_single(void)
 {
     taskENTER_CRITICAL(&s_muse_lock);
@@ -1106,13 +1107,21 @@ static void top_tap_single(void)
                        SC_MOVE_CELEBRATE;
     }
     bool animation_was_on = s_animation.on || celebration;
-    if (animation_was_on) {
+    bool sleep_was_on = s_animation.on && s_animation.descriptor &&
+                        !strcmp(s_animation.descriptor->id, "sleep");
+    if (animation_was_on && !sleep_was_on) {
         (void)muse_cancel_locked(false);
     }
     taskEXIT_CRITICAL(&s_muse_lock);
     ESP_LOGI(TAG, "top touch tap: %s%s%s", was_on ? "notification colour cleared" : "no notification colour was on",
              overlay_was_on ? ", LED overlay cleared" : "",
-             animation_was_on ? ", animation stopped" : "");
+             animation_was_on && !sleep_was_on ? ", animation stopped" : "");
+    if ((was_on || overlay_was_on) && !animation_was_on) {
+        const char *why = NULL;
+        if (stackchan_animation_run_id("surprised", &why) != ESP_OK) {
+            ESP_LOGI(TAG, "surprised jump skipped: %s", why ? why : "not now");
+        }
+    }
 }
 
 /* One poll of the head touch panel, at the top of the motion loop so
@@ -3995,14 +4004,21 @@ static void motion_resume(void)
 
 static void power_off_animation(void)
 {
-    if (muse_settings_quiet_hours_active()) return;   /* quiet: no servo/LED greet */
+    if (muse_settings_quiet_hours_active()) return;   /* quiet: no servo/LED sleep */
+    /* Clear notification colours first so no overlay rides over the
+     * fade and nothing flashes back as sleep ends. */
+    taskENTER_CRITICAL(&s_muse_lock);
+    sc_light_cancel(&s_muse_light);
+    for (int i=0;i<PY32_LED_COUNT;i++) s_led_overlay.led[i].on=false;
+    s_led_overlay.dirty = true;
+    taskEXIT_CRITICAL(&s_muse_lock);
     const char *why = NULL;
-    if (stackchan_animation_run_id("greet", &why) != ESP_OK) {
-        ESP_LOGI(TAG, "power-down greet skipped: %s", why ? why : "not now");
+    if (stackchan_animation_run_id("sleep", &why) != ESP_OK) {
+        ESP_LOGI(TAG, "power-down sleep skipped: %s", why ? why : "not now");
         return;
     }
-    ESP_LOGI(TAG, "power-down greet: green, centre and nod");
-    int64_t deadline = esp_timer_get_time() + 1400000;   /* bounded: shutdown proceeds regardless */
+    ESP_LOGI(TAG, "power-down sleep: sleepy droop, Purrito orange fading to black");
+    int64_t deadline = esp_timer_get_time() + 3800000;   /* bounded: shutdown proceeds regardless */
     while (esp_timer_get_time() < deadline) {
         taskENTER_CRITICAL(&s_muse_lock);
         bool on = s_animation.on;

@@ -1086,10 +1086,10 @@ static uint32_t progress(muse_vc_call_t *c, int64_t now_us)
     if (c->end_call_pending) {
         acts |= MUSE_VC_ACT_END_CALL;
     }
-    /* End-call first. If it stays unanswered for 1 s, half-close media
+    /* End-call first. If it stays unanswered for 250 ms, half-close media
      * alongside it: a busy server may wait for media EOF before answering
      * end-call, and waiting the full end-call timeout deadlocks cleanup. */
-    bool end_waited = c->end_call_open && now_us - c->end_call_at_us > 1000000;
+    bool end_waited = c->end_call_open && now_us - c->end_call_at_us > 250000;
     if (c->media_open && !c->half_closed && (!c->end_call_pending && (!c->end_call_open || end_waited))) {
         c->half_closed = true;
         c->half_closed_at_us = now_us;

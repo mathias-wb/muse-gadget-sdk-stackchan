@@ -2852,7 +2852,9 @@ static void top_touch_clears(void) {
     g_top_touch = 0x00;
     loops(24);   /* past the 800 ms double-tap gap, plus the read backoff */
     /* That release completed a real tap (the contact was seen, then let
-     * go), so the colour is gone now. Light it again and tap cleanly. */
+     * go), so the notification colour is gone and the surprised jump
+     * plays instead. Let it finish, light it again and tap cleanly. */
+    loops(80);
     assert(last_led(0) == 0);
     assert(stackchan_lights(255, 180, 0, 60000, &why) == ESP_OK);
     loops(2);
@@ -2864,9 +2866,9 @@ static void top_touch_clears(void) {
     loops(2);
     assert(last_led(0) > 0);   /* held for the double-tap gap */
     loops(22);
-    assert(count(at, LED) >= 1 && last_led(at) == 0);
-    loops(5);
-    assert(last_led(at) == 0);   /* stays cleared */
+    assert(count(at, GOAL) >= 1);   /* surprised jump after the tap */
+    loops(80);
+    assert(last_led(0) == 0);   /* notification stays cleared after it */
     /* A double tap toggles a call instead, and the colour stays. */
     assert(stackchan_lights(255, 180, 0, 60000, &why) == ESP_OK);
     loops(2);
@@ -2900,7 +2902,7 @@ static void top_touch_clears(void) {
     loops(3);
     g_top_touch = 0x00;
     loops(15);   /* the single tap lands after the double-tap gap */
-    loops(40);   /* idle settles at centre */
+    loops(220);   /* surprised jump, if any, and idle settle */
     at = g_nwrites;
     loops(20);
     assert(count(at, GOAL) == 0 && last_led(0) == 0);
@@ -2912,7 +2914,7 @@ static void top_touch_clears(void) {
     loops(3);
     g_top_touch = 0x00;
     loops(15);
-    loops(40);
+    loops(220);
     at = g_nwrites;
     loops(20);
     assert(count(at, GOAL) == 0 && last_led(0) == 0);

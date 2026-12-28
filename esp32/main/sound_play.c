@@ -553,7 +553,7 @@ static void run(job_t *job)
  * late, and a 1 s first segment still underran by 278-690 ms while
  * segment 2 waited to accumulate a full 2 s before it could queue.
  * Queueing segment 2 after 1 s decoded, and flushing a partial segment
- * when less than 0.75 s is buffered ahead of the speaker, keeps the
+ * when less than 1.5 s is buffered ahead of the speaker, keeps the
  * first-speech latency and removes that artificial boundary wait.
  * Burst arrival does not prove sustained delivery, so later segments
  * stay deep. Segments queue into the voice task's next slot while the
@@ -565,8 +565,8 @@ static void run(job_t *job)
 #define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE)           /* 1 s */
 #define STREAM_SECOND_FRAMES (SOUND_RATE)               /* 1 s: queue sooner */
 #define STREAM_LATER_FRAMES (2 * SOUND_RATE)            /* 2 s */
-#define STREAM_PARTIAL_MIN_FRAMES (SOUND_RATE / 4)      /* 0.25 s */
-#define STREAM_LOW_BUFFER_FRAMES (SOUND_RATE * 3 / 4)   /* 0.75 s ahead */
+#define STREAM_PARTIAL_MIN_FRAMES (SOUND_RATE / 2)      /* 0.5 s: fewer tiny partials */
+#define STREAM_LOW_BUFFER_FRAMES (SOUND_RATE * 3 / 2)   /* 1.5 s ahead: queue earlier */
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed
@@ -799,8 +799,8 @@ static bool stream_flush_pending(stream_t *st, bool final)
     size_t target = stream_segment_target(st);
     if (!final && st->pending_frames < target) {
         /* Adaptive boundary: decoded audio sitting in pending does the
-         * speaker no good. If less than 0.75 s is buffered ahead and at
-         * least 0.25 s is decoded, queue that partial segment now rather
+         * speaker no good. If less than 1.5 s is buffered ahead and at
+         * least 0.5 s is decoded, queue that partial segment now rather
          * than waiting for a full segment while the speaker runs dry. */
         if (!st->started || st->pending_frames < STREAM_PARTIAL_MIN_FRAMES ||
             muse_voice_clip_queued() ||

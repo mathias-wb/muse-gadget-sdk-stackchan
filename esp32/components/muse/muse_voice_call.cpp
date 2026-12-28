@@ -1624,7 +1624,7 @@ bool muse_voice_call_init(void)
         .ready_us = 40 * 1000000LL,     /* the server gives up on its backend after 25 s */
         .idle_us = CONFIG_MUSE_REALTIME_VOICE_IDLE_S * 1000000LL,
         .max_us = CONFIG_MUSE_REALTIME_VOICE_MAX_S * 1000000LL,
-        .end_call_us = 15 * 1000000LL,   /* a busy reply delayed one past 10 s; voice gives up at 20 s */
+        .end_call_us = 6 * 1000000LL,   /* local hang-up must not wait 11 s; unanswered end-call is kept for cleanup */
         .drain_us = 5 * 1000000LL,
     };
     s_turns = static_cast<muse_vc_turns_t *>(big_alloc(sizeof(muse_vc_turns_t)));
