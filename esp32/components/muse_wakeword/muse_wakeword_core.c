@@ -80,8 +80,10 @@ static void go_idle(muse_wakeword_core_t *core)
 {
     core->state = MUSE_WW_IDLE;
     core->armed_chunks = 0;
+    core->armed_grace_chunks = 0;
     core->capture_chunks = 0;
     core->silence_chunks = 0;
+    core->candidate_pause_chunks = 0;
 }
 
 void muse_wakeword_core_abort(muse_wakeword_core_t *core)
@@ -204,6 +206,8 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
         if (in->event == WW_EVENT_WAKE) {
             core->state = MUSE_WW_ARMED;
             core->armed_chunks = 0;
+            core->armed_grace_chunks = 0;
+            core->candidate_pause_chunks = 0;
             core->stats.wakes++;
         }
         return MUSE_WW_ACTION_NONE;
@@ -216,7 +220,18 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
             core->state = MUSE_WW_CAPTURING;
             core->capture_chunks = 0;
             core->silence_chunks = 0;
+            core->candidate_pause_chunks = 0;
             return MUSE_WW_ACTION_POST_PTT_DOWN;
+        }
+        if (in->speech_candidate &&
+            core->armed_chunks + 25 >= core->cfg.start_timeout_chunks &&
+            core->armed_grace_chunks < MUSE_WAKEWORD_CANDIDATE_GRACE_CHUNKS) {
+            /* Speech began before the deadline but has not confirmed
+             * yet. Give that one candidate a bounded grace instead of
+             * cancelling a delayed command at exactly five seconds.
+             * The near-deadline gate stops early noise consuming it. */
+            core->armed_grace_chunks++;
+            return MUSE_WW_ACTION_NONE;
         }
         core->armed_chunks++;
         if (core->armed_chunks >= core->cfg.start_timeout_chunks) {
@@ -228,7 +243,19 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
 
     case MUSE_WW_CAPTURING:
         core->capture_chunks++;
-        core->silence_chunks = speech_now(core, in) ? 0 : core->silence_chunks + 1;
+        if (speech_now(core, in)) {
+            core->silence_chunks = 0;
+            core->candidate_pause_chunks = 0;
+        } else if (in->speech_candidate &&
+                   core->candidate_pause_chunks < MUSE_WAKEWORD_CANDIDATE_GRACE_CHUNKS) {
+            /* A short intermittent burst may be the next counted word.
+             * Pause, rather than reset, trailing silence while it is
+             * judged; the cap means repeated clicks can add at most
+             * one second to one silence episode. */
+            core->candidate_pause_chunks++;
+        } else {
+            core->silence_chunks++;
+        }
         if (in->event == WW_EVENT_SPEECH_END ||
             (core->cfg.energy_endpointing && core->silence_chunks >= core->cfg.end_silence_chunks) ||
             core->capture_chunks >= core->cfg.max_capture_chunks) {

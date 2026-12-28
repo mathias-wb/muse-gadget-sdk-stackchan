@@ -131,7 +131,8 @@ static inline bool muse_wakeword_quiet_hour(int hour, int start, int end)
 
 typedef struct {
     ww_event_t event;
-    bool voiced;      /* energy judgement of this chunk (muse_wakeword_energy_voiced) */
+    bool voiced;      /* confirmed speech judgement of this chunk */
+    bool speech_candidate; /* unconfirmed speech-like run: timers may pause briefly */
     bool ptt_down;    /* a real talk-button press arrived this chunk */
     bool ptt_up;      /* a real talk-button release arrived this chunk */
     bool playback;    /* reply audio playing: wakes are discarded */
@@ -150,8 +151,10 @@ typedef struct {
     muse_wakeword_config_t cfg;
     muse_ww_state_t state;
     uint32_t armed_chunks;
+    uint32_t armed_grace_chunks;
     uint32_t capture_chunks;
     uint32_t silence_chunks;
+    uint32_t candidate_pause_chunks;
     muse_wakeword_stats_t stats;
 } muse_wakeword_core_t;
 
@@ -194,16 +197,32 @@ void muse_wakeword_energy_levels(const int16_t *pcm, size_t frames,
  * do not make the trailing-silence timer flicker; a click after that
  * hangover still faces the strict ten-chunk onset. The pre-roll
  * covers the onset delay at capture start.
+ *
+ * Intermittent speech is the exception: counting "one ... two ..."
+ * can produce two short, non-decaying bursts, neither long enough
+ * for the ten-chunk resume rule. Two bursts of at least four voiced
+ * chunks within 1.5 s therefore confirm resumed speech on the
+ * second burst. One click and its ringing remain one burst and do
+ * not confirm. While a burst is only a candidate, the core may
+ * pause its armed/silence timers for a bounded grace, so a command
+ * that starts just before the five-second deadline is not cancelled
+ * merely because confirmation crosses that deadline.
  */
 #define MUSE_WAKEWORD_VOICED_CONFIRM_CHUNKS 10
 #define MUSE_WAKEWORD_VOICED_START_CHUNKS 3
 #define MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS 15
 #define MUSE_WAKEWORD_VOICED_GAP_CHUNKS 4
 #define MUSE_WAKEWORD_VOICED_WINDOW_CHUNKS 10
+#define MUSE_WAKEWORD_VOICED_BURST_CHUNKS 4
+#define MUSE_WAKEWORD_VOICED_BURST_GAP_CHUNKS 75
+#define MUSE_WAKEWORD_CANDIDATE_GRACE_CHUNKS 50
 typedef struct {
     unsigned run_chunks;
     unsigned quiet_chunks;
     uint32_t peak_rms;
+    uint32_t last_rms;
+    unsigned prev_burst_chunks;
+    unsigned prev_burst_ttl_chunks;
     bool active;
 } muse_wakeword_voiced_filter_t;
 
@@ -213,6 +232,9 @@ static inline void muse_wakeword_voiced_filter_reset(muse_wakeword_voiced_filter
         f->run_chunks = 0;
         f->quiet_chunks = 0;
         f->peak_rms = 0;
+        f->last_rms = 0;
+        f->prev_burst_chunks = 0;
+        f->prev_burst_ttl_chunks = 0;
         f->active = false;
     }
 }
@@ -224,6 +246,12 @@ static inline bool muse_wakeword_voiced_filter_tick(muse_wakeword_voiced_filter_
 {
     if (!f) {
         return false;
+    }
+    if (f->prev_burst_ttl_chunks && f->run_chunks == 0 && !f->active) {
+        f->prev_burst_ttl_chunks--;
+        if (!f->prev_burst_ttl_chunks) {
+            f->prev_burst_chunks = 0;
+        }
     }
     bool voiced = rms >= rms_threshold && peak <= rms * 12;
     if (!voiced) {
@@ -238,13 +266,22 @@ static inline bool muse_wakeword_voiced_filter_tick(muse_wakeword_voiced_filter_
          * ends it, so resumed speech need not be ten consecutive
          * chunks over the threshold. */
         if (f->run_chunks && ++f->quiet_chunks > MUSE_WAKEWORD_VOICED_GAP_CHUNKS) {
+            if (f->run_chunks >= MUSE_WAKEWORD_VOICED_BURST_CHUNKS &&
+                f->last_rms * 2 >= f->peak_rms) {
+                /* Only a non-decaying burst counts: a click's ringing
+                 * tail is far below its peak by the time it ends. */
+                f->prev_burst_chunks = f->run_chunks;
+                f->prev_burst_ttl_chunks = MUSE_WAKEWORD_VOICED_BURST_GAP_CHUNKS;
+            }
             f->run_chunks = 0;
             f->peak_rms = 0;
+            f->last_rms = 0;
             f->quiet_chunks = 0;
         }
         return false;
     }
     f->quiet_chunks = 0;
+    f->last_rms = rms;
     if (f->active) {
         return true;
     }
@@ -265,6 +302,23 @@ static inline bool muse_wakeword_voiced_filter_tick(muse_wakeword_voiced_filter_
         f->active = true;
         f->run_chunks = 0;
         f->peak_rms = 0;
+        f->prev_burst_chunks = 0;
+        f->prev_burst_ttl_chunks = 0;
+        return true;
+    }
+    if (confirm_chunks > MUSE_WAKEWORD_VOICED_START_CHUNKS &&
+        f->prev_burst_chunks >= MUSE_WAKEWORD_VOICED_BURST_CHUNKS &&
+        f->prev_burst_ttl_chunks > 0 &&
+        f->run_chunks >= MUSE_WAKEWORD_VOICED_BURST_CHUNKS &&
+        rms * 2 >= f->peak_rms) {
+        /* The second short burst of intermittent speech. A single
+         * click never reaches this branch because it has no earlier
+         * burst inside the gap window. */
+        f->active = true;
+        f->run_chunks = 0;
+        f->peak_rms = 0;
+        f->prev_burst_chunks = 0;
+        f->prev_burst_ttl_chunks = 0;
         return true;
     }
     unsigned window_chunks = confirm_chunks <= MUSE_WAKEWORD_VOICED_START_CHUNKS
@@ -279,6 +333,8 @@ static inline bool muse_wakeword_voiced_filter_tick(muse_wakeword_voiced_filter_
          * loud onset still confirms promptly. */
         f->run_chunks = 1;
         f->peak_rms = rms;
+        f->prev_burst_chunks = 0;
+        f->prev_burst_ttl_chunks = 0;
     }
     return false;
 }

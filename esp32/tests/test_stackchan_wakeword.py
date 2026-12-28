@@ -28,6 +28,9 @@ class StackChanWakeWordTest(unittest.TestCase):
         self.assertIn("ignored short voiced run", glue)
         self.assertIn("wake phrase itself must not open the capture", glue)
         self.assertIn("end of speech", glue)
+        self.assertIn("wake diag: end=%s", glue)
+        self.assertIn("speech_candidate", glue)
+        self.assertIn("xStreamBufferBytesAvailable(s_tap) == 0", glue)
         voice = read("components", "muse", "muse_voice.c")
         self.assertIn("can_record(synthetic)", voice)
         self.assertIn("CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS", voice)
@@ -134,6 +137,127 @@ int main(void) {
     assert(!muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
     assert(!muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
     assert(muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
+    /* Intermittent counting: two short non-decaying bursts inside
+     * 1.5 s confirm resumed speech on the second burst, although
+     * neither burst reaches the ten-chunk resume rule alone. */
+    memset(&f, 0, sizeof(f));
+    for (int i = 0; i < 6; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    }
+    for (int i = 0; i < 25; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    }
+    for (int i = 0; i < 3; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    }
+    assert(muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    /* The same bursts too far apart do not confirm. */
+    memset(&f, 0, sizeof(f));
+    for (int i = 0; i < 6; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    }
+    for (int i = 0; i < 90; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    }
+    for (int i = 0; i < 6; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    }
+    /* A decaying ring burst does not count as the first intermittent
+     * burst, even when a quiet sustained burst follows it. */
+    memset(&f, 0, sizeof(f));
+    {
+        static const uint32_t ring[] = {4000, 3000, 2200, 1600, 1100, 700};
+        for (unsigned i = 0; i < sizeof(ring) / sizeof(ring[0]); i++) {
+            assert(!muse_wakeword_voiced_filter_tick(&f, ring[i], ring[i] * 2, 512, 10));
+        }
+    }
+    for (int i = 0; i < 10; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    }
+    for (int i = 0; i < 6; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 600, 1800, 512, 10));
+    }
+    /* Delayed command through the real filter: speech onset in the
+     * last chunks before the armed deadline confirms after it. The
+     * candidate derivation mirrors the glue (run >= 1 while armed). */
+    {
+        muse_wakeword_config_t cfg = {
+            .start_timeout_chunks = 10, .end_silence_chunks = 5,
+            .max_capture_chunks = 100, .energy_endpointing = true,
+        };
+        muse_wakeword_core_t core;
+        muse_wakeword_core_init(&core, &cfg);
+        muse_wakeword_voiced_filter_t filter = {0};
+        muse_wakeword_input_t wake = {.enabled = true, .event = WW_EVENT_WAKE};
+        muse_wakeword_input_t quiet = {.enabled = true};
+        assert(muse_wakeword_core_tick(&core, &wake) == MUSE_WW_ACTION_NONE);
+        for (int i = 0; i < 9; i++) {
+            assert(muse_wakeword_core_tick(&core, &quiet) == MUSE_WW_ACTION_NONE);
+        }
+        uint32_t act = MUSE_WW_ACTION_NONE;
+        for (int i = 0; i < 3; i++) {
+            bool voiced = muse_wakeword_voiced_filter_tick(
+                &filter, 1200, 3600, 512, MUSE_WAKEWORD_VOICED_START_CHUNKS);
+            muse_wakeword_input_t in = {
+                .enabled = true, .voiced = voiced,
+                .speech_candidate = !voiced && filter.run_chunks >= 1,
+            };
+            act = muse_wakeword_core_tick(&core, &in);
+        }
+        assert(act == MUSE_WW_ACTION_POST_PTT_DOWN);
+        assert(core.armed_grace_chunks > 0);
+    }
+    /* Delayed command: a candidate that starts before the armed
+     * deadline pauses that deadline for a bounded grace, then a
+     * confirmed command still opens the capture. */
+    {
+        muse_wakeword_config_t cfg = {
+            .start_timeout_chunks = 10, .end_silence_chunks = 5,
+            .max_capture_chunks = 100, .energy_endpointing = true,
+        };
+        muse_wakeword_core_t core;
+        muse_wakeword_core_init(&core, &cfg);
+        muse_wakeword_input_t wake = {.enabled = true, .event = WW_EVENT_WAKE};
+        muse_wakeword_input_t quiet = {.enabled = true};
+        muse_wakeword_input_t candidate = {.enabled = true, .speech_candidate = true};
+        muse_wakeword_input_t speech = {.enabled = true, .voiced = true};
+        assert(muse_wakeword_core_tick(&core, &wake) == MUSE_WW_ACTION_NONE);
+        for (int i = 0; i < 9; i++) {
+            assert(muse_wakeword_core_tick(&core, &quiet) == MUSE_WW_ACTION_NONE);
+        }
+        for (int i = 0; i < 20; i++) {
+            assert(muse_wakeword_core_tick(&core, &candidate) == MUSE_WW_ACTION_NONE);
+            assert(muse_wakeword_core_state(&core) == MUSE_WW_ARMED);
+        }
+        assert(muse_wakeword_core_tick(&core, &speech) == MUSE_WW_ACTION_POST_PTT_DOWN);
+        /* Candidate bursts pause trailing silence without resetting it. */
+        for (int i = 0; i < 4; i++) {
+            assert(muse_wakeword_core_tick(&core, &quiet) == MUSE_WW_ACTION_NONE);
+        }
+        for (int i = 0; i < 10; i++) {
+            assert(muse_wakeword_core_tick(&core, &candidate) == MUSE_WW_ACTION_NONE);
+            assert(muse_wakeword_core_state(&core) == MUSE_WW_CAPTURING);
+        }
+        assert(muse_wakeword_core_tick(&core, &quiet) ==
+               (MUSE_WW_ACTION_POST_PTT_UP | MUSE_WW_ACTION_SUBMITTED));
+    }
+    /* Candidate grace is bounded: it cannot hold a wake forever. */
+    {
+        muse_wakeword_config_t cfg = {
+            .start_timeout_chunks = 10, .end_silence_chunks = 5,
+            .max_capture_chunks = 100, .energy_endpointing = true,
+        };
+        muse_wakeword_core_t core;
+        muse_wakeword_core_init(&core, &cfg);
+        muse_wakeword_input_t wake = {.enabled = true, .event = WW_EVENT_WAKE};
+        muse_wakeword_input_t candidate = {.enabled = true, .speech_candidate = true};
+        assert(muse_wakeword_core_tick(&core, &wake) == MUSE_WW_ACTION_NONE);
+        uint32_t act = MUSE_WW_ACTION_NONE;
+        for (int i = 0; i < 70 && act == MUSE_WW_ACTION_NONE; i++) {
+            act = muse_wakeword_core_tick(&core, &candidate);
+        }
+        assert(act == MUSE_WW_ACTION_CANCELLED);
+    }
     /* An exponentially decaying ring does not confirm either. */
     memset(&f, 0, sizeof(f));
     {

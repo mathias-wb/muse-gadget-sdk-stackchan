@@ -115,6 +115,70 @@ static bool s_up_owed;   /* wake task only: a synthetic release the full queue r
 static int64_t s_armed_us;   /* wake task only: when the waiting wake was heard */
 static volatile bool s_turn_end_req;   /* muse_voice ended the hands-free turn itself */
 static volatile bool s_quiet;          /* wake task: quiet hours active (output only, never listening) */
+/* Wake task only: one diagnostic summary per wake session. This is
+ * deliberately aggregated, never per chunk, so hardware logs can show
+ * whether a failure was detection, candidate confirmation, endpointing,
+ * tap overload, or the armed deadline without flooding serial. */
+typedef struct {
+    bool active;
+    uint32_t session_chunks;
+    uint32_t armed_chunks;
+    int32_t first_raw_chunk;
+    int32_t first_candidate_chunk;
+    int32_t first_confirm_chunk;
+    uint32_t raw_voiced_chunks;
+    uint32_t candidate_bursts;
+    uint32_t max_run_chunks;
+    uint32_t ignored_runs;
+    uint32_t max_rms;
+    uint32_t capture_chunks;
+    uint32_t silence_peak_chunks;
+    uint32_t armed_grace_peak_chunks;
+    uint32_t candidate_pause_peak_chunks;
+    uint32_t tap_drops_start;
+    uint32_t tap_gaps;
+    bool candidate_prev;
+} wake_diag_t;
+static wake_diag_t s_diag;
+static int64_t s_suppressed_wake_log_us;
+
+static void diag_reset(void)
+{
+    s_diag = (wake_diag_t){
+        .active = true,
+        .first_raw_chunk = -1,
+        .first_candidate_chunk = -1,
+        .first_confirm_chunk = -1,
+        .tap_drops_start = s_tap_drops,
+    };
+}
+
+static void log_wake_diag(const char *end)
+{
+    (void)end;   /* the log macro may discard its arguments */
+    if (!s_diag.active) {
+        return;
+    }
+    ESP_LOGI(TAG,
+             "wake diag: end=%s armed=%" PRIu32 "ms first_raw=%" PRId32
+             "ms candidate=%" PRId32 "ms confirm=%" PRId32
+             "ms raw_voiced=%" PRIu32 " bursts=%" PRIu32 " max_run=%" PRIu32
+             " ignored=%" PRIu32 " max_rms=%" PRIu32 " capture=%" PRIu32
+             "ms silence_peak=%" PRIu32 "ms grace=%" PRIu32 "ms pause=%" PRIu32
+             "ms tap_drop_chunks=%" PRIu32 " gaps=%" PRIu32 " backlog=%u",
+             end, s_diag.armed_chunks * 20,
+             s_diag.first_raw_chunk < 0 ? -1 : s_diag.first_raw_chunk * 20,
+             s_diag.first_candidate_chunk < 0 ? -1 : s_diag.first_candidate_chunk * 20,
+             s_diag.first_confirm_chunk < 0 ? -1 : s_diag.first_confirm_chunk * 20,
+             s_diag.raw_voiced_chunks, s_diag.candidate_bursts,
+             s_diag.max_run_chunks, s_diag.ignored_runs, s_diag.max_rms,
+             s_diag.capture_chunks * 20, s_diag.silence_peak_chunks * 20,
+             s_diag.armed_grace_peak_chunks * 20,
+             s_diag.candidate_pause_peak_chunks * 20,
+             (s_tap_drops - s_diag.tap_drops_start) / MUSE_AUDIO_CHUNK, s_diag.tap_gaps,
+             (unsigned)(s_tap ? xStreamBufferBytesAvailable(s_tap) / ITEM_BYTES : 0));
+    s_diag.active = false;
+}
 #if CONFIG_MUSE_WAKEWORD_QUIET_HOURS
 static int64_t s_quiet_checked_us;     /* wake task only */
 static volatile bool s_quiet_recheck;  /* settings changed: bypass 1 s cache */
@@ -287,10 +351,33 @@ static void tick(const muse_wakeword_input_t *in)
         s_up_owed = false;
     }
     muse_ww_state_t before = muse_wakeword_core_state(&s_core);
+    if (in->event == WW_EVENT_WAKE && in->playback) {
+        int64_t now_us = esp_timer_get_time();
+        if (!s_suppressed_wake_log_us || now_us - s_suppressed_wake_log_us >= 1000000) {
+            s_suppressed_wake_log_us = now_us;
+            ESP_LOGI(TAG, "wake diag: wake suppressed during playback/ptt state=%d", (int)before);
+        }
+    }
     uint32_t core_capture_before = s_core.capture_chunks;
     (void)core_capture_before;   /* the starts-call variant returns before the submit log */
+    if (s_diag.active && before == MUSE_WW_CAPTURING && !in->voiced &&
+        !in->speech_candidate &&
+        s_core.silence_chunks + 1 > s_diag.silence_peak_chunks) {
+        s_diag.silence_peak_chunks = s_core.silence_chunks + 1;
+    }
     uint32_t act = muse_wakeword_core_tick(&s_core, in);
     muse_ww_state_t now = muse_wakeword_core_state(&s_core);
+    if (s_diag.active) {
+        if (s_core.silence_chunks > s_diag.silence_peak_chunks) {
+            s_diag.silence_peak_chunks = s_core.silence_chunks;
+        }
+        if (s_core.armed_grace_chunks > s_diag.armed_grace_peak_chunks) {
+            s_diag.armed_grace_peak_chunks = s_core.armed_grace_chunks;
+        }
+        if (s_core.candidate_pause_chunks > s_diag.candidate_pause_peak_chunks) {
+            s_diag.candidate_pause_peak_chunks = s_core.candidate_pause_chunks;
+        }
+    }
     if (now == MUSE_WW_CAPTURING || now == MUSE_WW_CAPTURING_PTT) {
         s_capture_chunks++;
     }
@@ -313,6 +400,7 @@ static void tick(const muse_wakeword_input_t *in)
         return;
 #endif
         ESP_LOGI(TAG, "wake heard (runner=%s), listening for speech", muse_wakeword_runner_kind());
+        diag_reset();
         s_armed_us = esp_timer_get_time();
         s_arm_gen = atomic_load(&s_disables);
         muse_state_set_asleep(false);   /* like a talk press: the prompt must be seen */
@@ -342,6 +430,7 @@ static void tick(const muse_wakeword_input_t *in)
             ESP_LOGI(TAG, "speech started, pre-roll %.2fs", (double)s_seeded_frames / MUSE_AUDIO_RATE);
         } else {
             muse_wakeword_core_abort(&s_core);
+            log_wake_diag("queue-full");
             muse_voice_seed_preroll(NULL, 0);
             atomic_store(&s_backlog_owed, false);
             /* And take back the capture state shown above: no turn will
@@ -369,6 +458,12 @@ static void tick(const muse_wakeword_input_t *in)
                  core_capture_before + 1 >= muse_wakeword_ms_to_chunks(CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS)
                      ? "capture cap" : "end of speech",
                  (double)s_seeded_frames / MUSE_AUDIO_RATE);
+        log_wake_diag(before == MUSE_WW_CAPTURING_PTT ||
+                              (act & MUSE_WW_ACTION_CONVERTED_TO_PTT)
+                          ? "ptt-release"
+                          : core_capture_before + 1 >=
+                                    muse_wakeword_ms_to_chunks(CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS)
+                                ? "capture-cap" : "end-of-speech");
     }
     if (act & MUSE_WW_ACTION_CANCELLED) {
         if (before == MUSE_WW_ARMED) {
@@ -377,6 +472,9 @@ static void tick(const muse_wakeword_input_t *in)
         } else {
             ESP_LOGI(TAG, "hands-free note dropped (listening turned off)");
         }
+        log_wake_diag(in->ptt_down ? "ptt-cancel"
+                      : !in->enabled ? "disabled"
+                      : before == MUSE_WW_ARMED ? "no-speech" : "cancelled");
     }
 }
 
@@ -454,6 +552,7 @@ static void apply_requests(void)
         muse_ww_state_t st = muse_wakeword_core_state(&s_core);
         if (st == MUSE_WW_CAPTURING || st == MUSE_WW_CAPTURING_PTT) {
             muse_wakeword_core_abort(&s_core);
+            log_wake_diag("recorder-ended");
             ESP_LOGI(TAG, "hands-free turn ended by the recorder");
         }
     }
@@ -526,9 +625,65 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
     in.voiced = muse_wakeword_voiced_filter_tick(&s_voiced_filter, rms, peak,
                                                  MUSE_WAKEWORD_ENERGY_RMS_DEFAULT,
                                                  confirm_chunks);
+    /* ARMED confirms at three chunks, so a candidate there must be
+     * visible from the first voiced chunk or the deadline grace can
+     * never trigger. During capture, three chunks keeps one click
+     * chunk from pausing trailing silence. */
+    in.speech_candidate = !in.voiced &&
+                          s_voiced_filter.run_chunks >=
+                              (muse_wakeword_core_state(&s_core) == MUSE_WW_ARMED ? 1u : 3u);
+    if (s_diag.active) {
+        muse_ww_state_t state = muse_wakeword_core_state(&s_core);
+        if (state == MUSE_WW_ARMED || state == MUSE_WW_CAPTURING) {
+            s_diag.session_chunks++;
+            if (state == MUSE_WW_ARMED) {
+                s_diag.armed_chunks++;
+            } else {
+                s_diag.capture_chunks++;
+            }
+            bool raw_voiced = rms >= MUSE_WAKEWORD_ENERGY_RMS_DEFAULT && peak <= rms * 12;
+            if (raw_voiced) {
+                s_diag.raw_voiced_chunks++;
+                if (s_diag.first_raw_chunk < 0) {
+                    s_diag.first_raw_chunk = (int32_t)s_diag.session_chunks;
+                }
+            }
+            if (in.speech_candidate) {
+                if (s_diag.first_candidate_chunk < 0) {
+                    s_diag.first_candidate_chunk = (int32_t)s_diag.session_chunks;
+                }
+                if (!s_diag.candidate_prev) {
+                    s_diag.candidate_bursts++;
+                }
+            }
+            s_diag.candidate_prev = in.speech_candidate;
+            if (in.voiced && s_diag.first_confirm_chunk < 0) {
+                s_diag.first_confirm_chunk = (int32_t)s_diag.session_chunks;
+            }
+            if (run_before > s_diag.max_run_chunks) {
+                s_diag.max_run_chunks = run_before;
+            }
+            if (s_voiced_filter.run_chunks > s_diag.max_run_chunks) {
+                s_diag.max_run_chunks = s_voiced_filter.run_chunks;
+            }
+            if (rms > s_diag.max_rms) {
+                s_diag.max_rms = rms;
+            }
+            if (s_core.silence_chunks > s_diag.silence_peak_chunks) {
+                s_diag.silence_peak_chunks = s_core.silence_chunks;
+            }
+            if (s_core.armed_grace_chunks > s_diag.armed_grace_peak_chunks) {
+                s_diag.armed_grace_peak_chunks = s_core.armed_grace_chunks;
+            }
+            if (s_core.candidate_pause_chunks > s_diag.candidate_pause_peak_chunks) {
+                s_diag.candidate_pause_peak_chunks = s_core.candidate_pause_chunks;
+            }
+        }
+    }
     if (run_before >= 3 && !in.voiced && s_voiced_filter.run_chunks == 0 &&
         muse_wakeword_core_state(&s_core) == MUSE_WW_CAPTURING &&
         s_core.silence_chunks > 0) {
+        s_diag.ignored_runs++;
         ESP_LOGI(TAG, "ignored short voiced run: %u chunks, peak RMS %u",
                  run_before, (unsigned)peak_rms_before);
     }
@@ -540,6 +695,7 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
          * afresh, and a wake with no command cancels unsent. */
         muse_wakeword_voiced_filter_reset(&s_voiced_filter);
         in.voiced = false;
+        in.speech_candidate = false;
     }
     return in;
 }
@@ -553,10 +709,20 @@ static void wake_task(void *arg)
         /* A waiting wake ends on the clock too, whether or not audio came
          * meanwhile (a stalled tap, a reply playing): end it and its pre-roll. */
         if (muse_wakeword_core_state(&s_core) == MUSE_WW_ARMED &&
-            esp_timer_get_time() - s_armed_us >= (int64_t)CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS * 1000 &&
+            xStreamBufferBytesAvailable(s_tap) == 0 &&
+            esp_timer_get_time() - s_armed_us >=
+                (int64_t)CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS * 1000 +
+                    (s_voiced_filter.run_chunks >= 1
+                         ? (int64_t)MUSE_WAKEWORD_CANDIDATE_GRACE_CHUNKS * 20000
+                         : 0) &&
             muse_wakeword_core_gap(&s_core, &s_pre)) {
+            /* Queued audio is judged by the core's chunk timers, not
+             * discarded by this stalled-tap wall clock. A candidate
+             * that began before the deadline gets the same bounded
+             * grace here as in the core. */
             muse_state_set_caption("%s", "");
             ESP_LOGI(TAG, "wake ignored (no speech followed)");
+            log_wake_diag("no-speech-stalled-tap");
         }
         /* The timeout keeps requests applied while the tap is dry. */
         if (xStreamBufferReceive(s_tap, &item, ITEM_BYTES, pdMS_TO_TICKS(10)) != ITEM_BYTES) {
@@ -575,9 +741,13 @@ static void wake_task(void *arg)
             /* The voice side dropped chunks while the tap was full: no seed
              * may span the gap or come from before it. */
             ESP_LOGW(TAG, "tap gap: audio dropped before chunk %" PRIu32, item.seq);
+            if (s_diag.active) {
+                s_diag.tap_gaps++;
+            }
             muse_wakeword_voiced_filter_reset(&s_voiced_filter);   /* no speech run may span dropped audio */
             if (muse_wakeword_core_gap(&s_core, &s_pre)) {
                 muse_state_set_caption("%s", "");   /* the wake's prompt, as when no speech follows */
+                log_wake_diag("tap-gap");
             }
             ww_runner_reset(s_runner);   /* nor the model's history */
         }

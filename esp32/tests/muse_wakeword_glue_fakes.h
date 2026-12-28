@@ -51,6 +51,7 @@ BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t t);
 StreamBufferHandle_t xStreamBufferCreateWithCaps(size_t n, size_t trigger, unsigned caps);
 void vStreamBufferDeleteWithCaps(StreamBufferHandle_t b);
 size_t xStreamBufferSpacesAvailable(StreamBufferHandle_t b);
+size_t xStreamBufferBytesAvailable(StreamBufferHandle_t b);
 size_t xStreamBufferSend(StreamBufferHandle_t b, const void *p, size_t n, TickType_t t);
 size_t xStreamBufferReceive(StreamBufferHandle_t b, void *p, size_t n, TickType_t t);
 BaseType_t xStreamBufferReset(StreamBufferHandle_t b);

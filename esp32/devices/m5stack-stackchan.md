@@ -124,14 +124,21 @@ the owner's "Hey Muse"s on hardware), a 5 s no-speech cancel that uploads
 nothing, about 2.3 s trailing silence (a natural pause mid-request does not
 cut it short; a click and its ringing do not reset that timer, resumed
 speech must sustain ten voiced 20 ms chunks, brief syllable dips aside,
-without decaying away), a 30 s Hey Muse capture cap
+without decaying away, although two short non-decaying bursts within
+1.5 s confirm intermittent speech such as counting; a speech candidate
+that starts before the 5 s deadline gets a bounded one-second grace to
+confirm), a 30 s Hey Muse capture cap
 (push-to-talk keeps its 15 s cap), quiet hours
 22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
 for Link DMA headroom. Quiet hours are programmable on the device at
 **Settings > Sound > Quiet hours**: turn them off, or set **Quiet
 starts** / **Quiet ends** in quarter-hour steps (windows may wrap
 midnight; equal start/end is rejected, use the switch to disable).
-The choice persists in NVS and applies at once; the Sound page note
+Each wake session ends with one aggregated `wake diag:` serial log line
+(armed delay, first raw/candidate/confirmed speech, candidate bursts,
+ignored runs, RMS, capture and silence peaks, candidate grace/pause,
+tap drops/gaps and backlog), so intermittent failures can be diagnosed
+from firmware logs without per-chunk logging. The choice persists in NVS and applies at once; the Sound page note
 says when quiet is active now. Quiet hours never pause Hey Muse: it
 still arms and captures, and push-to-talk follows the same rule.
 Replies are silent and text-only on Latest Reply, other speaker

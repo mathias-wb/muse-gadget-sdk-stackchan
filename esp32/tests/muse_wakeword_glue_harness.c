@@ -126,6 +126,7 @@ StreamBufferHandle_t xStreamBufferCreateWithCaps(size_t n, size_t trigger, unsig
 }
 void vStreamBufferDeleteWithCaps(StreamBufferHandle_t b) { (void)b; }
 size_t xStreamBufferSpacesAvailable(StreamBufferHandle_t b) { (void)b; return 0; }
+size_t xStreamBufferBytesAvailable(StreamBufferHandle_t b) { (void)b; return 0; }
 size_t xStreamBufferSend(StreamBufferHandle_t b, const void *p, size_t n, TickType_t t)
 {
     (void)b; (void)p; (void)t;
