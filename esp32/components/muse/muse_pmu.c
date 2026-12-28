@@ -77,13 +77,13 @@ static bool s_16s_cleared;   /* REG10[2] was on, and the hold in progress cleare
 
 static esp_err_t rd(uint8_t reg, uint8_t *val)
 {
-    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 50);
+    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 10);
 }
 
 static esp_err_t wr(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { reg, val };
-    return i2c_master_transmit(s_dev, buf, sizeof(buf), 50);
+    return i2c_master_transmit(s_dev, buf, sizeof(buf), 10);
 }
 
 /*
@@ -264,10 +264,10 @@ static esp_err_t poll_key(unsigned *seen)
     if (err == ESP_ERR_TIMEOUT) {
         /* One retry: the PMU shares its I2C bus with the LED expander
          * and head touch panel, and under speaker/display load a single
-         * 50 ms timeout was seen mid-capture. The latch holds its edges
+         * timeout was seen mid-capture. The latch holds its edges
          * until cleared, so re-reading after a short pause loses
          * nothing and keeps a bus hiccup from marking the key stale. */
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(pdMS_TO_TICKS(2));
         err = rd(REG_INTSTS2, &sts);
     }
     if (err != ESP_OK) {

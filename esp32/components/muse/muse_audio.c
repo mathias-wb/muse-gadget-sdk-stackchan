@@ -126,10 +126,18 @@ static bool codecs_reachable(void)
     return s_open || !muse_board->codec_power;
 }
 
+static float s_speaker_digital_gain = 1.0f;
 static void apply_volume(int volume)
 {
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    int max_percent = muse_board->speaker_volume_max_percent;
+    if (max_percent < 100) max_percent = 100;
+    if (max_percent > 150) max_percent = 150;
+    int internal = (volume * max_percent + 50) / 100;
+    s_speaker_digital_gain = internal > 100 ? (float)internal / 100.0f : 1.0f;
     if (s_spk && codecs_reachable()) {
-        esp_codec_dev_set_out_vol(s_spk, volume);
+        esp_codec_dev_set_out_vol(s_spk, internal > 100 ? 100 : internal);
     }
 }
 
@@ -728,9 +736,23 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
                            : muse_settings_quiet_hours_active());
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */
         size_t n = muse_audio_tx_note_begin(frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames);
+        float gain = s_speaker_digital_gain;
         for (size_t i = 0; i < n; i++) {
-            s_out_stereo[2 * i] = mute ? 0 : mono[i];
-            s_out_stereo[2 * i + 1] = mute ? 0 : mono[i];
+            int16_t sample = 0;
+            if (!mute) {
+                float scaled = (float)mono[i] * gain;
+                /* Soft knee above 24000, only when digital gain is
+                 * actually boosting: the 120% top end gets louder
+                 * without hard-clipping speech peaks, while unity
+                 * gain stays bit-exact passthrough on every board. */
+                if (gain > 1.0f && scaled > 24000.0f) scaled = 24000.0f + (scaled - 24000.0f) * 0.35f;
+                if (gain > 1.0f && scaled < -24000.0f) scaled = -24000.0f + (scaled + 24000.0f) * 0.35f;
+                if (scaled > 32767.0f) scaled = 32767.0f;
+                if (scaled < -32768.0f) scaled = -32768.0f;
+                sample = (int16_t)scaled;
+            }
+            s_out_stereo[2 * i] = sample;
+            s_out_stereo[2 * i + 1] = sample;
         }
         if (esp_codec_dev_write(s_spk, s_out_stereo, n * CHANNELS * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
             return ESP_FAIL;

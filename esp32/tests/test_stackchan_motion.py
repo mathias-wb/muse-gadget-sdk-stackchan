@@ -134,7 +134,7 @@ static int g_call_toggles;
 static bool muse_input_call_toggle(void) { g_call_toggles++; return true; }
 static bool g_in_call;
 static bool muse_voice_in_call(void) { return g_in_call; }
-typedef enum { MUSE_VOICE_VIEW_NONE, MUSE_VOICE_VIEW_ENDING } muse_voice_view_t;
+typedef enum { MUSE_VOICE_VIEW_NONE, MUSE_VOICE_VIEW_LISTENING, MUSE_VOICE_VIEW_ENDING } muse_voice_view_t;
 static muse_voice_view_t g_call_view;
 static muse_voice_view_t muse_voice_call_view(void) { return g_call_view; }
 static bool g_stream_audible;
@@ -2914,18 +2914,21 @@ static void call_turns_animate(void) {
     g_in_call = true;
     g_own_turn = true;
     g_ring = true;
-    g_mode = MUSE_MODE_LISTENING;
+    g_call_view = MUSE_VOICE_VIEW_LISTENING;
+    g_mode = MUSE_MODE_THINKING;   /* stale mode: call view still owns blue */
     loops(30);
     assert(last_goal(g_nwrites, SERVO_ID_YAW) == YAW_CENTER);
     assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);
     assert((last_led(0) & 0x1f) > 4);   /* listening blue, not black */
     g_ring = false;
+    g_call_view = MUSE_VOICE_VIEW_NONE;
     g_mode = MUSE_MODE_SPEAKING;
     loops(40);
     assert(last_goal(g_nwrites, SERVO_ID_YAW) == YAW_CENTER);
     assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER + 10);
     assert(last_led(0) != 0 && (last_led(0) >> 11) > 8);   /* orange */
     g_mode = MUSE_MODE_LISTENING;
+    g_call_view = MUSE_VOICE_VIEW_LISTENING;
     g_ring = true;
     loops(40);
     assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);

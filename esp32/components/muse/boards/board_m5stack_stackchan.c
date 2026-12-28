@@ -73,7 +73,7 @@
 
 #define TAG "stackchan"
 
-#define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms */
+#define PMU_KEY_EVERY 5         /* Stack-Chan shares I2C with LEDs/touch/codecs: poll PMU every 50 ms */
 /* A press is reported within this long of its start (muse_board_t.poll_buttons), 250 ms as pairing's settle
  * time was (pairing now orders a press by where the key was last seen up, muse_pmu_poll_key): one latched longer
  * ago, the input task held up meanwhile, is no press made now. A press is reported only while, with its read, its
@@ -235,6 +235,8 @@ static struct {
 static atomic_bool s_animation_ended;
 static bool s_muse_low, s_muse_shown_logged;
 static bool s_muse_lit, s_leds_black_unsent;
+static unsigned s_led_write_failures;   /* diagnostics: PY32 LED writes that timed out/failed */
+static bool s_led_dedupe;   /* motion task: dedupe identical frames during wake/call bus load */
 static int s_muse_pose_tries;
 static bool s_muse_fresh;
 static atomic_uint s_muse_gen;   /* under s_muse_lock: one more every cancel, so a frame from before one is dropped */
@@ -367,12 +369,12 @@ static bool scs_read_feedback(uint8_t id, int *pos_out, int *load_abs_out, int *
 
     uart_flush_input(SCS_UART_NUM);
     uart_write_bytes(SCS_UART_NUM, (const char *)req, sizeof(req));
-    uart_wait_tx_done(SCS_UART_NUM, pdMS_TO_TICKS(10));
+    uart_wait_tx_done(SCS_UART_NUM, pdMS_TO_TICKS(5));
 
     /* Read up to 48 bytes (covers optional 8-byte half-duplex TX echo + 21-byte reply). */
     uint8_t rx[48];
     int total = 0;
-    int64_t deadline = esp_timer_get_time() + 12000; /* 12 ms */
+    int64_t deadline = esp_timer_get_time() + 6000; /* 6 ms: reply is sub-ms at 1 Mbps */
     while (total < (int)sizeof(rx) && esp_timer_get_time() < deadline) {
         int n = uart_read_bytes(SCS_UART_NUM, rx + total, sizeof(rx) - total, pdMS_TO_TICKS(2));
         if (n > 0) {
@@ -511,7 +513,7 @@ static esp_err_t py32_write_reg(uint8_t reg, const uint8_t *data, size_t len)
     }
     buf[0] = reg;
     memcpy(buf + 1, data, len);
-    return i2c_master_transmit(s_py32_dev, buf, len + 1, 50);
+    return i2c_master_transmit(s_py32_dev, buf, len + 1, 10);
 }
 
 static esp_err_t py32_write_reg8(uint8_t reg, uint8_t val)
@@ -524,7 +526,7 @@ static bool py32_read_reg8(uint8_t reg, uint8_t *val_out)
     if (!s_py32_dev) {
         return false;
     }
-    return i2c_master_transmit_receive(s_py32_dev, &reg, 1, val_out, 1, 50) == ESP_OK;
+    return i2c_master_transmit_receive(s_py32_dev, &reg, 1, val_out, 1, 10) == ESP_OK;
 }
 
 static void py32_set_bit(uint8_t reg, uint8_t mask, bool high)
@@ -963,7 +965,7 @@ static void top_touch_poll(int64_t now)
         return;
     }
     uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
-    esp_err_t err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 20);
+    esp_err_t err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 5);
     if (err != ESP_OK) {
         if (!failed_logged) {
             ESP_LOGW(TAG, "Si12T head touch read failed (%s)", esp_err_to_name(err));
@@ -1022,9 +1024,33 @@ static esp_err_t stackchan_set_leds_frame(const uint8_t rgb[PY32_LED_COUNT][3])
         ram[i * 2] = (uint8_t)(c565 & 0xFF);
         ram[i * 2 + 1] = (uint8_t)((c565 >> 8) & 0xFF);
     }
+    /* The PY32 shares I2C with the PMU, touch panel and codecs. The
+     * motion loop renders at 25 Hz, but an identical RGB565 frame does
+     * not need another bus transaction and WS2812 refresh every loop:
+     * refresh it four times a second instead. Changed frames go at
+     * once, so state colours and animation edges stay responsive. */
+    static uint8_t last_ram[PY32_LED_COUNT * 2];
+    static int64_t last_write_us;
+    static bool have_last;
+    int64_t now = esp_timer_get_time();
+    if (s_led_dedupe && have_last && !memcmp(ram, last_ram, sizeof(ram)) &&
+        now - last_write_us < 250000) {
+        return ESP_OK;
+    }
     esp_err_t err = py32_write_reg(PY32_REG_LED_RAM_START, ram, sizeof(ram));
     /* Trigger refresh: bit 6 of REG_LED_CFG */
-    return err != ESP_OK ? err : py32_write_reg8(PY32_REG_LED_CFG, (PY32_LED_COUNT & 0x3F) | (1 << 6));
+    if (err == ESP_OK) {
+        err = py32_write_reg8(PY32_REG_LED_CFG, (PY32_LED_COUNT & 0x3F) | (1 << 6));
+    }
+    if (err == ESP_OK) {
+        memcpy(last_ram, ram, sizeof(ram));
+        last_write_us = now;
+        have_last = true;
+    } else {
+        s_led_write_failures++;
+        have_last = false;   /* retry the same frame next loop */
+    }
+    return err;
 }
 
 static esp_err_t stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b)
@@ -1862,6 +1888,8 @@ static void stackchan_motion_task(void *arg)
         sc_animation_registry_find("listening");
 
     int64_t loop_start_us = 0;   /* previous loop's start, for period compensation */
+    int64_t prev_top_touch_ms = 0;
+    unsigned prev_led_failures = 0;
     while (1) {
         /* 25 Hz loop, period-compensated: the delay is what is left of
          * 40 ms after the last loop's work, not a fixed 40 ms on top of
@@ -1880,9 +1908,11 @@ static void stackchan_motion_task(void *arg)
             static int64_t gap_logged_us;   /* rate-limit the diagnostic itself */
             if (spent_ms > 80 && wait_from - gap_logged_us > 1000000) {
                 gap_logged_us = wait_from;
-                ESP_LOGW(TAG, "motion loop work %lld ms (wake armed %d, mode %d)",
+                ESP_LOGW(TAG, "motion loop work %lld ms (wake armed %d, mode %d, owner %d, call view %d, top %lld ms, led failures +%u)",
                          (long long)spent_ms, (int)muse_wakeword_armed(),
-                         (int)muse_state_mode(NULL));
+                         (int)muse_state_mode(NULL), (int)prev_owner,
+                         (int)muse_voice_call_view(), (long long)prev_top_touch_ms,
+                         s_led_write_failures - prev_led_failures);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(wait_ms));
@@ -1906,7 +1936,10 @@ static void stackchan_motion_task(void *arg)
         /* The top panel first, before this loop's servo and LED work:
          * a double tap ending a call is seen at once, and a single
          * tap clears the notification colour before this loop draws. */
+        int64_t top_touch_since_us = esp_timer_get_time();
         top_touch_poll(now);
+        prev_top_touch_ms = (esp_timer_get_time() - top_touch_since_us) / 1000;
+        prev_led_failures = s_led_write_failures;
 
         /* Check battery power on every loop, asleep or not, so a low percentage read while the screen is
          * dark still keeps torque off when it wakes. */
@@ -1986,10 +2019,11 @@ static void stackchan_motion_task(void *arg)
         bool stream_speaking = muse_voice_stream_audible() &&
                                !muse_voice_in_call() &&
                                (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING);
-        bool speaking_now = !call_ending &&
+        bool call_listening = muse_voice_call_view() == MUSE_VOICE_VIEW_LISTENING;
+        bool speaking_now = !call_ending && !call_listening &&
                             (mode == MUSE_MODE_SPEAKING || stream_speaking);
-        bool thinking_now = !call_ending && mode == MUSE_MODE_THINKING &&
-                            !stream_speaking;
+        bool thinking_now = !call_ending && !call_listening &&
+                            mode == MUSE_MODE_THINKING && !stream_speaking;
         bool mic_ring = muse_mic_ring_on();
         bool wake_turn = muse_state_wake_turn();
         bool wake_began = wake_armed && !prev_wake_armed;
@@ -2278,6 +2312,7 @@ static void stackchan_motion_task(void *arg)
          * orange), Thinking between them. A call is never a
          * lights-only push-to-talk turn, however it was started. */
         bool in_call = muse_voice_in_call();
+        s_led_dedupe = in_call || wake_armed || wake_turn;
         if ((call_ending && !call_ending_was) || (!in_call && in_call_was)) {
             /* One clean owner after hang-up: cancel any head plan or
              * Developer preview and clear every state latch, so
@@ -2321,7 +2356,7 @@ static void stackchan_motion_task(void *arg)
         }
         in_call_was = in_call;
         bool listening_now = !call_ending &&
-                             (mic_ring || mode == MUSE_MODE_LISTENING) &&
+                             (call_listening || mic_ring || mode == MUSE_MODE_LISTENING) &&
                              (in_call || (!wake_armed && !wake_turn &&
                                           !wake_ack_lit && !wake_curious_lit)) &&
                              !thinking_now && !speaking_now;
@@ -2866,10 +2901,18 @@ static void stackchan_motion_task(void *arg)
             }
         }
 
-        if (owner == SC_PRESENTATION_LISTENING && mode == MUSE_MODE_IDLE) {
-            /* The press itself, before the mode turns to listening:
-             * the same lights-only pulse, dim in quiet hours, black
-             * on a low or unread battery. */
+        if (owner == SC_PRESENTATION_LISTENING && mode != MUSE_MODE_LISTENING) {
+            /* The press itself before the mode turns to listening, or
+             * a call whose view says Listening while the mode is stale:
+             * the same blue pulse, dim in quiet hours, black on a low
+             * or unread battery. A call also eases to centre. */
+            if (in_call && !quiet_hours && !low_battery && !unread &&
+                listening_animation && listening_animation->live_pose) {
+                animation_pose_target(listening_animation,
+                                      (now - listening_since_us) / 1000,
+                                      listening_start_yaw, listening_start_pitch,
+                                      false, &target_yaw, &target_pitch);
+            }
             if (low_battery || unread) {
                 leds_pattern(0, 0, 0);
             } else {
@@ -3110,7 +3153,12 @@ static void stackchan_motion_task(void *arg)
                                 owner == SC_PRESENTATION_DEVELOPER || call_motion
                             ? 40 : 35;
             scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, speed, 0);
-            if (!pitch_check_stall(&target_pitch)) {
+            /* Feedback is a UART wait in the motion loop. State poses
+             * move slowly, so checking pitch stall every second loop
+             * (about 80 ms) keeps protection without making every
+             * call/wake loop wait for feedback. Muse's own quicker
+             * moves above still check every loop. */
+            if (tick % 2 != 0 || !pitch_check_stall(&target_pitch)) {
                 scs_write_pos(SERVO_ID_PITCH, (uint16_t)target_pitch, speed, 0);
             }
             sent_yaw = target_yaw;
@@ -3167,13 +3215,17 @@ static esp_err_t init(void)
     /* Initialize Servos UART (1 Mbps, GPIO 6 TX / GPIO 7 RX) */
     scs_uart_init();
 
-    /* Spawn background motion & LED task. Priority 4, below voice (6)
-     * and UI/chat (5) but above background work: at 2 a live wake
-     * capture could starve it long enough for curious to halt
-     * mid-travel, while the Developer preview played clean. */
-    BaseType_t res = xTaskCreateWithCaps(stackchan_motion_task, "stk_act", 4096, NULL, 4, &s_motion_task, MUSE_BIG_CAPS);
+    /* Spawn background motion & LED task on core 0 at priority 5.
+     * Voice (6), wake (5) and UI (5) share the audio core; leaving
+     * motion unpinned let it land there and starve for 632-1951 ms
+     * during calls, halting curious and delaying the blue Listening
+     * light. Core 0 carries chat/network work, and motion mostly
+     * waits on I2C/UART, so priority 5 there keeps its 40 ms cadence
+     * without pre-empting audio. */
+    BaseType_t res = xTaskCreatePinnedToCoreWithCaps(stackchan_motion_task, "stk_act", 4096, NULL, 5,
+                                                     &s_motion_task, 0, MUSE_BIG_CAPS);
     if (res != pdPASS) {
-        res = xTaskCreate(stackchan_motion_task, "stk_act", 4096, NULL, 4, &s_motion_task);
+        res = xTaskCreatePinnedToCore(stackchan_motion_task, "stk_act", 4096, NULL, 5, &s_motion_task, 0);
         if (res != pdPASS) {
             ESP_LOGW(TAG, "Failed to create Stack-Chan motion task");
         }
@@ -3305,9 +3357,17 @@ static void key_hold_follows(unsigned key)
  * key edge comes of it. */
 static void key_hold_sync(void)
 {
-    if (s_hold_applied != s_hold_wanted) {
-        s_hold_applied = muse_pmu_set_key_shutdown(s_hold_wanted) == ESP_OK ? s_hold_wanted : -1;
+    static int64_t retry_after_us;
+    if (s_hold_applied == s_hold_wanted) {
+        retry_after_us = 0;
+        return;
     }
+    int64_t now = esp_timer_get_time();
+    if (now < retry_after_us) {
+        return;   /* a timing-out PMU must not monopolise shared I2C */
+    }
+    s_hold_applied = muse_pmu_set_key_shutdown(s_hold_wanted) == ESP_OK ? s_hold_wanted : -1;
+    retry_after_us = s_hold_applied == s_hold_wanted ? 0 : now + 500000;
 }
 
 /* What one read saw while the latch is stale (its hold-off already
@@ -3330,6 +3390,10 @@ static unsigned stale_edges(unsigned key)
 static unsigned stale_keys_drain(void)
 {
     static bool logged;
+    static int64_t retry_after_us;
+    if (esp_timer_get_time() < retry_after_us) {
+        return 0;   /* back off: repeated stale drains starved motion/LEDs */
+    }
     unsigned key = 0, again = 0;
     int64_t at = 0;
     esp_err_t err = muse_pmu_poll_key_witnessed(&key);
@@ -3348,9 +3412,13 @@ static unsigned stale_keys_drain(void)
     if (err == ESP_OK) {
         s_keys_stale = logged = false;
         s_key_read_us = at;
-    } else if (!logged) {
-        logged = true;
-        ESP_LOGW(TAG, "power key's latch not emptied yet (%s): no press counts", esp_err_to_name(err));
+        retry_after_us = 0;
+    } else {
+        retry_after_us = esp_timer_get_time() + 250000;
+        if (!logged) {
+            logged = true;
+            ESP_LOGW(TAG, "power key's latch not emptied yet (%s): no press counts", esp_err_to_name(err));
+        }
     }
     return ev;
 }
@@ -3571,6 +3639,7 @@ static const muse_board_t s_board = {
     .talk_button = "power",
     .talk_hint = { LV_ALIGN_TOP_LEFT, 8, 8 },
     .talk_hint_call_button = true,
+    .speaker_volume_max_percent = 120,   /* display 0-100 maps linearly to internal 0-120 */
     .touch_talk = true,
     .frame_ms = 40,
     .init = init,

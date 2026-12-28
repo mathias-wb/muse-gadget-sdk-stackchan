@@ -134,6 +134,10 @@ typedef struct {
      * (stream_audio) at full volume, tenths of a dB, behind a peak limiter
      * (mg_boost_t). 0: none. */
     int speaker_boost_db10;
+    /* Internal speaker volume at displayed 100, as a percent. 0 means
+     * 100. Stack-Chan uses 120: displayed 50 sends internal 60 to the
+     * codec, and the part above codec 100 is bounded digital gain. */
+    int speaker_volume_max_percent;
     /* A small speaker that needs speech made loud for it: the speech
      * loudness chain (muse_spk_dsp.h: high-pass, compressor, -1 dBFS limiter)
      * on everything it plays, the musegadgets player's replies (stream_audio,

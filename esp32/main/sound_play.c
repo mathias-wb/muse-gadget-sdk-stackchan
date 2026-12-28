@@ -547,18 +547,19 @@ static void run(job_t *job)
 #define STREAM_MAX_BYTES (8 * 1024 * 1024)
 #define STREAM_OVERALL_US (10 * 60 * 1000000LL)
 #define STREAM_NO_GROWTH_US (90 * 1000000LL)   /* covers VM retry backoff on an overloaded piece */
-/* First-speech latency: sentence-level segments start after a 0.25 s first
- * phrase when TTS arrival proves at least 1.25x realtime headroom, else
- * 0.75 s. Later segments are 1 s, growing back to 2 s after any underrun:
- * at 0.5 s a short reply underran near its end because the next segment
- * was still being fetched and decoded while the current one played out.
+/* First-speech latency versus underruns: the first segment is 1 s and
+ * later segments are 2 s. A 0.25 s first segment underran for 850 ms
+ * when segment 2's fetch/decode arrived late, even though the first
+ * burst had looked faster than realtime; burst arrival does not prove
+ * sustained delivery. The deeper cushion costs at most the extra
+ * decoded audio already in hand on a fast reply.
  * Segments queue into the voice task's next slot while the current one
  * plays, and whole sentence jobs queue behind the running stream, so the
  * first sentence can speak while later sentences are still synthesizing. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
-#define STREAM_FIRST_FAST_FRAMES (SOUND_RATE / 4)       /* 0.25 s */
-#define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE * 3 / 4)   /* 0.75 s */
-#define STREAM_LATER_FRAMES (SOUND_RATE)                /* 1 s */
+#define STREAM_FIRST_FAST_FRAMES (SOUND_RATE)           /* 1 s */
+#define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE)           /* 1 s */
+#define STREAM_LATER_FRAMES (2 * SOUND_RATE)            /* 2 s */
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed
@@ -605,17 +606,8 @@ typedef struct {
 
 static size_t stream_segment_target(stream_t *st)
 {
-    if (st->next_seq == 0) {
-        if (!st->first_byte_us) return STREAM_FIRST_FAST_FRAMES;
-        int64_t elapsed = esp_timer_get_time() - st->first_byte_us;
-        size_t decoded = st->decoded_frames;   /* includes pending */
-        /* Headroom proven: decoded audio duration at least 1.25x elapsed. */
-        if (elapsed > 0 && (int64_t)decoded * 1000000LL >= elapsed * 5 * SOUND_RATE / 4)
-            return STREAM_FIRST_FAST_FRAMES;
-        if (st->pending_frames >= STREAM_FIRST_FAST_FRAMES) return STREAM_FIRST_SLOW_FRAMES;
-        return STREAM_FIRST_FAST_FRAMES;
-    }
-    return st->underruns ? STREAM_SEGMENT_FRAMES : STREAM_LATER_FRAMES;
+    if (st->next_seq == 0) return STREAM_FIRST_FAST_FRAMES;
+    return STREAM_LATER_FRAMES;
 }
 
 static void stream_sync_segments(stream_t *st)
