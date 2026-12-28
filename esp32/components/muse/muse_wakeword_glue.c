@@ -533,6 +533,14 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
                  run_before, (unsigned)peak_rms_before);
     }
     in.event = ww_runner_feed(s_runner, pcm, MUSE_AUDIO_CHUNK);
+    if (in.event == WW_EVENT_WAKE &&
+        muse_wakeword_core_state(&s_core) == MUSE_WW_IDLE) {
+        /* The wake phrase itself must not open the capture through
+         * the filter's hangover: speech after the wake confirms
+         * afresh, and a wake with no command cancels unsent. */
+        muse_wakeword_voiced_filter_reset(&s_voiced_filter);
+        in.voiced = false;
+    }
     return in;
 }
 

@@ -181,18 +181,25 @@ void muse_wakeword_energy_levels(const int16_t *pcm, size_t frames,
  * End-of-speech onset filter. A click can ring above the energy
  * threshold for several 20 ms chunks, so three voiced chunks are not
  * enough to call it speech resuming. Resumed speech must sustain ten
- * chunks (200 ms) without decaying below half of the run's peak RMS,
- * while a fresh capture may confirm in three so a short first command
- * still starts. A
- * chunk whose peak is over twelve times its RMS is treated as an
+ * voiced chunks without decaying below half of the run's slowly
+ * decaying peak RMS, while a fresh capture may confirm in three so a
+ * short first command still starts. Real speech is not ten
+ * consecutive chunks over one RMS threshold: syllables dip under it,
+ * so a candidate may bridge gaps of up to four quiet chunks, and a
+ * candidate that reaches the confirm count on a quiet syllable gets
+ * a short window for a louder one instead of restarting at once.
+ * A chunk whose peak is over twelve times its RMS is treated as an
  * impulse, not a voiced chunk. Once confirmed, speech stays active
- * through gaps under three chunks, so ordinary word gaps do not make
- * the trailing-silence timer flicker. The pre-roll covers the onset
- * delay at capture start.
+ * through gaps under fifteen chunks (300 ms), so ordinary word gaps
+ * do not make the trailing-silence timer flicker; a click after that
+ * hangover still faces the strict ten-chunk onset. The pre-roll
+ * covers the onset delay at capture start.
  */
 #define MUSE_WAKEWORD_VOICED_CONFIRM_CHUNKS 10
 #define MUSE_WAKEWORD_VOICED_START_CHUNKS 3
-#define MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS 3
+#define MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS 15
+#define MUSE_WAKEWORD_VOICED_GAP_CHUNKS 4
+#define MUSE_WAKEWORD_VOICED_WINDOW_CHUNKS 10
 typedef struct {
     unsigned run_chunks;
     unsigned quiet_chunks;
@@ -220,34 +227,58 @@ static inline bool muse_wakeword_voiced_filter_tick(muse_wakeword_voiced_filter_
     }
     bool voiced = rms >= rms_threshold && peak <= rms * 12;
     if (!voiced) {
-        f->run_chunks = 0;
-        f->peak_rms = 0;
-        if (f->active && ++f->quiet_chunks >= MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS) {
-            f->active = false;
+        if (f->active) {
+            if (++f->quiet_chunks >= MUSE_WAKEWORD_VOICED_RELEASE_CHUNKS) {
+                f->active = false;
+                f->quiet_chunks = 0;
+            }
+            return f->active;
+        }
+        /* A candidate bridges brief syllable dips; only a longer gap
+         * ends it, so resumed speech need not be ten consecutive
+         * chunks over the threshold. */
+        if (f->run_chunks && ++f->quiet_chunks > MUSE_WAKEWORD_VOICED_GAP_CHUNKS) {
+            f->run_chunks = 0;
+            f->peak_rms = 0;
             f->quiet_chunks = 0;
         }
-        return f->active;
+        return false;
     }
     f->quiet_chunks = 0;
     if (f->active) {
         return true;
     }
+    if (confirm_chunks == 0) {
+        confirm_chunks = 1;
+    }
     f->run_chunks++;
     if (rms > f->peak_rms) {
         f->peak_rms = rms;
-    }
-    if (f->run_chunks >= confirm_chunks && rms * 2 < f->peak_rms) {
-        /* A decaying run that failed to confirm must not poison the
-         * next onset with its peak: start a fresh candidate here. */
-        f->run_chunks = 1;
-        f->peak_rms = rms;
-        return false;
+    } else {
+        /* Let a loud first syllable fade slowly, so quieter sustained
+         * speech is not judged against it forever. A click's ringing
+         * falls far faster than this and still fails the half-peak
+         * check below. */
+        f->peak_rms -= f->peak_rms / 64;
     }
     if (f->run_chunks >= confirm_chunks && rms * 2 >= f->peak_rms) {
         f->active = true;
         f->run_chunks = 0;
         f->peak_rms = 0;
         return true;
+    }
+    unsigned window_chunks = confirm_chunks <= MUSE_WAKEWORD_VOICED_START_CHUNKS
+                                 ? 0
+                                 : MUSE_WAKEWORD_VOICED_WINDOW_CHUNKS;
+    if (f->run_chunks >= confirm_chunks + window_chunks) {
+        /* A whole window under half the decayed peak is a decaying
+         * run, not speech: it must not poison the next onset with
+         * its peak, so start a fresh candidate here. Sustained
+         * quieter speech confirms from this fresh candidate. A
+         * capture start gets no window, so a short command with a
+         * loud onset still confirms promptly. */
+        f->run_chunks = 1;
+        f->peak_rms = rms;
     }
     return false;
 }

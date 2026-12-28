@@ -26,6 +26,7 @@ class StackChanWakeWordTest(unittest.TestCase):
         glue = read("components", "muse", "muse_wakeword_glue.c")
         self.assertIn("muse_wakeword_voiced_filter_tick", glue)
         self.assertIn("ignored short voiced run", glue)
+        self.assertIn("wake phrase itself must not open the capture", glue)
         self.assertIn("end of speech", glue)
         voice = read("components", "muse", "muse_voice.c")
         self.assertIn("can_record(synthetic)", voice)
@@ -60,19 +61,63 @@ int main(void) {
         assert(!muse_wakeword_voiced_filter_tick(&f, rms, rms * 2, 512, 10));
     }
     assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
-    /* Sustained speech confirms on the tenth chunk and bridges a
-     * two-chunk word gap, then releases after three quiet chunks. */
+    /* Sustained speech confirms on the tenth chunk and bridges word
+     * gaps inside the 300 ms hangover, then releases. */
     memset(&f, 0, sizeof(f));
     for (int i = 0; i < 9; i++) {
         assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
     }
     assert(muse_wakeword_voiced_filter_tick(&f, 1100, 3300, 512, 10));
-    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
-    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    for (int i = 0; i < 14; i++) {
+        assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    }
     assert(muse_wakeword_voiced_filter_tick(&f, 1000, 3000, 512, 10));
-    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
-    assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    for (int i = 0; i < 14; i++) {
+        assert(muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    }
     assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    /* Continuous speech after a longer dip: syllables vary and dip
+     * under the threshold, so resumed speech confirms from ten
+     * voiced chunks with brief gaps, not ten consecutive chunks. */
+    memset(&f, 0, sizeof(f));
+    {
+        static const uint32_t speech[] = {
+            2400, 1800, 700, 100, 100, 1600, 900, 2200, 600, 100,
+            100, 100, 1400, 800, 2000, 700, 100, 1500, 1000, 1800,
+        };
+        int confirmed = -1;
+        for (unsigned i = 0; i < sizeof(speech) / sizeof(speech[0]); i++) {
+            if (muse_wakeword_voiced_filter_tick(&f, speech[i], speech[i] * 3, 512, 10)) {
+                confirmed = (int)i;
+                break;
+            }
+        }
+        assert(confirmed >= 0 && confirmed < 20);
+    }
+    /* A loud first syllable then quieter sustained speech still
+     * confirms, from the fresh candidate if not the first window. */
+    memset(&f, 0, sizeof(f));
+    {
+        int confirmed = -1;
+        for (int i = 0; i < 40; i++) {
+            uint32_t rms = i == 0 ? 3200 : 900;
+            if (muse_wakeword_voiced_filter_tick(&f, rms, rms * 3, 512, 10)) {
+                confirmed = i;
+                break;
+            }
+        }
+        assert(confirmed >= 0 && confirmed < 40);
+    }
+    /* A candidate separated by a longer gap does not accumulate. */
+    memset(&f, 0, sizeof(f));
+    for (int i = 0; i < 9; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
+    }
+    for (int i = 0; i < 5; i++) {
+        assert(!muse_wakeword_voiced_filter_tick(&f, 100, 200, 512, 10));
+    }
+    assert(f.run_chunks == 0);
+    assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 10));
     /* An impulse chunk does not start a run. */
     memset(&f, 0, sizeof(f));
     assert(!muse_wakeword_voiced_filter_tick(&f, 1000, 20000, 512, 10));
@@ -82,6 +127,22 @@ int main(void) {
     assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 3));
     assert(!muse_wakeword_voiced_filter_tick(&f, 1200, 3600, 512, 3));
     assert(muse_wakeword_voiced_filter_tick(&f, 1100, 3300, 512, 3));
+    /* A loud onset then quieter speech still starts promptly. */
+    memset(&f, 0, sizeof(f));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 3200, 9600, 512, 3));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
+    assert(!muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
+    assert(muse_wakeword_voiced_filter_tick(&f, 900, 2700, 512, 3));
+    /* An exponentially decaying ring does not confirm either. */
+    memset(&f, 0, sizeof(f));
+    {
+        uint32_t rms = 4000;
+        for (int i = 0; i < 12; i++) {
+            assert(!muse_wakeword_voiced_filter_tick(&f, rms, rms * 2, 512, 10));
+            rms = rms * 9 / 10;
+        }
+    }
     return 0;
 }
 '''
