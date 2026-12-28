@@ -73,6 +73,14 @@
 
 #define TAG "stackchan"
 
+/* Four-row LVGL strips: two 320x4 RGB565 buffers take 2,560 bytes each of
+ * internal DMA RAM, saving 7,680 bytes against ten-row strips. This is a
+ * board constant because the BSP's CONFIG_BSP_LCD_DRAW_BUF_HEIGHT range
+ * starts at 10, so setting that symbol to 4 would be clamped. The matching
+ * SPI transaction cap means direct panel blits must also stay within four
+ * rows; LVGL's partial rendering already does. */
+#define STACKCHAN_DRAW_BUF_HEIGHT 4
+
 #define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms */
 /* A press is reported within this long of its start (muse_board_t.poll_buttons), 250 ms as pairing's settle
  * time was (pairing now orders a press by where the key was last seen up, muse_pmu_poll_key): one latched longer
@@ -3166,7 +3174,7 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 
 /* The steps of the BSP's bsp_display_start_with_config(), through its public
  * calls, so the board holds the touch panel's handle for touch_read. Two
- * 6.4 KB internal DMA buffers, not the BSP's default full-height one; its
+ * 2.56 KB internal DMA strip buffers, not the BSP's default full-height one; its
  * LVGL port supplies byte swapping and the panel/touch orientation. */
 static lv_display_t *display_start(lv_indev_t **touch)
 {
@@ -3180,7 +3188,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
     esp_lcd_panel_handle_t panel;
     esp_lcd_panel_io_handle_t io;
     const bsp_display_config_t panel_cfg = {
-        .max_transfer_sz = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT * sizeof(uint16_t),
+        .max_transfer_sz = BSP_LCD_H_RES * STACKCHAN_DRAW_BUF_HEIGHT * sizeof(uint16_t),
     };
     if (bsp_display_new(&panel_cfg, &panel, &io) != ESP_OK) {
         return NULL;
@@ -3189,7 +3197,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io,
         .panel_handle = panel,
-        .buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
+        .buffer_size = BSP_LCD_H_RES * STACKCHAN_DRAW_BUF_HEIGHT,
         .double_buffer = true,
         .hres = BSP_LCD_H_RES,
         .vres = BSP_LCD_V_RES,

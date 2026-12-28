@@ -50,7 +50,9 @@ CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=n
 CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 
-# Keep the BSP's SPI transfer allocation and our LVGL buffers small.
+# Keep the BSP's own draw-buffer setting at its minimum. The board uses a
+# local four-row strip height instead, because this symbol's range starts
+# at 10 and a value of 4 here would be clamped.
 CONFIG_BSP_LCD_DRAW_BUF_HEIGHT=10
 CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=y
 
