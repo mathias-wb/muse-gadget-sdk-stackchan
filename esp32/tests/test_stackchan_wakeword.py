@@ -7,10 +7,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def read(*p): return (ROOT.joinpath(*p)).read_text()
 
 class StackChanWakeWordTest(unittest.TestCase):
-    def test_overlay_low_sensitivity_quiet_and_timeouts(self):
+    def test_overlay_high_sensitivity_quiet_and_timeouts(self):
         cfg = read("devices", "sdkconfig.muse-m5stack-stackchan-wakeword")
         for line in [
-            "CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y",
+            "CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y",
             "CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=5000",
             "CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000",
             "CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS=15000",

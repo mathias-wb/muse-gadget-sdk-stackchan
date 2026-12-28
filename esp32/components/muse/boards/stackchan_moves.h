@@ -165,13 +165,16 @@ typedef struct {
     int64_t down_since_us;
 } sc_top_touch_t;
 
-/* Feed one OUTPUT1 sample. True once, on the release that completes a tap. */
-bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us);
+/* Feed one OUTPUT1 sample. True once, on the release that completes a tap.
+ * head_moving (a live call's Listening/Speaking animation): the panel
+ * travels under the finger, so a tap may drift across all three zones
+ * and still count; at rest that drift is a swipe, not a tap. */
+bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us, bool head_moving);
 
 /* Two taps whose second contact begins within this long of the first tap's
  * release are a double tap. A single tap is held back for that long (longer
  * while a possible second contact is still down) so it can be told apart. */
-#define SC_TOP_DOUBLE_TAP_GAP_US 500000
+#define SC_TOP_DOUBLE_TAP_GAP_US 800000
 #define SC_TOP_TAP_MAX_US        700000
 
 typedef enum {

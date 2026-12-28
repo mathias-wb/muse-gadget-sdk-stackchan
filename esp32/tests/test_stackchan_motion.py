@@ -2825,7 +2825,7 @@ static void top_touch_clears(void) {
     loops(2);
     g_top_touch_fail = false;
     g_top_touch = 0x00;
-    loops(15);
+    loops(22);   /* past the 800 ms double-tap gap */
     /* That release completed a real tap (the contact was seen, then let
      * go), so the colour is gone now. Light it again and tap cleanly. */
     assert(last_led(0) == 0);
@@ -2838,7 +2838,7 @@ static void top_touch_clears(void) {
     int at = g_nwrites;
     loops(2);
     assert(last_led(0) > 0);   /* held for the double-tap gap */
-    loops(15);
+    loops(22);
     assert(count(at, LED) >= 1 && last_led(at) == 0);
     loops(5);
     assert(last_led(at) == 0);   /* stays cleared */
@@ -2855,6 +2855,18 @@ static void top_touch_clears(void) {
     loops(15);
     assert(g_call_toggles == 1);
     assert(last_led(0) > 0);
+    /* In a call the head moves under the finger: taps drifting
+     * across all three zones still double-tap, so the call can end. */
+    g_in_call = true;
+    for (int i = 0; i < 2; i++) {
+        g_top_touch = 0x02; loops(2);
+        g_top_touch = 0x08; loops(1);
+        g_top_touch = 0x20; loops(1);
+        g_top_touch = 0x00; loops(2);
+    }
+    loops(5);
+    assert(g_call_toggles == 2);
+    g_in_call = false;
     /* A tap mid-animation stops the head move too, not only its light. */
     const char *why2 = NULL;
     assert(stackchan_animation_run_id("nod", &why2) == ESP_OK);

@@ -941,17 +941,25 @@ static void top_tap_single(void)
              animation_was_on ? ", animation stopped" : "");
 }
 
-/* One poll of the head touch panel (motion task, so the LEDs keep one
- * writer). In a calls build a double tap starts or ends conversation
- * mode, so a single tap waits out the double-tap gap before clearing;
- * without live calls a tap clears at once, as before. A failed read is
- * no sample, never a release, so a bus hiccup cannot invent a tap. */
+/* One poll of the head touch panel, at the top of the motion loop so
+ * a tap is seen before that loop's servo and LED work, not after it.
+ * In a calls build a double tap starts or ends conversation mode, so
+ * a single tap waits out the double-tap gap before clearing; without
+ * live calls a tap clears at once, as before. A failed read is no
+ * sample, never a release, so a bus hiccup cannot invent a tap. The
+ * panel is not polled dark: a tap there neither clears nor toggles,
+ * and any half-finished double tap is dropped, not completed on wake. */
 static void top_touch_poll(int64_t now)
 {
     static sc_top_touch_t touch;
     static sc_top_tap_classifier_t classifier;
     static bool failed_logged;
     if (!s_si12t_dev) {
+        return;
+    }
+    if (muse_state_asleep() || muse_state_mode(NULL) == MUSE_MODE_OFF) {
+        memset(&touch, 0, sizeof(touch));
+        classifier.pending = false;
         return;
     }
     uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
@@ -964,12 +972,26 @@ static void top_touch_poll(int64_t now)
         return;
     }
     failed_logged = false;
-    if (classifier.pending && now - classifier.pending_since_us > 1500000) {
-        /* The screen slept through the gap (this poll does not run
-         * dark): that tap is stale, not a clear on wake. */
+    if (classifier.pending && now - classifier.pending_since_us > 2000000) {
+        /* Polls were missed for longer than a double tap can span:
+         * that tap is stale, not a clear or a toggle now. */
         classifier.pending = false;
     }
-    bool tap = sc_top_touch_tap(&touch, output, now);
+    /* A live call's head is moving under the finger (Listening and
+     * Speaking poses), so its taps may drift across all three zones. */
+    bool in_call = muse_voice_in_call();
+    bool was_down = touch.down;
+    int samples = touch.samples, peak = touch.peak;
+    int span = was_down ? touch.max_zone - touch.min_zone : 0;
+    int64_t down_since = touch.down_since_us;
+    bool tap = sc_top_touch_tap(&touch, output, now, in_call);
+    if (was_down && !touch.down && peak >= 2) {
+        /* Every firm contact's verdict, so a double tap that does
+         * not toggle says why in the log instead of failing silent. */
+        ESP_LOGI(TAG, "top touch contact: %s (samples %d, peak %d, zones %d, %lld ms%s)",
+                 tap ? "tap" : "not a tap", samples, peak, span + 1,
+                 (long long)((now - down_since) / 1000), in_call ? ", in call" : "");
+    }
 #if CONFIG_MUSE_REALTIME_VOICE
     sc_top_tap_action_t action = sc_top_tap_classify(&classifier, tap, touch.down_since_us,
                                                      touch.down, touch.down_since_us, now);
@@ -1855,6 +1877,11 @@ static void stackchan_motion_task(void *arg)
         float secs_in_mode = 0.0f;
         muse_mode_t mode = muse_state_mode(&secs_in_mode);
 
+        /* The top panel first, before this loop's servo and LED work:
+         * a double tap ending a call is seen at once, and a single
+         * tap clears the notification colour before this loop draws. */
+        top_touch_poll(now);
+
         /* Check battery power on every loop, asleep or not, so a low percentage read while the screen is
          * dark still keeps torque off when it wakes. */
         muse_power_t power = muse_state_power();
@@ -2317,10 +2344,6 @@ static void stackchan_motion_task(void *arg)
             idle_led_ticks = 0;
             prev_mode = mode;
         }
-
-        /* A tap on top clears the notification colour before this loop
-         * draws it again. */
-        top_touch_poll(now);
 
         /* One owner for this loop's head and LEDs
          * (stackchan_animations/presentation.h). Only that owner renders below;

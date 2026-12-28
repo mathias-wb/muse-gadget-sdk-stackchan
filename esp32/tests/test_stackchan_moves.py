@@ -253,44 +253,52 @@ static void celebration(void) {
 static void top_touch(void) {
     sc_top_touch_t t;
     memset(&t, 0, sizeof(t));
-    assert(!sc_top_touch_tap(&t, 0x00, 0));
-    assert(!sc_top_touch_tap(&t, 0x04, 0));          /* middle zone, strength 1 */
-    assert(!sc_top_touch_tap(&t, 0x08, 40 * MS));    /* middle, strength 2 */
-    assert(sc_top_touch_tap(&t, 0x00, 120 * MS));    /* released: a tap */
-    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS));   /* once only */
+    assert(!sc_top_touch_tap(&t, 0x00, 0, false));
+    assert(!sc_top_touch_tap(&t, 0x04, 0, false));          /* middle zone, strength 1 */
+    assert(!sc_top_touch_tap(&t, 0x08, 40 * MS, false));    /* middle, strength 2 */
+    assert(sc_top_touch_tap(&t, 0x00, 120 * MS, false));    /* released: a tap */
+    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS, false));   /* once only */
 
     memset(&t, 0, sizeof(t));
-    assert(!sc_top_touch_tap(&t, 0x02, 0));
-    assert(!sc_top_touch_tap(&t, 0x00, 40 * MS));    /* one sample: noise, not a tap */
+    assert(!sc_top_touch_tap(&t, 0x02, 0, false));
+    assert(!sc_top_touch_tap(&t, 0x00, 40 * MS, false));    /* one sample: noise, not a tap */
 
     memset(&t, 0, sizeof(t));
-    assert(!sc_top_touch_tap(&t, 0x04, 0));          /* weak burst, strength 1 */
-    assert(!sc_top_touch_tap(&t, 0x04, 80 * MS));
-    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS));   /* untouched noise: no tap */
+    assert(!sc_top_touch_tap(&t, 0x04, 0, false));          /* weak burst, strength 1 */
+    assert(!sc_top_touch_tap(&t, 0x04, 80 * MS, false));
+    assert(!sc_top_touch_tap(&t, 0x00, 160 * MS, false));   /* untouched noise: no tap */
 
     memset(&t, 0, sizeof(t));
-    assert(!sc_top_touch_tap(&t, 0x20, 0));          /* right zone, strength 2 */
-    assert(!sc_top_touch_tap(&t, 0x20, 400 * MS));
-    assert(!sc_top_touch_tap(&t, 0x00, 900 * MS));   /* a long pet */
+    assert(!sc_top_touch_tap(&t, 0x20, 0, false));          /* right zone, strength 2 */
+    assert(!sc_top_touch_tap(&t, 0x20, 400 * MS, false));
+    assert(!sc_top_touch_tap(&t, 0x00, 900 * MS, false));   /* a long pet */
 
     memset(&t, 0, sizeof(t));
-    assert(!sc_top_touch_tap(&t, 0x02, 0));          /* left, strength 2 */
-    assert(!sc_top_touch_tap(&t, 0x08, 80 * MS));    /* middle */
-    assert(!sc_top_touch_tap(&t, 0x20, 160 * MS));   /* right: a swipe */
-    assert(!sc_top_touch_tap(&t, 0x00, 240 * MS));
+    assert(!sc_top_touch_tap(&t, 0x02, 0, false));          /* left, strength 2 */
+    assert(!sc_top_touch_tap(&t, 0x08, 80 * MS, false));    /* middle */
+    assert(!sc_top_touch_tap(&t, 0x20, 160 * MS, false));   /* right: a swipe */
+    assert(!sc_top_touch_tap(&t, 0x00, 240 * MS, false));
+
+    /* The same drift while the head moves in a call is a tap: the
+     * panel travels under the finger. */
+    memset(&t, 0, sizeof(t));
+    assert(!sc_top_touch_tap(&t, 0x02, 0, true));
+    assert(!sc_top_touch_tap(&t, 0x08, 80 * MS, true));
+    assert(!sc_top_touch_tap(&t, 0x20, 160 * MS, true));
+    assert(sc_top_touch_tap(&t, 0x00, 240 * MS, true));
 
     memset(&t, 0, sizeof(t));
-    assert(!sc_top_touch_tap(&t, 0x08, 0));
-    assert(!sc_top_touch_tap(&t, 0x21, 80 * MS));    /* strongest zone wins: right */
-    assert(sc_top_touch_tap(&t, 0x00, 160 * MS));    /* neighbour drift still taps */
+    assert(!sc_top_touch_tap(&t, 0x08, 0, false));
+    assert(!sc_top_touch_tap(&t, 0x21, 80 * MS, false));    /* strongest zone wins: right */
+    assert(sc_top_touch_tap(&t, 0x00, 160 * MS, false));    /* neighbour drift still taps */
 
     /* Single against double: a lone tap is held for the gap, then single. */
     sc_top_tap_classifier_t c;
     memset(&c, 0, sizeof(c));
     assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
-    assert(sc_top_tap_classify(&c, false, 0, false, 0, 600 * MS) == SC_TOP_TAP_NONE);
-    assert(sc_top_tap_classify(&c, false, 0, false, 0, 640 * MS) == SC_TOP_TAP_SINGLE);
-    assert(sc_top_tap_classify(&c, false, 0, false, 0, 700 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 900 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 940 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1000 * MS) == SC_TOP_TAP_NONE);
 
     /* A second tap beginning inside the gap is a double, even released
      * after it; the held single never fires. */
@@ -306,12 +314,18 @@ static void top_touch(void) {
     assert(sc_top_tap_classify(&c, false, 0, true, 300 * MS, 900 * MS) == SC_TOP_TAP_NONE);
     assert(sc_top_tap_classify(&c, false, 0, true, 300 * MS, 1040 * MS) == SC_TOP_TAP_SINGLE);
 
+    /* A second tap beginning 680 ms after the first release is
+     * still a double: the gap is a forgiving 800 ms. */
+    memset(&c, 0, sizeof(c));
+    assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, true, 800 * MS, false, 800 * MS, 920 * MS) == SC_TOP_TAP_DOUBLE);
+
     /* Two taps further apart are two singles. */
     memset(&c, 0, sizeof(c));
     assert(sc_top_tap_classify(&c, true, 0, false, 0, 120 * MS) == SC_TOP_TAP_NONE);
-    assert(sc_top_tap_classify(&c, false, 0, true, 800 * MS, 840 * MS) == SC_TOP_TAP_SINGLE);
-    assert(sc_top_tap_classify(&c, true, 800 * MS, false, 800 * MS, 920 * MS) == SC_TOP_TAP_NONE);
-    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1460 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, false, 0, true, 1000 * MS, 1040 * MS) == SC_TOP_TAP_SINGLE);
+    assert(sc_top_tap_classify(&c, true, 1000 * MS, false, 1000 * MS, 1120 * MS) == SC_TOP_TAP_NONE);
+    assert(sc_top_tap_classify(&c, false, 0, false, 0, 1960 * MS) == SC_TOP_TAP_SINGLE);
 }
 
 

@@ -454,7 +454,7 @@ sc_top_tap_action_t sc_top_tap_classify(sc_top_tap_classifier_t *c, bool tap,
     return SC_TOP_TAP_SINGLE;
 }
 
-bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us)
+bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us, bool head_moving)
 {
     int zone = -1, strength = 0;
     for (int i = 0; i < 3; i++) {
@@ -470,7 +470,7 @@ bool sc_top_touch_tap(sc_top_touch_t *t, uint8_t output1, int64_t now_us)
         }
         bool tap = t->samples >= 2 && t->peak >= 2 &&
                    now_us - t->down_since_us <= SC_TOP_TAP_MAX_US &&
-                   t->max_zone - t->min_zone <= 1;
+                   t->max_zone - t->min_zone <= (head_moving ? 2 : 1);
         t->down = false;
         t->samples = 0;
         t->peak = 0;

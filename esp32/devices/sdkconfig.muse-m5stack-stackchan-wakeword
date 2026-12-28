@@ -18,10 +18,12 @@
 # Compiling it in never starts listening: Settings > Sound > Wake word
 # (or serial wake.on) is the persisted opt-in, off by default.
 
-# Fewest false wakes first on a desk robot near conversation/TV. The SDK
-# measurements behind Low are about 0.3 false wakes/hour and 71% caught
-# on synthetic held-out speech; real voices still need hardware testing.
-CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW=y
+# Easiest triggering first: on hardware, Low caught only about one in
+# two of the owner's "Hey Muse"s. The SDK measurements behind High are
+# about 1.4 false wakes/hour and 80% caught on synthetic held-out
+# speech, against Low's 0.3/hour and 71%; a false wake with no speech
+# after it cancels and uploads nothing.
+CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y
 # No speech within 5 s: cancel, upload nothing. Then 2 s trailing
 # silence ends the note, so a natural pause mid-request does not cut it
 # short; 15 s hard cap, same as push-to-talk.

@@ -118,8 +118,9 @@ shows a mic icon while listening is on (lit while actively listening,
 dim while paused by playback, push-to-talk or resting; quiet hours do not pause it).
 
 Stack-Chan's overlay
-(`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses Low
-sensitivity (fewest false wakes), a 5 s no-speech cancel that uploads
+(`devices/sdkconfig.muse-m5stack-stackchan-wakeword`) chooses High
+sensitivity (easiest triggering: Low caught only about one in two of
+the owner's "Hey Muse"s on hardware), a 5 s no-speech cancel that uploads
 nothing, 2 s trailing silence (a natural pause mid-request does not
 cut it short), the 15 s capture cap, quiet hours
 22:00-07:00 local time by default, and Wi-Fi static TX buffers 8 to 5
@@ -151,8 +152,8 @@ Detection is on-device (`hey_muse.pte`, ExecuTorch ESP-NN). Audio leaves
 only after a wake plus speech, as the same voice note push-to-talk
 sends, including at most 1 s pre-roll (so it includes "Hey Muse"). A
 false wake with no speech sends nothing; a false wake followed by
-conversation can upload one note, which Low sensitivity and the 5 s
-cancel reduce but do not eliminate. While listening is on, including
+conversation can upload one note, which the 5 s
+cancel reduces but does not eliminate. While listening is on, including
 quiet hours, mic/codecs stay powered, so battery life is much shorter.
 
 On a wake outside quiet hours, the screen wakes with
@@ -282,10 +283,12 @@ reprograms a Grove stranger at that address). A short firm tap, contact
 seen in at least two polls, reaching strength 2 (weak strength-1 bursts
 happen untouched and do not count), and released within 700 ms without
 travelling across
-all three zones, clears Muse's explicit LED colour: the yellow Feed
+all three zones (in a live call the head moves under the finger, so
+that drift still counts as a tap there), clears Muse's explicit LED
+colour: the yellow Feed
 notification, the green build-ready light, or any manual colour, and
 any named animation running over it. In a calls build the single tap
-waits out the 500 ms double-tap gap first: a second tap beginning inside
+waits out the 800 ms double-tap gap first: a second tap beginning inside
 it toggles conversation mode instead (start, or end a running call), and
 the notification stays. A long
 pet and a full swipe do not clear it. The tap moves nothing and makes no
