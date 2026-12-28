@@ -830,6 +830,13 @@ static void unit_gate(void)
     muse_vc_gate_playout(&g, loud, 320, 30000000, 100000);
     assert(muse_vc_gate_audible(&g, 30000000) && muse_vc_gate_audible(&g, 30000000 + 100000 + 20000 + 300000 - 1));
     assert(!muse_vc_gate_audible(&g, 30000000 + 100000 + 20000 + 300000));
+    /* Presenting (the Speaking lights) ends with playback itself, before
+     * the microphone settle tail that audible includes. */
+    assert(muse_vc_gate_presenting(&g, 30000000 + 100000 + 20000 - 1));
+    assert(!muse_vc_gate_presenting(&g, 30000000 + 100000 + 20000));
+    assert(muse_vc_gate_audible(&g, 30000000 + 100000 + 20000));
+    muse_vc_gate_flush(&g, 30000000);
+    assert(!muse_vc_gate_presenting(&g, 30000000));   /* dropped playback: lights end at once */
     /* A reply shorter than the hold: open once it has played, plus the tail, as half duplex. */
     muse_vc_gate_init(&g, true, 300000);
     muse_vc_gate_set_converge(&g, 1000000);

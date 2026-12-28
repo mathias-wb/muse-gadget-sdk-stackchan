@@ -922,7 +922,7 @@ static void cleanup_stale_answer(void)
     int64_t old_end = end_calls_for(old_id).at(0).id;
     poll(1, 10 * 1000000LL);
     assert(count("media") == 1);
-    poll(1, 2 * 1000000LL);   /* past the answer deadline: reset, and the new call starts */
+    poll(1, 6 * 1000000LL);   /* past the 15 s answer deadline: reset, and the new call starts */
     assert(count("reset", old_end) == 1);
     int64_t fresh_media = media_id();
     assert(fresh_media != id);
@@ -1026,7 +1026,7 @@ static void no_answer(void)
     assert(muse_voice_call_busy());
     poll(1, 10000);
     assert(count("reset", id) == 1 && count("end_call") == 1);
-    poll_expect_drop(11 * 1000000LL);   /* the end-call never answered either: the connection goes */
+    poll_expect_drop(16 * 1000000LL);   /* the end-call never answered within 15 s either: the connection goes */
     assert(count("reset", end_call_id()) == 1);
     char text[96];
     expect_event(MUSE_VOICE_CALL_EV_ENDED, text);
@@ -1557,7 +1557,7 @@ static void cleanup_gate_inflight(void)
         poll(3);
         assert(count("media") == 1 && end_calls_for(old_id).size() == 1);
         if (variant == 0) {
-            poll(1, 11 * 1000000LL);   /* no answer in time */
+            poll(1, 16 * 1000000LL);   /* no answer within the 15 s wait */
             assert(count("reset", ends[0].id) == 1);
         } else {
             answer_end(ends[0].id, 503);
@@ -3603,7 +3603,8 @@ static void hands_free_working(void)
     assert(!muse_voice_call_working());   /* the caller talking, no turn yet */
     line(id, ev_turn("s1", "i1"));
     poll();
-    assert(!muse_voice_call_working());   /* about to answer: still LISTENING */
+    assert(muse_voice_call_working());    /* awaiting the reply (a tool fetch is silent): THINKING */
+    assert(muse_voice_call_awaiting_reply() && !muse_voice_call_user_speaking());
     line(id, "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"r1\"}}");
     line(id, "{\"type\":\"response.done\",\"event_id\":\"e\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}");
     poll();
@@ -3628,7 +3629,7 @@ static void hands_free_working(void)
     assert(!muse_voice_call_working());
     line(id, ev_turn("s3", "i3"));
     poll();
-    assert(!muse_voice_call_working());   /* a new turn waits for its reply again */
+    assert(muse_voice_call_working() && muse_voice_call_awaiting_reply());   /* a new turn waits, thinking */
     line(id, "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"r3\"}}");
     line(id, "{\"type\":\"response.done\",\"event_id\":\"e\",\"response\":{\"id\":\"r3\",\"status\":\"cancelled\"}}");
     poll();
@@ -3655,12 +3656,12 @@ static void hands_free_interrupted_settle(void)
     line(id, "{\"type\":\"hatch.voice.turn_settled\",\"event_id\":\"e\",\"response_message_id\":\"s1\","
              "\"async_handoffs_pending\":0}");
     poll();
-    assert(!muse_voice_call_working());   /* s2 kept, but not answered by r1 */
+    assert(muse_voice_call_working() && muse_voice_call_awaiting_reply());   /* s2 kept, awaiting its reply */
     line(id, "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"rx\","
              "\"submission_message_id\":\"s1\"}}");   /* older work speaking first */
     line(id, "{\"type\":\"response.done\",\"event_id\":\"e\",\"response\":{\"id\":\"rx\",\"status\":\"completed\"}}");
     poll();
-    assert(!muse_voice_call_working());   /* not s2's answer */
+    assert(muse_voice_call_working());    /* s2 still open and awaiting: not retired by rx */
     line(id, "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"r2\","
              "\"submission_message_id\":\"s2\"}}");
     line(id, "{\"type\":\"response.done\",\"event_id\":\"e\",\"response\":{\"id\":\"r2\",\"status\":\"completed\"}}");
@@ -3696,7 +3697,7 @@ static void hands_free_early_media_and_keep_cap(void)
     line(id, "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"r1\"}}");
     line(id, ev_turn("s1", "i1"));
     poll();
-    assert(!muse_voice_call_working());
+    assert(muse_voice_call_working());    /* turn open, caller silent: thinking */
     line(id, "{\"type\":\"response.done\",\"event_id\":\"e\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}");
     poll();
     assert(muse_voice_call_working());    /* the adopted reply answered s1 */
@@ -3706,7 +3707,7 @@ static void hands_free_early_media_and_keep_cap(void)
     const char *settle0 = "{\"type\":\"hatch.voice.turn_settled\",\"event_id\":\"e\",\"async_handoffs_pending\":0}";
     line(id, settle0);
     poll();
-    assert(!muse_voice_call_working());   /* s1 retired, s2 kept but unanswered */
+    assert(muse_voice_call_working() && muse_voice_call_awaiting_reply());   /* s1 retired, s2 kept awaiting */
     line(id, settle0);
     line(id, "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"r9\"}}");
     line(id, "{\"type\":\"response.done\",\"event_id\":\"e\",\"response\":{\"id\":\"r9\",\"status\":\"completed\"}}");

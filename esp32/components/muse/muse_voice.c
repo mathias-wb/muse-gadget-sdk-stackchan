@@ -2575,7 +2575,7 @@ typedef struct {
 /* The ask the call the idle loop starts next answers (run_call() takes it): set just before it, none otherwise. */
 static muse_input_event_t s_call_asked = { .type = MUSE_PTT_DOWN };
 
-static void call_view(muse_voice_view_t view);
+static void call_view(muse_voice_view_t view, const char *why);
 
 static void finish_release(call_ui_t *c)
 {
@@ -2622,7 +2622,7 @@ static void call_input(call_ui_t *c)
         } else if (c->ptt && ev.type == MUSE_PTT_UP && c->held) {
             c->held = false;
             muse_state_set_level(0);
-            call_view(c->live ? MUSE_VOICE_VIEW_THINKING : MUSE_VOICE_VIEW_CONNECTING);
+            call_view(c->live ? MUSE_VOICE_VIEW_THINKING : MUSE_VOICE_VIEW_CONNECTING, "push-to-talk released");
             if (c->server_hold) {
                 muse_voice_call_set_talking(false);
             } else {
@@ -2645,20 +2645,70 @@ static void call_input(call_ui_t *c)
         c->give_up = esp_timer_get_time() + CALL_END_WAIT_US;
         muse_voice_call_end();
         muse_state_set_level(0);
-        call_view(MUSE_VOICE_VIEW_ENDING);
+        call_view(MUSE_VOICE_VIEW_ENDING, "hang-up");
         muse_state_set_caption("Hanging up...");
     }
 }
 
-static void call_view(muse_voice_view_t view)
+static const char *call_view_name(muse_voice_view_t view)
 {
-    atomic_store(&s_call_view, view);
+    switch (view) {
+    case MUSE_VOICE_VIEW_NONE: return "none";
+    case MUSE_VOICE_VIEW_CONNECTING: return "connecting";
+    case MUSE_VOICE_VIEW_READY: return "ready";
+    case MUSE_VOICE_VIEW_LISTENING: return "listening";
+    case MUSE_VOICE_VIEW_THINKING: return "thinking";
+    case MUSE_VOICE_VIEW_WORKING: return "working";
+    case MUSE_VOICE_VIEW_SPEAKING: return "speaking";
+    case MUSE_VOICE_VIEW_ENDING: return "ending";
+    }
+    return "?";
+}
+
+static const char *call_mode_name(muse_mode_t mode)
+{
+    switch (mode) {
+    case MUSE_MODE_BOOT: return "boot";
+    case MUSE_MODE_IDLE: return "idle";
+    case MUSE_MODE_LISTENING: return "listening";
+    case MUSE_MODE_THINKING: return "thinking";
+    case MUSE_MODE_SPEAKING: return "speaking";
+    case MUSE_MODE_ERROR: return "error";
+    case MUSE_MODE_OFF: return "off";
+    default: return "?";
+    }
+}
+
+/* One transition line per call view change, with the requester reason and
+ * the general mode it maps to. The board logs the presentation owner that
+ * wins from these inputs, so a hit-and-miss light can be traced end to end. */
+static void call_view(muse_voice_view_t view, const char *why)
+{
+    static muse_voice_view_t shown = MUSE_VOICE_VIEW_NONE;
+    static int64_t shown_since_us;
     muse_mode_t mode = MUSE_MODE_THINKING;
     if (view == MUSE_VOICE_VIEW_LISTENING) mode = MUSE_MODE_LISTENING;
     else if (view == MUSE_VOICE_VIEW_SPEAKING) mode = MUSE_MODE_SPEAKING;
-    else if (view == MUSE_VOICE_VIEW_READY ||
+    else if (view == MUSE_VOICE_VIEW_NONE || view == MUSE_VOICE_VIEW_READY ||
              view == MUSE_VOICE_VIEW_ENDING) mode = MUSE_MODE_IDLE;   /* hang-up is not Thinking */
-    muse_state_set_mode(mode);
+    if (view != shown) {
+        int64_t now = esp_timer_get_time();
+        ESP_LOGI(TAG, "call view %s -> %s (%s, mode %s, previous %lld ms, user speaking %d, awaiting reply %d, working %d)",
+                 call_view_name(shown), call_view_name(view), why ? why : "?",
+                 call_mode_name(mode),
+                 (long long)(shown_since_us ? (now - shown_since_us) / 1000 : 0),
+                 (int)muse_voice_call_user_speaking(),
+                 (int)muse_voice_call_awaiting_reply(),
+                 (int)muse_voice_call_working());
+        shown = view;
+        shown_since_us = now;
+    }
+    atomic_store(&s_call_view, view);
+    /* Clearing the view does not set the mode: the caller already went
+     * idle, and forcing IDLE here would resurrect a power-off's OFF. */
+    if (view != MUSE_VOICE_VIEW_NONE) {
+        muse_state_set_mode(mode);
+    }
 }
 
 /* One read/write per pass paces the shared duplex bus. PTT admits the held
@@ -2708,10 +2758,10 @@ static void run_call(bool ptt, size_t waking_chunks)
     unsigned empty_during_speech = 0, write_errors = 0;
 #endif
     atomic_store(&s_ptt_call, ptt);
-    call_view(MUSE_VOICE_VIEW_CONNECTING);
+    call_view(MUSE_VOICE_VIEW_CONNECTING, "call starting");
     muse_input_clear_call_pending(s_press_mark);
     if (atomic_load(&s_shutdown) || c.input_epoch != muse_input_call_epoch()) {
-        atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
+        call_view(MUSE_VOICE_VIEW_NONE, "call not starting");
         atomic_store(&s_ptt_call, false);
         if (!atomic_load(&s_shutdown)) go_idle("Input lost, press again");
         return;
@@ -2774,7 +2824,7 @@ static void run_call(bool ptt, size_t waking_chunks)
                     /* Text can lead the first audible chunk. Give even a
                      * text-only phrase time to appear, independently of AEC. */
                     caption_until = now + 600000;
-                    call_view(MUSE_VOICE_VIEW_SPEAKING);
+                    call_view(MUSE_VOICE_VIEW_SPEAKING, "reply caption");
                 }
                 if (ev == MUSE_VOICE_CALL_EV_REPLY) {
                     say_again_until = 0;
@@ -2930,19 +2980,46 @@ static void run_call(bool ptt, size_t waking_chunks)
         }
 #endif
         if (c.gate.full_duplex) muse_vc_talk_play(&c.talk, n ? muse_audio_dbfs(out, n) : -100.0f);
-        /* Muse audible: SPEAKING (in full duplex the mic is open then too, so not "the mic shut") */
-        bool speaking = muse_vc_gate_audible(&c.gate, now) && !(ptt && (c.held || c.release_until));
+        /* Speaking lights follow playback itself, not the 300 ms mic settle
+         * tail: orange lingering through that tail read as speaking lights
+         * while the caller had already started. The mic gate still uses the
+         * tail, so StackChan does not hear itself. */
+        bool speaking = muse_vc_gate_presenting(&c.gate, now) && !(ptt && (c.held || c.release_until));
+        bool audible_tail = muse_vc_gate_audible(&c.gate, now) && !(ptt && (c.held || c.release_until));
         if (ptt && !c.held && !status.sending &&
-            ((!status.heard && !status.reply_open) || (status.reply_done && !speaking))) c.awaiting = false;
+            ((!status.heard && !status.reply_open) || (status.reply_done && !audible_tail))) c.awaiting = false;
         if (ptt && (status.heard || status.reply_open) && !status.reply_done) c.awaiting = true;
-        muse_voice_view_t view = c.hung_up ? MUSE_VOICE_VIEW_ENDING :
-            !c.live ? MUSE_VOICE_VIEW_CONNECTING :
-            c.server_hold ? MUSE_VOICE_VIEW_THINKING :
-            ptt && c.held ? (mic ? MUSE_VOICE_VIEW_LISTENING : MUSE_VOICE_VIEW_THINKING) :
-            (speaking || now < caption_until) ? MUSE_VOICE_VIEW_SPEAKING :
-            !ptt ? (muse_voice_call_working() ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING) :
-            c.release_until || c.awaiting || status.sending ? MUSE_VOICE_VIEW_THINKING :
-            status.working ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_READY;
+        bool user_speaking = !ptt && muse_voice_call_user_speaking();
+        if (user_speaking) caption_until = 0;   /* the caller's turn beats a caption hold */
+        muse_voice_view_t view;
+        const char *view_why;
+        if (c.hung_up) {
+            view = MUSE_VOICE_VIEW_ENDING; view_why = "hang-up";
+        } else if (!c.live) {
+            view = MUSE_VOICE_VIEW_CONNECTING; view_why = "not live yet";
+        } else if (c.server_hold) {
+            view = MUSE_VOICE_VIEW_THINKING; view_why = "server hold";
+        } else if (ptt && c.held) {
+            view = mic ? MUSE_VOICE_VIEW_LISTENING : MUSE_VOICE_VIEW_THINKING;
+            view_why = mic ? "push-to-talk held, mic open" : "push-to-talk held, mic shut";
+        } else if (user_speaking) {
+            view = MUSE_VOICE_VIEW_LISTENING; view_why = "caller speaking";
+        } else if (speaking) {
+            view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply playback sounding";
+        } else if (now < caption_until) {
+            view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply caption hold";
+        } else if (!ptt) {
+            bool working = muse_voice_call_working();
+            view = working ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING;
+            view_why = working ? (muse_voice_call_awaiting_reply() ? "awaiting first reply" : "caller turn open")
+                               : "caller turn";
+        } else if (c.release_until || c.awaiting || status.sending) {
+            view = MUSE_VOICE_VIEW_THINKING; view_why = "push-to-talk awaiting reply";
+        } else if (status.working) {
+            view = MUSE_VOICE_VIEW_WORKING; view_why = "caller turn open";
+        } else {
+            view = MUSE_VOICE_VIEW_READY; view_why = "ready";
+        }
         if (say_again_until && c.press != say_again_press) {
             /* A new press answers it: the hint goes at once, not into the hold. */
             say_again_until = 0;
@@ -2957,7 +3034,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         /* level also animates the mouth; only LISTENING displays the meter.
          * Clear before changing modes so speaker level cannot cross into it. */
         if (muse_voice_call_view() != view) muse_state_set_level(0);
-        call_view(view);
+        call_view(view, view_why);
         muse_state_set_level(view == MUSE_VOICE_VIEW_SPEAKING
                                  ? (n && !muse_settings_voice_replies_muted() ? muse_audio_level(out, n) : 0) :
                              view == MUSE_VOICE_VIEW_LISTENING ? mic_level : 0);
@@ -2988,7 +3065,7 @@ static void run_call(bool ptt, size_t waking_chunks)
             size_t n = muse_voice_call_read(out, MUSE_AUDIO_CHUNK, &flushed);
             if (!n) break;
             muse_state_set_level(0);
-            call_view(MUSE_VOICE_VIEW_SPEAKING);
+            call_view(MUSE_VOICE_VIEW_SPEAKING, "goodbye drain");
             muse_state_set_level(muse_settings_voice_replies_muted() ? 0 : muse_audio_level(out, n));
             muse_audio_write_voice(out, n);
         }
@@ -3009,7 +3086,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         bool transient = c.muted_reason || (ended ? local_hangup : c.hung_up);
         go_idle_for(caption, transient ? CALL_ENDED_HINT_MS : 0);
     }
-    atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
+    call_view(MUSE_VOICE_VIEW_NONE, "call ended");
     atomic_store(&s_ptt_call, false);
 }
 #endif

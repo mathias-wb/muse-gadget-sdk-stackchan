@@ -93,7 +93,7 @@ static const char *TAG = "muse_call";
 #define OUT_ROOM ((MUSE_SESSION_FRAME_MAX + MUSE_VC_LINE_MAX) / 2 + 1024)
 #define END_BODY_MAX 160
 #define CLEANUP_TRIES 3                        /* end-call sends for a lost call, in all */
-#define CLEANUP_ANSWER_US (10 * 1000000LL)     /* each one's wait for an answer */
+#define CLEANUP_ANSWER_US (15 * 1000000LL)     /* each one's wait: a busy reply can delay it past 10 s */
 #define CLEANUP_RETRY_US (5 * 1000000LL)       /* between tries */
 #define CLEANUP_IDLE_US (1000000LL)            /* not connected: look again after this */
 #define CLEANUP_KEEP_US (10 * 60 * 1000000LL)  /* then it's dropped, tried or not */
@@ -138,6 +138,8 @@ enum : uint32_t {
     ST_ENDED = 1u << 8,
     ST_HEARD = 1u << 9,
     ST_WORKING = 1u << 10,
+    ST_USER_SPEAKING = 1u << 11,
+    ST_AWAITING_REPLY = 1u << 12,
 };
 
 struct call_ev_t {
@@ -266,6 +268,7 @@ static unsigned s_duplicate_audio, s_retired_audio;
 static uint32_t s_pcm_written;
 static std::atomic<uint32_t> s_spoken_frames{0};
 static uint32_t s_bad_lines, s_bad_audio, s_dropped_audio, s_frames_out;
+static uint32_t s_late_media_bytes;   /* media ignored after hang-up (not a server goodbye) */
 
 static int64_t now_us(void)
 {
@@ -745,8 +748,10 @@ static void cleanup_poll(int64_t now)
 
 static void end_call_settled(const char *why)
 {
-    ESP_LOGI(TAG, "end-call %s", why);
-    take(muse_vc_call_end_call_done(&s_call, now_us()));
+    int64_t now = now_us();
+    int64_t waited_ms = s_call.end_call_at_us ? (now - s_call.end_call_at_us) / 1000 : -1;
+    ESP_LOGI(TAG, "end-call %s after %lld ms", why, (long long)waited_ms);
+    take(muse_vc_call_end_call_done(&s_call, now));
 }
 
 static bool ptt_fenced(void);
@@ -769,7 +774,8 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         s_media_id = 0;
     }
     if (acts & MUSE_VC_ACT_RESET_END_CALL) {
-        ESP_LOGW(TAG, "end-call: no answer");
+        ESP_LOGW(TAG, "end-call: no answer after %lld ms; keeping it for cleanup",
+                 (long long)((now - s_call.end_call_at_us) / 1000));
         muse_session_call_reset(s_end_id);
         s_end_id = 0;
         s_drop = true;
@@ -823,10 +829,10 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
             strlcpy(why, muse_vc_end_caption(s_call.reason), sizeof(why));
         }
         ESP_LOGI(TAG, "call %s ended: %s after %.1fs; %u audio frames played, %u dropped, %u bad audio, "
-                      "%u bad lines, %u long lines skipped",
+                      "%u bad lines, %u long lines skipped, %u late media bytes ignored",
                  s_call.call_id, muse_vc_end_caption(s_call.reason), (now - s_call.start_us) / 1e6,
                  (unsigned)s_frames_out, (unsigned)s_dropped_audio, (unsigned)s_bad_audio, (unsigned)s_bad_lines,
-                 (unsigned)s_lines.skipped);
+                 (unsigned)s_lines.skipped, (unsigned)s_late_media_bytes);
         s_media_id = s_end_id = 0;
         if (!s_cleanup.active || strcmp(s_cleanup.call_id, s_call.call_id) != 0) {
             saved_clear(s_call.call_id);   /* ended, or never needed ending */
@@ -1089,11 +1095,17 @@ static void publish(void)
             st |= ST_SENDING;
         }
     }
-    /* Muse has a caller turn open. Hands-free, only once its first reply is
-     * done and while the server doesn't hear the caller; push-to-talk gates
-     * those on the voice task (holding, awaiting). */
+    if (!s_pending_gen && s_call.state == MUSE_VC_LIVE) {
+        if (s_call.speaking) st |= ST_USER_SPEAKING;
+        if (s_call.awaiting_reply) st |= ST_AWAITING_REPLY;
+    }
+    /* Muse has a caller turn open. Hands-free, that includes awaiting the
+     * first reply: a tool fetch before any words is Thinking, not Listening.
+     * The voice task still puts the caller's own speech first, and Speaking
+     * playback above Working, so this only fills the silent working gap.
+     * Push-to-talk gates holding and awaiting on the voice task. */
     if (!s_pending_gen && muse_vc_call_working(&s_call) &&
-        (s_ptt || (!s_call.speaking && !s_call.awaiting_reply))) {
+        (s_ptt || !s_call.speaking)) {
         st |= ST_WORKING;
     }
     s_status.store((gen << 16) | st);
@@ -1579,7 +1591,7 @@ static bool begin_call(uint32_t gen)
     s_acts = 0;
     s_drop = false;
     s_end_was_sent = s_end_final = false;
-    s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = 0;
+    s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = s_late_media_bytes = 0;
     if (s_quit.load() || s_end_gen.load() == gen) {
         /* Quit, or hung up, while the platform kept the record: never place the call, and keep nothing of it. */
         saved_clear(id);
@@ -1612,7 +1624,7 @@ bool muse_voice_call_init(void)
         .ready_us = 40 * 1000000LL,     /* the server gives up on its backend after 25 s */
         .idle_us = CONFIG_MUSE_REALTIME_VOICE_IDLE_S * 1000000LL,
         .max_us = CONFIG_MUSE_REALTIME_VOICE_MAX_S * 1000000LL,
-        .end_call_us = 10 * 1000000LL,
+        .end_call_us = 15 * 1000000LL,   /* a busy reply delayed one past 10 s; voice gives up at 20 s */
         .drain_us = 5 * 1000000LL,
     };
     s_turns = static_cast<muse_vc_turns_t *>(big_alloc(sizeof(muse_vc_turns_t)));
@@ -1783,6 +1795,12 @@ bool muse_voice_call_busy(void)
                         s_gen.load() != s_taken_gen);
 }
 
+bool muse_voice_call_active(void)
+{
+    return s_inited && (s_call.state != MUSE_VC_IDLE || s_stop_ended || s_pending_gen ||
+                        s_gen.load() != s_taken_gen);
+}
+
 bool muse_voice_call_rx_full(void)
 {
     if (!s_inited || !taking_audio()) {
@@ -1820,6 +1838,17 @@ void muse_voice_call_data(int64_t id, const uint8_t *data, size_t len)
         return;
     }
     if (id == s_media_id) {
+        if (s_call.state == MUSE_VC_ENDING && s_call.reason != MUSE_VC_END_STOP) {
+            /* Hung up locally (or idle/max/failed): a late response, caption
+             * or audio packet is not the call any more. Count it for the
+             * ended summary and do not parse it into presentation state.
+             * A server stop is the one ending whose goodbye still plays. */
+            if (!s_late_media_bytes) {
+                ESP_LOGI(TAG, "ignoring late call media after hang-up");
+            }
+            s_late_media_bytes += (uint32_t)len;
+            return;
+        }
         muse_vc_lines_feed(&s_lines, data, len, on_line, nullptr, nullptr);
     } else if (id == s_end_id) {
         size_t take = len < sizeof(s_end_body) - 1 - s_end_len ? len : sizeof(s_end_body) - 1 - s_end_len;
@@ -2159,6 +2188,18 @@ extern "C" bool muse_voice_call_working(void)
 {
     uint32_t st;
     return s_inited && status_mine(&st) && !(st & ST_ENDED) && (st & ST_WORKING);
+}
+
+extern "C" bool muse_voice_call_user_speaking(void)
+{
+    uint32_t st;
+    return s_inited && status_mine(&st) && !(st & ST_ENDED) && (st & ST_USER_SPEAKING);
+}
+
+extern "C" bool muse_voice_call_awaiting_reply(void)
+{
+    uint32_t st;
+    return s_inited && status_mine(&st) && !(st & ST_ENDED) && (st & ST_AWAITING_REPLY);
 }
 
 extern "C" void muse_voice_call_ptt_status(muse_voice_call_ptt_status_t *out)

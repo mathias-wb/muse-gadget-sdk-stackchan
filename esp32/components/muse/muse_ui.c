@@ -1396,7 +1396,7 @@ static void color_mic(lv_obj_t *icon, uint32_t color)
     }
 }
 
-/* Stack-Chan's top-left call button in place of the mic icon
+/* Stack-Chan's top-right call button in place of the mic icon
  * (muse_board_t.talk_hint_call_button), in realtime-call builds only:
  * without live calls the mic icon and its hold-to-talk stay. */
 static bool call_button(void)

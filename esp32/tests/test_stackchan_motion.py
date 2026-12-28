@@ -134,7 +134,7 @@ static int g_call_toggles;
 static bool muse_input_call_toggle(void) { g_call_toggles++; return true; }
 static bool g_in_call;
 static bool muse_voice_in_call(void) { return g_in_call; }
-typedef enum { MUSE_VOICE_VIEW_NONE, MUSE_VOICE_VIEW_LISTENING, MUSE_VOICE_VIEW_ENDING } muse_voice_view_t;
+typedef enum { MUSE_VOICE_VIEW_NONE, MUSE_VOICE_VIEW_CONNECTING, MUSE_VOICE_VIEW_READY, MUSE_VOICE_VIEW_LISTENING, MUSE_VOICE_VIEW_THINKING, MUSE_VOICE_VIEW_WORKING, MUSE_VOICE_VIEW_SPEAKING, MUSE_VOICE_VIEW_ENDING } muse_voice_view_t;
 static muse_voice_view_t g_call_view;
 static muse_voice_view_t muse_voice_call_view(void) { return g_call_view; }
 static bool g_stream_audible;
@@ -307,6 +307,19 @@ static int g_writes_at_pmu_off = -1, g_teardown, g_below_pct;
 static esp_err_t bsp_display_backlight_off(void) { ++g_teardown; return ESP_OK; }
 static bool bsp_display_lock(int ms) { (void)ms; return true; }
 static void bsp_display_unlock(void) {}
+/* LVGL display-event stubs for the timing instrumentation. */
+typedef struct lv_event_t lv_event_t;
+typedef struct lv_display_t lv_display_t;
+typedef struct { int x1, y1, x2, y2; } lv_area_t;
+typedef int lv_event_code_t;
+enum { LV_EVENT_REFR_START, LV_EVENT_FLUSH_START, LV_EVENT_FLUSH_FINISH,
+       LV_EVENT_FLUSH_WAIT_START, LV_EVENT_FLUSH_WAIT_FINISH, LV_EVENT_REFR_READY };
+static lv_event_code_t lv_event_get_code(lv_event_t *e) { (void)e; return -1; }
+static lv_display_t *lv_event_get_target(lv_event_t *e) { (void)e; return NULL; }
+static void *lv_event_get_param(lv_event_t *e) { (void)e; return NULL; }
+static int lv_display_get_horizontal_resolution(lv_display_t *d) { (void)d; return 320; }
+static int lv_area_get_size(const lv_area_t *a) { return (a->x2 - a->x1 + 1) * (a->y2 - a->y1 + 1); }
+static TaskHandle_t xTaskGetCurrentTaskHandle(void) { return (TaskHandle_t)1; }
 static esp_err_t lvgl_port_stop(void) { ++g_teardown; return ESP_OK; }
 static int esp_codec_dev_close(esp_codec_dev_handle_t dev) { (void)dev; ++g_teardown; return 0; }
 static esp_err_t muse_pmu_power_off(void) { g_writes_at_pmu_off = g_nwrites; return g_pmu_off_result; }
@@ -1982,6 +1995,7 @@ static void wake_ack_variants(void) {
     g_mode = MUSE_MODE_IDLE;
     start();
     loops(2);
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_wake_armed = true;
     int at = g_nwrites;
@@ -2019,6 +2033,7 @@ static void wake_ack_variants(void) {
     /* Quiet interrupting an ack hold dims the same blue hold and
      * writes no goals; quiet ending resumes the 30% hold, never
      * re-pulses. */
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_wake_armed = true;
     loops(30);
@@ -2037,6 +2052,7 @@ static void wake_ack_variants(void) {
     loops(25);   /* cancel: fade to dark, latch reset for the next draw */
     assert(last_led(0) == 0);
     /* Cancel mid-decay fades from above the hold, still to dark. */
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_armed = true;
     loops(3);
     g_wake_armed = false;
@@ -2115,6 +2131,7 @@ static void wake_ack_variants(void) {
     g_wake_armed = false;
     loops(2);
     g_quiet_hours = true;
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_wake_armed = true;
     at = g_nwrites;
@@ -2131,6 +2148,7 @@ static void wake_ack_variants(void) {
      * USB returning resumes the 30% hold, never re-pulses. */
     g_wake_armed = false;
     loops(2);
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_wake_armed = true;
     loops(30);
@@ -2182,6 +2200,7 @@ static void wake_ack_variants(void) {
     /* A wake armed while the gauge is unread is suppressed and writes
      * black over a lit fade, holding its pose; USB returning does
      * not revive an ack for that wake. */
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_wake_armed = true;
     loops(30);
@@ -2224,6 +2243,7 @@ static void wake_ack_variants(void) {
 
     /* Speech starting inside one motion loop: the wake is first
      * seen already in Listening, and ack still latches. */
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_mode = MUSE_MODE_LISTENING;
     g_wake_armed = true;
@@ -2241,6 +2261,7 @@ static void wake_ack_variants(void) {
 
 /* An ack wake settled at its 30% afterglow hold. */
 static void ack_at_hold(void) {
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 0 puts ack first */
     g_wake_draw = 0;
     g_wake_armed = true;
     loops(30);   /* decay (0.9 s) done */
@@ -2691,12 +2712,13 @@ static void animation_priority(void) {
     loops(5);
     assert(count(at, GOAL) == 0 && last_led(0) == yellow);
     g_wake_armed = false;
-    loops(5);
+    loops(50);   /* the quiet wake's latch clears before the next wake */
 
     /* A fast wake turn whose armed interval fell between motion
      * loops: the seeded wake-turn signal still latches curious and
      * Thinking/Speaking move, instead of the capture being mistaken
      * for push-to-talk and held lights-only. */
+    s_wake_bag = (sc_wake_bag_t){0};   /* fresh block: draw 1 puts ack second, curious first */
     g_wake_draw = 1;
     g_wake_turn = true;
     g_own_turn = true;
@@ -2828,7 +2850,7 @@ static void top_touch_clears(void) {
     loops(2);
     g_top_touch_fail = false;
     g_top_touch = 0x00;
-    loops(22);   /* past the 800 ms double-tap gap */
+    loops(24);   /* past the 800 ms double-tap gap, plus the read backoff */
     /* That release completed a real tap (the contact was seen, then let
      * go), so the colour is gone now. Light it again and tap cleanly. */
     assert(last_led(0) == 0);
@@ -2955,6 +2977,96 @@ static void call_turns_animate(void) {
     assert(last_led(0) == 0);
 }
 
+/* The job-approval light: red on LED 0 only, over the yellow explicit
+ * colour on the other eleven; clear restores yellow everywhere, quiet
+ * dims it, and the celebration rainbow owns all twelve while it dances
+ * with the overlay returning after. */
+static int last_led_at(int led) {
+    int last = -1;
+    for (int i = 0; i < g_nwrites; i++) if (g_writes[i].kind == LED) last = g_writes[i].led[led];
+    return last;
+}
+static void led_overlay(void) {
+    g_fake = true;
+    g_mode = MUSE_MODE_IDLE;
+    start();
+    loops(5);
+    const char *why = NULL;
+    const int yellow = led565(168, 118, 0);
+    const int red = led565(168, 0, 0);
+    assert(stackchan_lights(255, 180, 0, 600000, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == yellow && last_led_at(11) == yellow);
+    assert(stackchan_lights_led(0, 255, 0, 0, 600000, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == red);            /* LED 0 only */
+    assert(last_led_at(1) == yellow && last_led_at(6) == yellow && last_led_at(11) == yellow);
+    /* Clear: yellow everywhere again. */
+    assert(stackchan_lights_led(0, 0, 0, 0, 0, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == yellow && last_led_at(11) == yellow);
+    /* Quiet hours dim the overlay to the cap, hue kept. */
+    assert(stackchan_lights_led(0, 255, 0, 0, 600000, &why) == ESP_OK);
+    loops(2);
+    g_quiet_hours = true;
+    loops(5);
+    assert(last_led_at(0) == led565(8, 0, 0));
+    g_quiet_hours = false;
+    loops(5);
+    assert(last_led_at(0) == red);
+    /* Celebration rainbow owns all twelve; overlay returns after. */
+    assert(stackchan_animation_run_id("celebration", &why) == ESP_OK);
+    loops(10);
+    bool rainbow = false;
+    for (int i = 0; i < g_nwrites; i++) {
+        if (g_writes[i].kind == LED && g_writes[i].led[0] != red && g_writes[i].led[0] != yellow) {
+            rainbow = true;
+        }
+    }
+    assert(rainbow);
+    loops(200);   /* dance done, explicit colour and overlay restored */
+    assert(last_led_at(0) == red && last_led_at(11) == yellow);
+    assert(stackchan_lights_led(0, 0, 0, 0, 0, &why) == ESP_OK);
+    assert(stackchan_lights(0, 0, 0, 0, &why) == ESP_OK);
+    loops(5);
+    assert(last_led_at(0) == 0 && last_led_at(11) == 0);
+    /* Overlay only, no explicit colour: quiet dims it and brightens
+     * it again, and screen sleep suppresses but does not clear it. */
+    assert(stackchan_lights_led(0, 255, 0, 0, -1, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == red && last_led_at(1) == 0 && last_led_at(11) == 0);
+    g_quiet_hours = true;
+    loops(5);
+    assert(last_led_at(0) == led565(8, 0, 0));
+    g_quiet_hours = false;
+    loops(5);
+    assert(last_led_at(0) == red);
+    g_asleep = true;
+    loops(5);
+    assert(last_led_at(0) == 0);
+    g_asleep = false;
+    loops(10);
+    assert(last_led_at(0) == red && last_led_at(11) == 0);
+    /* Low battery suppresses the overlay on every LED; recovery
+     * restores it. It is not cleared by either edge. */
+    assert(stackchan_lights_led(0, 255, 0, 0, -1, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == red);
+    g_usb = false;
+    g_pct = 15;
+    g_mv = 3600;
+    loops(5);
+    assert(last_led_at(0) == 0 && last_led_at(11) == 0);
+    g_usb = true;
+    g_pct = 80;
+    g_mv = 4000;
+    loops(10);
+    assert(last_led_at(0) == red && last_led_at(11) == 0);
+    assert(stackchan_lights_led(0, 0, 0, 0, 0, &why) == ESP_OK);
+    loops(3);
+    assert(last_led_at(0) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "limits")) writer_limits();
@@ -3017,6 +3129,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "animation_sag")) animation_battery_sag();
     else if (!strcmp(argv[1], "top_touch")) top_touch_clears();
     else if (!strcmp(argv[1], "call_turns")) call_turns_animate();
+    else if (!strcmp(argv[1], "led_overlay")) led_overlay();
     else return 2;
     return 0;
 }
@@ -3041,8 +3154,10 @@ class StackChanMotionTest(unittest.TestCase):
                  "muse_head_still", "muse_cancel_if_still", "muse_head", "muse_light_redraw", "leds_black", "quiet_dim_rgb",
                  "leds_pattern", "leds_frame_pattern", "muse_light", "muse_light_dark", "muse_stale", "muse_refusal", "muse_wake",
                  "stackchan_move_gen", "stackchan_move", "muse_light_level",
-                 "stackchan_lights", "stackchan_animation_run", "stackchan_animation_run_id",
+                 "stackchan_lights", "stackchan_lights_led", "stackchan_animation_run", "stackchan_animation_run_id",
                  "animation_ease", "animation_lerp", "animation_pose_target", "hold_present_pose", "animation_light",
+                 "presentation_owner_name", "board_mode_name", "board_call_view_name",
+                 "display_lock", "display_unlock",
                  "top_tap_single", "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
                  "power_off", "power_off_low_battery")
@@ -3220,6 +3335,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_top_tap_clears_the_notification_colour(self):
         self.run_case("top_touch")
+
+    def test_led0_overlay_over_yellow_quiet_and_celebration(self):
+        self.run_case("led_overlay")
 
     def test_a_calls_turns_show_listening_then_speaking(self):
         self.run_case("call_turns")

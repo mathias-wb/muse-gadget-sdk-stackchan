@@ -377,6 +377,36 @@ int main(void) {
     assert(sc_wake_variant_choose(1) == SC_WAKE_CURIOUS);
     assert(sc_wake_variant_choose(2) == SC_WAKE_CURIOUS);
     assert(sc_wake_variant_choose(3) == SC_WAKE_CURIOUS);
+    /* Shuffled bag: exactly one ack in each block of four eligible wakes,
+     * whatever the draws, so a long curious run cannot happen. The worst
+     * run across a block boundary is six (ack first, then ack last). */
+    for (uint32_t seed = 0; seed < 500; seed++) {
+        sc_wake_bag_t bag = {0};
+        int run = 0, worst = 0;
+        for (int block = 0; block < 25; block++) {
+            int block_acks = 0;
+            for (int i = 0; i < 4; i++) {
+                uint32_t draw = seed * 2654435761u + (uint32_t)(block * 4 + i) * 40503u;
+                if (sc_wake_bag_choose(&bag, draw) == SC_WAKE_ACK) {
+                    block_acks++;
+                    run = 0;
+                } else if (++run > worst) {
+                    worst = run;
+                }
+            }
+            assert(block_acks == 1);
+        }
+        assert(worst <= 6);
+    }
+    /* Every ack slot occurs: draws 0..3 put the ack in each position. */
+    for (uint32_t d = 0; d < 4; d++) {
+        sc_wake_bag_t bag = {0};
+        int at = -1;
+        for (int i = 0; i < 4; i++) {
+            if (sc_wake_bag_choose(&bag, d) == SC_WAKE_ACK) at = i;
+        }
+        assert(at == (int)sc_wake_variant_bucket(d));
+    }
     /* Both up-left; curious further, yaw -25/pitch +10 in raw steps. */
     assert(SC_WAKE_ACK_YAW_STEPS == -58 && SC_WAKE_ACK_PITCH_STEPS == 26);
     assert(SC_WAKE_CURIOUS_YAW_STEPS == -80 && SC_WAKE_CURIOUS_PITCH_STEPS == 32);
@@ -446,8 +476,8 @@ int main(void) {
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
         board = read("components", "muse", "boards", "board_m5stack_stackchan.c")
-        for phrase in ["sc_wake_variant_choose(draw)", "esp_random()",
-                       "sc_wake_variant_bucket(draw)", "wake_armed_was",
+        for phrase in ["sc_wake_bag_choose(&s_wake_bag, draw)", "esp_random()",
+                       "s_wake_bag.ack_slot", "wake_armed_was",
                        "animation_pose_target(wake_animation",
                        "wake_animation->live_rgb", "wake_animation->live_pose",
                        "sc_wake_ack_level_percent", "sc_wake_ack_fade_percent",

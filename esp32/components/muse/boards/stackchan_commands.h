@@ -61,6 +61,10 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
 /* The LEDs (two strips of 6 on the head) in one colour (0-255 each) for hold_ms, then its own colours again;
  * hold_ms 0 gives them back now. ESP_ERR_INVALID_STATE (no base, powering off, a low battery) with *why. */
 esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why);
+/* One LED (0-11) in its own colour over whatever the other eleven show, for hold_ms; hold_ms 0 clears it now
+ * and a negative hold keeps it until cleared. The job-approval light is red on LED 0 only. It waits under the
+ * celebration rainbow and dims in quiet hours. Same refusals as stackchan_lights, ESP_ERR_INVALID_ARG for led. */
+esp_err_t stackchan_lights_led(int led, int r, int g, int b, int hold_ms, const char **why);
 /* Runs one registered animation now (Developer > Animations, greet
  * at boot, or any firmware caller): its head steps and LED timeline
  * together, replacing any move already queued. An explicit colour it

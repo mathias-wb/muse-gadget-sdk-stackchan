@@ -17,7 +17,7 @@
 #   MUSE_WAKEWORD=1 MUSE_CALLS=1 tools/muse/board.sh build|flash stackchan
 #
 # Conversation mode starts only from an explicit gesture: the big
-# top-left call button (in place of the mic icon), a short tap on the
+# top-right call button (in place of the mic icon), a short tap on the
 # power talk button, or a double tap on the top panel. The same gesture
 # ends it; holding the power button still sends a voice note, and a
 # single top tap still clears the notification colour. "Hey Muse" keeps the safer voice-note

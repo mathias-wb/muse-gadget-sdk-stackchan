@@ -547,19 +547,26 @@ static void run(job_t *job)
 #define STREAM_MAX_BYTES (8 * 1024 * 1024)
 #define STREAM_OVERALL_US (10 * 60 * 1000000LL)
 #define STREAM_NO_GROWTH_US (90 * 1000000LL)   /* covers VM retry backoff on an overloaded piece */
-/* First-speech latency versus underruns: the first segment is 1 s and
- * later segments are 2 s. A 0.25 s first segment underran for 850 ms
- * when segment 2's fetch/decode arrived late, even though the first
- * burst had looked faster than realtime; burst arrival does not prove
- * sustained delivery. The deeper cushion costs at most the extra
- * decoded audio already in hand on a fast reply.
- * Segments queue into the voice task's next slot while the current one
- * plays, and whole sentence jobs queue behind the running stream, so the
- * first sentence can speak while later sentences are still synthesizing. */
+/* First-speech latency versus underruns: the first segment is 1 s, the
+ * second is also 1 s, and later segments are 2 s. A 0.25 s first
+ * segment underran for 850 ms when segment 2's fetch/decode arrived
+ * late, and a 1 s first segment still underran by 278-690 ms while
+ * segment 2 waited to accumulate a full 2 s before it could queue.
+ * Queueing segment 2 after 1 s decoded, and flushing a partial segment
+ * when less than 0.75 s is buffered ahead of the speaker, keeps the
+ * first-speech latency and removes that artificial boundary wait.
+ * Burst arrival does not prove sustained delivery, so later segments
+ * stay deep. Segments queue into the voice task's next slot while the
+ * current one plays, and whole sentence jobs queue behind the running
+ * stream, so the first sentence can speak while later sentences are
+ * still synthesizing. */
 #define STREAM_SEGMENT_FRAMES (2 * SOUND_RATE)
 #define STREAM_FIRST_FAST_FRAMES (SOUND_RATE)           /* 1 s */
 #define STREAM_FIRST_SLOW_FRAMES (SOUND_RATE)           /* 1 s */
+#define STREAM_SECOND_FRAMES (SOUND_RATE)               /* 1 s: queue sooner */
 #define STREAM_LATER_FRAMES (2 * SOUND_RATE)            /* 2 s */
+#define STREAM_PARTIAL_MIN_FRAMES (SOUND_RATE / 4)      /* 0.25 s */
+#define STREAM_LOW_BUFFER_FRAMES (SOUND_RATE * 3 / 4)   /* 0.75 s ahead */
 /* muse_mp3_stream_feed() decodes whole MP3 frames, so it may return up to one
  * frame more than asked for (max_frames is a target, not a cap). The pending
  * buffer must hold that overshoot: sizing it at exactly one segment overflowed
@@ -600,6 +607,8 @@ typedef struct {
     int64_t first_byte_us;
     int64_t first_queued_us;
     int64_t audible_us;
+    int last_fetch_ms, max_fetch_ms, last_sidecar_ms, max_sidecar_ms;
+    int partial_flushes;
     int kbps;
     bool truncated;
 } stream_t;
@@ -607,6 +616,7 @@ typedef struct {
 static size_t stream_segment_target(stream_t *st)
 {
     if (st->next_seq == 0) return STREAM_FIRST_FAST_FRAMES;
+    if (st->next_seq == 1) return STREAM_SECOND_FRAMES;
     return STREAM_LATER_FRAMES;
 }
 
@@ -643,6 +653,22 @@ static void stream_sync_segments(stream_t *st)
     }
 }
 
+/* Decoded audio still ahead of the speaker: the unplayed part of the
+ * current segment plus every queued segment. Pending frames are not
+ * counted until they queue, which is the point of the partial flush. */
+static size_t stream_buffered_ahead_frames(stream_t *st)
+{
+    stream_sync_segments(st);
+    float clip = muse_voice_clip_progress();
+    size_t played_current = clip > 0.0f ? (size_t)(clip * (float)st->current_frames) : 0;
+    if (played_current > st->current_frames) played_current = st->current_frames;
+    size_t ahead = st->current_frames - played_current;
+    for (int i = 0; i < st->queued_count; i++) {
+        ahead += st->queued_frames[(st->queued_head + i) % STREAM_QUEUED_MAX];
+    }
+    return ahead;
+}
+
 static void stream_check_underrun(stream_t *st)
 {
     if (!st->started || st->finishing) return;
@@ -651,10 +677,14 @@ static void stream_check_underrun(stream_t *st)
             st->underrun_since = esp_timer_get_time();
             st->underruns++;
             ESP_LOGW(TAG, "media.stream_file underrun %d: speaker idle at %u frames decoded "
-                          "(offset %u bytes, pending %u frames, queued %d, current %u)",
+                          "(offset %u bytes, pending %u frames, queued %d, current %u, ahead %u ms, "
+                          "last fetch %d ms max %d, last sidecar %d ms max %d, partial flushes %d)",
                      st->underruns, (unsigned)st->decoded_frames, (unsigned)st->offset,
                      (unsigned)st->pending_frames, st->queued_count,
-                     (unsigned)st->current_frames);
+                     (unsigned)st->current_frames,
+                     (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
+                     st->last_fetch_ms, st->max_fetch_ms,
+                     st->last_sidecar_ms, st->max_sidecar_ms, st->partial_flushes);
         }
     } else if (st->underrun_since) {
         ESP_LOGW(TAG, "media.stream_file underrun ended after %d ms",
@@ -741,8 +771,10 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
         ESP_LOGW(TAG, "media.stream_file segment %u queued with no progress record (skipped %d)",
                  (unsigned)seq, st->skipped);
     }
-    ESP_LOGI(TAG, "media.stream_file segment %u queued (%u frames, %d waiting)",
-             (unsigned)seq, (unsigned)frames, st->queued_count);
+    ESP_LOGI(TAG, "media.stream_file segment %u queued (%u frames, %d waiting, ahead %u ms, pending %u frames)",
+             (unsigned)seq, (unsigned)frames, st->queued_count,
+             (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
+             (unsigned)st->pending_frames);
     if (!st->started) {
         st->first_queued_us = esp_timer_get_time();
         ESP_LOGI(TAG, "media.stream_file first segment queued +%d ms after command (%u frames)",
@@ -765,7 +797,21 @@ static bool stream_flush_pending(stream_t *st, bool final)
 {
     if (!st->pending_frames) return true;
     size_t target = stream_segment_target(st);
-    if (!final && st->pending_frames < target) return true;
+    if (!final && st->pending_frames < target) {
+        /* Adaptive boundary: decoded audio sitting in pending does the
+         * speaker no good. If less than 0.75 s is buffered ahead and at
+         * least 0.25 s is decoded, queue that partial segment now rather
+         * than waiting for a full segment while the speaker runs dry. */
+        if (!st->started || st->pending_frames < STREAM_PARTIAL_MIN_FRAMES ||
+            muse_voice_clip_queued() ||
+            stream_buffered_ahead_frames(st) >= STREAM_LOW_BUFFER_FRAMES) {
+            return true;
+        }
+        st->partial_flushes++;
+        ESP_LOGI(TAG, "media.stream_file partial segment flush (%u frames, ahead %u ms)",
+                 (unsigned)st->pending_frames,
+                 (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE));
+    }
     /* Queue exactly one segment; decoder overshoot past it is the next
      * segment's start, carried over, never dropped and never played from
      * beyond the allocation. */
@@ -891,7 +937,14 @@ static void run_stream(job_t *job)
     uint32_t final_size = 0, current_total = 0;
     bool side_seen = false, side_done = false, side_error = false, final = false;
     while (ok && !final) {
-        if (st.started) { stream_progress(&st, false); stream_check_underrun(&st); }
+        if (st.started) {
+            stream_progress(&st, false);
+            stream_check_underrun(&st);
+            /* No new bytes may be coming this pass: a decoded partial
+             * segment still queues if the speaker buffer is running low. */
+            ok = stream_flush_pending(&st, false);
+            if (!ok) break;
+        }
         if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
         if (muse_voice_clip_drops() != job->drops) {
             ok = fail(&o, "interrupted", "a talk press, a call or a mute stopped the stream");
@@ -901,7 +954,16 @@ static void run_stream(job_t *job)
         if (now >= deadline) { ok = fail(&o, "timed_out", "the stream took too long"); break; }
         if (now - last_side >= (st.started ? STREAM_SIDE_POLL_US : STREAM_SIDE_FIRST_POLL_US)) {
             last_side = now;
+            int64_t side_since_us = esp_timer_get_time();
             int side = stream_sidecar(job, side_url, &final_size, &side_seen);
+            st.last_sidecar_ms = (int)((esp_timer_get_time() - side_since_us) / 1000);
+            if (st.last_sidecar_ms > st.max_sidecar_ms) st.max_sidecar_ms = st.last_sidecar_ms;
+            if (st.last_sidecar_ms > 250) {
+                ESP_LOGW(TAG, "media.stream_file slow sidecar poll %d ms (ahead %u ms, pending %u frames)",
+                         st.last_sidecar_ms,
+                         (unsigned)(stream_buffered_ahead_frames(&st) * 1000 / SOUND_RATE),
+                         (unsigned)st.pending_frames);
+            }
             if (side < 0 && !side_error) {
                 /* Synthesis failed part-way (voice service overloaded is
                  * the seen case). Aborting here cut speech after the
@@ -920,7 +982,16 @@ static void run_stream(job_t *job)
         size_t want = chunk_cap;
         if (want > STREAM_MAX_BYTES - st.offset) want = STREAM_MAX_BYTES - st.offset;
         reply_t r;
+        int64_t fetch_since_us = esp_timer_get_time();
         get_range(job, url, st.offset, chunk, want, now + 10 * 1000000LL, &r);
+        st.last_fetch_ms = (int)((esp_timer_get_time() - fetch_since_us) / 1000);
+        if (st.last_fetch_ms > st.max_fetch_ms) st.max_fetch_ms = st.last_fetch_ms;
+        if (st.started && st.last_fetch_ms > 250) {
+            ESP_LOGW(TAG, "media.stream_file slow fetch %d ms at offset %u (ahead %u ms, pending %u frames)",
+                     st.last_fetch_ms, (unsigned)st.offset,
+                     (unsigned)(stream_buffered_ahead_frames(&st) * 1000 / SOUND_RATE),
+                     (unsigned)st.pending_frames);
+        }
         if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
         if (r.timed_out || r.not_sent) {
             vTaskDelay(pdMS_TO_TICKS(st.first_byte_us ? STREAM_POLL_MS : STREAM_FIRST_POLL_MS));
@@ -998,9 +1069,11 @@ static void run_stream(job_t *job)
         vTaskDelay(pdMS_TO_TICKS(300));   /* Latest Reply completes its reveal */
     }
     if (ok) {
-        ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s), %u segments, %d underrun%s, %d skipped%s",
+        ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s), %u segments, %d underrun%s, %d skipped, "
+                      "%d partial flushes, max fetch %d ms, max sidecar %d ms%s",
                  (unsigned)st.offset, (unsigned)st.decoded_frames, job->kind,
                  (unsigned)st.next_seq, st.underruns, st.underruns == 1 ? "" : "s", st.skipped,
+                 st.partial_flushes, st.max_fetch_ms, st.max_sidecar_ms,
                  st.truncated ? ", truncated" : "");
     } else {
         ESP_LOGW(TAG, "media.stream_file not played: %s (%u bytes)", o.code ? o.code : "?", (unsigned)st.offset);

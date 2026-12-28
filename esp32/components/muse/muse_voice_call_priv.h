@@ -62,6 +62,9 @@ bool muse_voice_call_init(void);
 bool muse_voice_call_poll(void);
 /* A call is starting, running or ending: poll quickly, don't idle-close. */
 bool muse_voice_call_busy(void);
+/* A call itself is starting, running or ending, not only an earlier call's
+ * end-call cleanup: its captions own the reply until this goes false. */
+bool muse_voice_call_active(void);
 /* The reply buffer can't take another frame's audio: leave the socket for now. */
 bool muse_voice_call_rx_full(void);
 /* Frames on the call's streams. `date` is the response's Date header, or NULL. */

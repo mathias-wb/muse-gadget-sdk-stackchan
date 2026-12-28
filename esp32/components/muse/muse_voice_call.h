@@ -153,9 +153,15 @@ typedef struct {
 } muse_voice_call_ptt_status_t;
 
 void muse_voice_call_ptt_status(muse_voice_call_ptt_status_t *out);
-/* Live, and Muse still has a caller turn open; on a hands-free call also its
- * first reply is done and the server doesn't hear the caller talking. */
+/* Live, and Muse still has a caller turn open, including awaiting its first
+ * reply (a tool fetch is Thinking); on a hands-free call the server does not
+ * hear the caller talking. */
 bool muse_voice_call_working(void);
+/* The server hears the caller speaking now (hands-free presentation puts
+ * Listening ahead of a caption hold or the mic settle tail). */
+bool muse_voice_call_user_speaking(void);
+/* A caller turn is open and its first reply has not finished. */
+bool muse_voice_call_awaiting_reply(void);
 
 /* Provided by the app: the Link node id ("gadget-xxxxxx", or the id stored at
  * an earlier setup, such as "homelink-xxxxxx") the call names as

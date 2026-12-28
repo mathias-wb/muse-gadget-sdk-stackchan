@@ -222,7 +222,8 @@ long muse_vc_decode_audio(muse_vc_resampler_t *down, muse_vc_span_t b64, uint8_t
 typedef struct {
     bool full_duplex;
     int64_t tail_us;
-    int64_t audible_until_us;
+    int64_t audible_until_us;       /* playback plus the mic settle tail */
+    int64_t presenting_until_us;    /* playback itself, for Speaking lights */
     int64_t converge_us, hold_until_us;
 } muse_vc_gate_t;
 
@@ -239,8 +240,12 @@ void muse_vc_gate_playout(muse_vc_gate_t *g, const int16_t *pcm, size_t n, int64
 /* Playback was dropped (barge-in): only the tail of what already sounded remains. */
 void muse_vc_gate_flush(muse_vc_gate_t *g, int64_t now_us);
 bool muse_vc_gate_mic_open(const muse_vc_gate_t *g, int64_t now_us);
-/* Muse is audibly talking (what played, plus the tail): the call shows SPEAKING, half or full duplex. */
+/* Muse is audibly talking (what played, plus the tail): the mic gate's view. */
 bool muse_vc_gate_audible(const muse_vc_gate_t *g, int64_t now_us);
+/* Muse's playback itself is sounding, without the mic settle tail: the call
+ * shows SPEAKING for this, so orange does not linger into the caller's turn
+ * while the half-duplex mic is still shut against echo. */
+bool muse_vc_gate_presenting(const muse_vc_gate_t *g, int64_t now_us);
 
 /* ---- Full duplex: a talker over Muse ----
  * While Muse talks, an echo canceller's residue of its voice follows its syllables: frame rms near the room's floor

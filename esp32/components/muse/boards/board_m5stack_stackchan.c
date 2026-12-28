@@ -223,6 +223,19 @@ static sc_head_plan_t s_muse_head = {
     .win = { .yaw = { YAW_MIN, YAW_CENTER, YAW_MAX }, .pitch = { PITCH_MIN, PITCH_CENTER, PITCH_MAX } },
 };
 static sc_light_t s_muse_light;
+/* One LED held in its own colour over whatever else the strips show:
+ * the job-approval light (red on LED 0 only, never both strips). It
+ * overlays the explicit yellow/green colour and state animations on
+ * that one LED, waits under the celebration rainbow, dims in quiet
+ * hours, and clears on a top tap, on hold expiry, or when Muse clears
+ * it. Under s_muse_lock; dirty asks the motion loop to redraw the base
+ * frame when nothing else is writing. */
+static struct {
+    bool on;
+    bool dirty;
+    uint8_t led, r, g, b;
+    int64_t until_us;   /* 0: until cleared */
+} s_led_overlay;
 /* The registered animation running (Developer > Animations, greet
  * at boot, or any caller by ID): its LED timeline and head steps.
  * Under s_muse_lock; s_animation_ended tells the motion task to restore
@@ -250,6 +263,160 @@ static bool s_body_fault;   /* the body's power couldn't be confirmed at boot: s
 #define MUSE_LIGHT_MAX         168
 static void muse_cancel(void);
 static bool muse_cancel_locked(bool light);
+
+/* Lightweight timing aggregates, always on for this board: LVGL lock
+ * wait and hold, frame render, flush submit and flush completion wait,
+ * motion-loop scheduling and work, top-touch polling, LED refresh and
+ * power polling. One summary line every 10 s while a wake, call or
+ * streamed reply is active, else every 30 s if frames drew. Separate
+ * mutation, flushing and scheduling before optimising any of them;
+ * the display SPI stays at its safe 40 MHz. */
+typedef struct {
+    uint32_t count;
+    uint64_t total_us;
+    uint32_t max_us;
+} sc_timing_t;
+
+static portMUX_TYPE s_timing_lock __attribute__((unused)) = portMUX_INITIALIZER_UNLOCKED;
+/* Exactly one ack in each block of four eligible wakes (wake.h). Motion
+ * task only; file scope so host tests can reset it between scenarios. */
+static sc_wake_bag_t s_wake_bag __attribute__((unused));
+typedef struct {
+    sc_timing_t lock_wait, lock_hold;
+    sc_timing_t frame, render, flush_submit, flush_wait;
+    sc_timing_t motion_period, motion_work, top_touch, led;
+    sc_timing_t power_key, power_read;
+    uint32_t frames, flushes, pixels, led_deduped, lock_timeouts;
+    int64_t window_since_us;
+} sc_timing_window_t;
+static sc_timing_window_t s_timing __attribute__((unused));
+/* The frame being drawn, LVGL task only. */
+static struct {
+    int64_t start_us, flush_from_us, wait_from_us;
+    uint64_t flush_us, wait_us;
+    uint32_t pixels, flushes;
+} s_timing_frame __attribute__((unused));
+/* Display lock ownership, for hold time across nested locks. */
+static TaskHandle_t s_display_lock_owner __attribute__((unused));
+static unsigned s_display_lock_depth __attribute__((unused));
+static int64_t s_display_lock_since_us __attribute__((unused));
+
+static void timing_add(sc_timing_t *timing, int64_t us)
+{
+    if (us < 0) us = 0;
+    taskENTER_CRITICAL(&s_timing_lock);
+    timing->count++;
+    timing->total_us += (uint64_t)us;
+    if ((uint64_t)us > timing->max_us) timing->max_us = (uint32_t)us;
+    taskEXIT_CRITICAL(&s_timing_lock);
+}
+
+static unsigned timing_avg_tenths_ms(const sc_timing_t *timing)
+{
+    if (!timing->count) return 0;
+    return (unsigned)(timing->total_us / timing->count / 100);
+}
+
+static void timing_log_if_due(int64_t now, bool active)
+{
+    taskENTER_CRITICAL(&s_timing_lock);
+    if (!s_timing.window_since_us) s_timing.window_since_us = now;
+    int64_t window_us = now - s_timing.window_since_us;
+    bool due = (active && window_us >= 10000000) ||
+               (s_timing.frames && window_us >= 30000000);
+    sc_timing_window_t snapshot = { 0 };
+    if (due) {
+        snapshot = s_timing;
+        memset(&s_timing, 0, sizeof(s_timing));
+        s_timing.window_since_us = now;
+    }
+    taskEXIT_CRITICAL(&s_timing_lock);
+    if (!due) return;
+    unsigned frame_avg = timing_avg_tenths_ms(&snapshot.frame);
+    unsigned render_avg = timing_avg_tenths_ms(&snapshot.render);
+    unsigned submit_avg = timing_avg_tenths_ms(&snapshot.flush_submit);
+    unsigned wait_avg = timing_avg_tenths_ms(&snapshot.flush_wait);
+    unsigned lock_wait_avg = timing_avg_tenths_ms(&snapshot.lock_wait);
+    unsigned lock_hold_avg = timing_avg_tenths_ms(&snapshot.lock_hold);
+    unsigned period_avg = timing_avg_tenths_ms(&snapshot.motion_period);
+    unsigned work_avg = timing_avg_tenths_ms(&snapshot.motion_work);
+    unsigned top_avg = timing_avg_tenths_ms(&snapshot.top_touch);
+    unsigned led_avg = timing_avg_tenths_ms(&snapshot.led);
+    unsigned key_avg = timing_avg_tenths_ms(&snapshot.power_key);
+    unsigned read_avg = timing_avg_tenths_ms(&snapshot.power_read);
+    ESP_LOGI(TAG, "timing %lld s: frames %u flushes %u px/frame %u, frame %u.%u/%u ms render %u.%u flush submit %u.%u/%u wait %u.%u/%u; "
+                  "lock wait %u.%u/%u ms n%u hold %u.%u/%u timeouts %u; motion period %u.%u/%u work %u.%u/%u top %u.%u/%u; "
+                  "led %u.%u/%u deduped %u; power key %u.%u/%u read %u.%u/%u",
+             (long long)(window_us / 1000000), (unsigned)snapshot.frames, (unsigned)snapshot.flushes,
+             (unsigned)(snapshot.frames ? snapshot.pixels / snapshot.frames : 0),
+             frame_avg / 10, frame_avg % 10, (unsigned)(snapshot.frame.max_us / 1000),
+             render_avg / 10, render_avg % 10,
+             submit_avg / 10, submit_avg % 10, (unsigned)(snapshot.flush_submit.max_us / 1000),
+             wait_avg / 10, wait_avg % 10, (unsigned)(snapshot.flush_wait.max_us / 1000),
+             lock_wait_avg / 10, lock_wait_avg % 10, (unsigned)(snapshot.lock_wait.max_us / 1000),
+             (unsigned)snapshot.lock_wait.count,
+             lock_hold_avg / 10, lock_hold_avg % 10, (unsigned)(snapshot.lock_hold.max_us / 1000),
+             (unsigned)snapshot.lock_timeouts,
+             period_avg / 10, period_avg % 10, (unsigned)(snapshot.motion_period.max_us / 1000),
+             work_avg / 10, work_avg % 10, (unsigned)(snapshot.motion_work.max_us / 1000),
+             top_avg / 10, top_avg % 10, (unsigned)(snapshot.top_touch.max_us / 1000),
+             led_avg / 10, led_avg % 10, (unsigned)(snapshot.led.max_us / 1000),
+             (unsigned)snapshot.led_deduped,
+             key_avg / 10, key_avg % 10, (unsigned)(snapshot.power_key.max_us / 1000),
+             read_avg / 10, read_avg % 10, (unsigned)(snapshot.power_read.max_us / 1000));
+}
+
+static void display_timing_event(lv_event_t *event)
+{
+    int64_t now = esp_timer_get_time();
+    switch (lv_event_get_code(event)) {
+    case LV_EVENT_REFR_START:
+        memset(&s_timing_frame, 0, sizeof(s_timing_frame));
+        s_timing_frame.start_us = now;
+        break;
+    case LV_EVENT_FLUSH_START: {
+        const lv_area_t *area = lv_event_get_param(event);
+        s_timing_frame.flush_from_us = now;
+        s_timing_frame.flushes++;
+        if (area) s_timing_frame.pixels += (uint32_t)lv_area_get_size(area);
+        break;
+    }
+    case LV_EVENT_FLUSH_FINISH:
+        if (s_timing_frame.flush_from_us) {
+            s_timing_frame.flush_us += (uint64_t)(now - s_timing_frame.flush_from_us);
+            s_timing_frame.flush_from_us = 0;
+        }
+        break;
+    case LV_EVENT_FLUSH_WAIT_START:
+        s_timing_frame.wait_from_us = now;
+        break;
+    case LV_EVENT_FLUSH_WAIT_FINISH:
+        if (s_timing_frame.wait_from_us) {
+            s_timing_frame.wait_us += (uint64_t)(now - s_timing_frame.wait_from_us);
+            s_timing_frame.wait_from_us = 0;
+        }
+        break;
+    case LV_EVENT_REFR_READY:
+        if (s_timing_frame.start_us && s_timing_frame.flushes) {
+            int64_t frame_us = now - s_timing_frame.start_us;
+            int64_t render_us = frame_us - (int64_t)s_timing_frame.flush_us -
+                                (int64_t)s_timing_frame.wait_us;
+            timing_add(&s_timing.frame, frame_us);
+            timing_add(&s_timing.render, render_us > 0 ? render_us : 0);
+            timing_add(&s_timing.flush_submit, (int64_t)s_timing_frame.flush_us);
+            timing_add(&s_timing.flush_wait, (int64_t)s_timing_frame.wait_us);
+            taskENTER_CRITICAL(&s_timing_lock);
+            s_timing.frames++;
+            s_timing.flushes += s_timing_frame.flushes;
+            s_timing.pixels += s_timing_frame.pixels;
+            taskEXIT_CRITICAL(&s_timing_lock);
+        }
+        memset(&s_timing_frame, 0, sizeof(s_timing_frame));
+        break;
+    default:
+        break;
+    }
+}
 
 /* -------------------------------------------------------------------------
  * Feetech SCS0009 Serial Bus Servo Driver (with Pitch Stall Protection)
@@ -926,6 +1093,11 @@ static void top_tap_single(void)
     if (was_on) {
         sc_light_cancel(&s_muse_light);
     }
+    bool overlay_was_on = s_led_overlay.on;
+    if (overlay_was_on) {
+        s_led_overlay.on = false;   /* a tap acknowledges the job light too */
+        s_led_overlay.dirty = true;
+    }
     /* A tap stops the animation itself, head move included, not only
      * its light: a named animation, or a celebration dance however it
      * was started. */
@@ -939,7 +1111,8 @@ static void top_tap_single(void)
         (void)muse_cancel_locked(false);
     }
     taskEXIT_CRITICAL(&s_muse_lock);
-    ESP_LOGI(TAG, "top touch tap: %s%s", was_on ? "notification colour cleared" : "no notification colour was on",
+    ESP_LOGI(TAG, "top touch tap: %s%s%s", was_on ? "notification colour cleared" : "no notification colour was on",
+             overlay_was_on ? ", LED overlay cleared" : "",
              animation_was_on ? ", animation stopped" : "");
 }
 
@@ -955,25 +1128,44 @@ static void top_touch_poll(int64_t now)
 {
     static sc_top_touch_t touch;
     static sc_top_tap_classifier_t classifier;
-    static bool failed_logged;
+    static unsigned failed_reads;
+    static int64_t retry_after_us;
     if (!s_si12t_dev) {
         return;
     }
     if (muse_state_asleep() || muse_state_mode(NULL) == MUSE_MODE_OFF) {
         memset(&touch, 0, sizeof(touch));
         classifier.pending = false;
+        failed_reads = 0;
+        retry_after_us = 0;
         return;
+    }
+    if (now < retry_after_us) {
+        return;   /* backing off: no sample, and no extra I2C contention */
     }
     uint8_t output = 0, reg = SI12T_REG_OUTPUT1;
     esp_err_t err = i2c_master_transmit_receive(s_si12t_dev, &reg, 1, &output, 1, 5);
     if (err != ESP_OK) {
-        if (!failed_logged) {
-            ESP_LOGW(TAG, "Si12T head touch read failed (%s)", esp_err_to_name(err));
-            failed_logged = true;
+        /* No sample, never a release: touch and classifier state stand.
+         * Back off 40 ms, doubling to a 320 ms cap, so a transient bus
+         * error (one ESP_ERR_INVALID_RESPONSE was seen) cannot turn into
+         * a 25 Hz retry storm on the shared I2C bus. Log the first, then
+         * every sixteenth, and the recovery. */
+        failed_reads++;
+        unsigned shift = failed_reads - 1 < 3 ? failed_reads - 1 : 3;
+        int64_t backoff_us = (int64_t)40000 << shift;
+        retry_after_us = now + backoff_us;
+        if (failed_reads == 1 || failed_reads % 16 == 0) {
+            ESP_LOGW(TAG, "Si12T head touch read failed (%s, %u in a row, retry in %lld ms)",
+                     esp_err_to_name(err), failed_reads, (long long)(backoff_us / 1000));
         }
         return;
     }
-    failed_logged = false;
+    if (failed_reads > 1) {
+        ESP_LOGI(TAG, "Si12T head touch recovered after %u failed reads", failed_reads);
+    }
+    failed_reads = 0;
+    retry_after_us = 0;
     if (classifier.pending && now - classifier.pending_since_us > 2000000) {
         /* Polls were missed for longer than a double tap can span:
          * that tap is stale, not a clear or a toggle now. */
@@ -1018,9 +1210,36 @@ static esp_err_t stackchan_set_leds_frame(const uint8_t rgb[PY32_LED_COUNT][3])
     if (!s_py32_dev) {
         return ESP_ERR_INVALID_STATE;
     }
+    /* The per-LED overlay (job approval: red on LED 0) rides on every
+     * frame, so state animations and the explicit yellow/green colour
+     * keep the other eleven LEDs. It waits under the celebration
+     * rainbow, which owns all twelve, and never lights a dark or
+     * powering-off head. Quiet hours dim it to the same cap. */
+    uint8_t frame[PY32_LED_COUNT][3];
+    memcpy(frame, rgb, sizeof(frame));
+    taskENTER_CRITICAL(&s_muse_lock);
+    bool overlay = s_led_overlay.on && !s_muse_low &&
+                   !(s_muse_head.running && s_muse_head.cur.kind == SC_MOVE_CELEBRATE) &&
+                   atomic_load(&s_motion_req) == 0;
+    uint8_t o_led = s_led_overlay.led, o_r = s_led_overlay.r;
+    uint8_t o_g = s_led_overlay.g, o_b = s_led_overlay.b;
+    taskEXIT_CRITICAL(&s_muse_lock);
+    if (overlay && !muse_state_asleep() && muse_state_mode(NULL) != MUSE_MODE_OFF) {
+        if (muse_settings_quiet_hours_active()) {
+            int max = o_r > o_g ? (o_r > o_b ? o_r : o_b) : (o_g > o_b ? o_g : o_b);
+            if (max > QUIET_LED_MAX) {
+                o_r = (uint8_t)((o_r * QUIET_LED_MAX + max / 2) / max);
+                o_g = (uint8_t)((o_g * QUIET_LED_MAX + max / 2) / max);
+                o_b = (uint8_t)((o_b * QUIET_LED_MAX + max / 2) / max);
+            }
+        }
+        frame[o_led][0] = o_r;
+        frame[o_led][1] = o_g;
+        frame[o_led][2] = o_b;
+    }
     uint8_t ram[PY32_LED_COUNT * 2];
     for (int i = 0; i < PY32_LED_COUNT; i++) {
-        uint16_t c565 = ((rgb[i][0] & 0xF8) << 8) | ((rgb[i][1] & 0xFC) << 3) | (rgb[i][2] >> 3);
+        uint16_t c565 = ((frame[i][0] & 0xF8) << 8) | ((frame[i][1] & 0xFC) << 3) | (frame[i][2] >> 3);
         ram[i * 2] = (uint8_t)(c565 & 0xFF);
         ram[i * 2 + 1] = (uint8_t)((c565 >> 8) & 0xFF);
     }
@@ -1035,6 +1254,9 @@ static esp_err_t stackchan_set_leds_frame(const uint8_t rgb[PY32_LED_COUNT][3])
     int64_t now = esp_timer_get_time();
     if (s_led_dedupe && have_last && !memcmp(ram, last_ram, sizeof(ram)) &&
         now - last_write_us < 250000) {
+        taskENTER_CRITICAL(&s_timing_lock);
+        s_timing.led_deduped++;
+        taskEXIT_CRITICAL(&s_timing_lock);
         return ESP_OK;
     }
     esp_err_t err = py32_write_reg(PY32_REG_LED_RAM_START, ram, sizeof(ram));
@@ -1050,6 +1272,7 @@ static esp_err_t stackchan_set_leds_frame(const uint8_t rgb[PY32_LED_COUNT][3])
         s_led_write_failures++;
         have_last = false;   /* retry the same frame next loop */
     }
+    timing_add(&s_timing.led, esp_timer_get_time() - now);
     return err;
 }
 
@@ -1096,6 +1319,10 @@ static bool muse_cancel_locked(bool light)
     }
     sc_head_cancel(&s_muse_head);
     if (light) {
+        /* The per-LED overlay is not cancelled here: screen sleep, a low
+         * battery and stale plans suppress it in the frame writer, and
+         * it returns on wake. Only a top tap, hold expiry, an explicit
+         * clear or the power-off path ends it. */
         sc_light_cancel(&s_muse_light);
     }
     return on;
@@ -1114,6 +1341,8 @@ static void muse_cancel(void)
 {
     taskENTER_CRITICAL(&s_muse_lock);
     bool on = muse_cancel_locked(true);
+    s_led_overlay.on = false;   /* a power-off ends the job light too */
+    s_led_overlay.dirty = true;
     taskEXIT_CRITICAL(&s_muse_lock);
     s_muse_pose_tries = 0;   /* the next move asks the servos from its first try */
     muse_log_cancel(on, true, "a power-off");
@@ -1568,6 +1797,52 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why)
     return ESP_OK;
 }
 
+/* One LED in its own colour over the rest: the job-approval light is
+ * red on LED 0 only, separate from the yellow Feed colour and the green
+ * GitHub colour, which keep the other eleven LEDs. hold_ms 0 clears it
+ * now; a negative hold keeps it until cleared. The celebration rainbow
+ * still owns all twelve while it dances, and the overlay returns after. */
+esp_err_t stackchan_lights_led(int led, int r, int g, int b, int hold_ms, const char **why)
+{
+    *why = NULL;
+    if (led < 0 || led >= PY32_LED_COUNT) {
+        *why = "led is 0 to 11";
+        return ESP_ERR_INVALID_ARG;
+    }
+    const char *no = muse_refusal(false);
+    if (no) {
+        *why = no;
+        return ESP_ERR_INVALID_STATE;
+    }
+    bool quiet = muse_settings_quiet_hours_active();
+    if (hold_ms != 0 && !quiet) {
+        muse_wake();
+    }
+    r = muse_light_level(r, 8);
+    g = muse_light_level(g, 4);
+    b = muse_light_level(b, 8);
+    taskENTER_CRITICAL(&s_muse_lock);
+    muse_mode_t mode = muse_state_mode(NULL);
+    bool low = s_muse_low, off = atomic_load(&s_motion_req) != 0 || mode == MUSE_MODE_OFF;
+    if (!low && !off) {
+        s_led_overlay.on = hold_ms != 0;
+        s_led_overlay.dirty = true;
+        s_led_overlay.led = (uint8_t)led;
+        s_led_overlay.r = (uint8_t)r;
+        s_led_overlay.g = (uint8_t)g;
+        s_led_overlay.b = (uint8_t)b;
+        s_led_overlay.until_us = hold_ms > 0 ? esp_timer_get_time() + (int64_t)hold_ms * 1000 : 0;
+    }
+    taskEXIT_CRITICAL(&s_muse_lock);
+    if (low || off) {
+        *why = low ? MUSE_LOW_BATTERY : "Stack-Chan is powering off";
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_LOGI(TAG, "LED %d overlay %d,%d,%d asked for %d ms%s", led, r, g, b, hold_ms,
+             quiet ? " (quiet hours: shown dim)" : "");
+    return ESP_OK;
+}
+
 /* One registered animation: cancel what the head was doing and start
  * its timeline. Queued animations then queue the descriptor's head
  * steps. Pose-driven animations queue nothing: the motion task
@@ -1779,6 +2054,51 @@ static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_
  * Background Motion & Expressive State Animation Task
  * ------------------------------------------------------------------------- */
 
+static const char *presentation_owner_name(sc_presentation_owner_t owner)
+{
+    switch (owner) {
+    case SC_PRESENTATION_SAFETY: return "safety";
+    case SC_PRESENTATION_CELEBRATION: return "celebration";
+    case SC_PRESENTATION_DEVELOPER: return "developer";
+    case SC_PRESENTATION_SPEAKING: return "speaking";
+    case SC_PRESENTATION_THINKING: return "thinking";
+    case SC_PRESENTATION_WAKE: return "wake";
+    case SC_PRESENTATION_LISTENING: return "listening";
+    case SC_PRESENTATION_EXPLICIT: return "explicit colour";
+    case SC_PRESENTATION_LEGACY: return "legacy";
+    }
+    return "?";
+}
+
+static const char *board_mode_name(muse_mode_t mode)
+{
+    switch (mode) {
+    case MUSE_MODE_BOOT: return "boot";
+    case MUSE_MODE_IDLE: return "idle";
+    case MUSE_MODE_LISTENING: return "listening";
+    case MUSE_MODE_THINKING: return "thinking";
+    case MUSE_MODE_SPEAKING: return "speaking";
+    case MUSE_MODE_ERROR: return "error";
+    case MUSE_MODE_OFF: return "off";
+    default: return "?";
+    }
+}
+
+static const char *board_call_view_name(muse_voice_view_t view)
+{
+    switch (view) {
+    case MUSE_VOICE_VIEW_NONE: return "none";
+    case MUSE_VOICE_VIEW_CONNECTING: return "connecting";
+    case MUSE_VOICE_VIEW_READY: return "ready";
+    case MUSE_VOICE_VIEW_LISTENING: return "listening";
+    case MUSE_VOICE_VIEW_THINKING: return "thinking";
+    case MUSE_VOICE_VIEW_WORKING: return "working";
+    case MUSE_VOICE_VIEW_SPEAKING: return "speaking";
+    case MUSE_VOICE_VIEW_ENDING: return "ending";
+    }
+    return "?";
+}
+
 static void stackchan_motion_task(void *arg)
 {
     (void)arg;
@@ -1812,12 +2132,14 @@ static void stackchan_motion_task(void *arg)
     uint32_t idle_led_ticks = 0;   /* idle's own LED dark: on time, whatever Muse's moves do to the head's settle */
     bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
     bool quiet_hours_was = quiet_start;   /* programmable quiet hours, output only */
+    bool low_battery_was = false;   /* overlay redraw on low-battery edges */
     bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
     bool pct_healthy = false;   /* the last percentage read was over 20 %, kept across a reading without one */
     int low_mv_loops = 0;   /* consecutive loops at or under the voltage guard on battery */
     int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
     /* Wake acknowledgement variant, chosen once when a wake arms:
-     * 1 in 4 fast ack, 3 in 4 curious. Quiet hours show the same
+     * exactly one ack in each block of four eligible wakes, the other
+     * three curious (wake.h's shuffled bag). Quiet hours show the same
      * variant's colours dimmed, with no servo movement. The ack's
      * LED afterglow outlives the armed wait into listening (speech
      * capture disarms the wake), then fades as the head eases back:
@@ -1846,10 +2168,10 @@ static void stackchan_motion_task(void *arg)
     bool prev_stream_speaking = false;
     bool prev_mic_ring = false;
     bool thinking_was = false;
-    int64_t thinking_since_us = 0;
+    int64_t thinking_since_us = 0, thinking_last_us = 0;
     int thinking_start_yaw = YAW_CENTER, thinking_start_pitch = PITCH_CENTER;
     bool speaking_was = false;
-    int64_t speaking_since_us = 0;
+    int64_t speaking_since_us = 0, speaking_last_us = 0;
     int speaking_start_yaw = YAW_CENTER, speaking_start_pitch = PITCH_CENTER;
     bool listening_was = false;
     bool in_call_was = false;
@@ -1871,6 +2193,7 @@ static void stackchan_motion_task(void *arg)
     int64_t preview_seen_since_us = 0;
     int preview_start_yaw = YAW_CENTER, preview_start_pitch = PITCH_CENTER;
     sc_presentation_owner_t prev_owner = SC_PRESENTATION_LEGACY;
+    int64_t owner_since_us = 0;
     int64_t resume_since_us = 0;
     int resume_start_yaw = YAW_CENTER, resume_start_pitch = PITCH_CENTER;
     /* Live-state descriptors, declared in the registry. The board
@@ -1903,6 +2226,7 @@ static void stackchan_motion_task(void *arg)
         int64_t wait_from = esp_timer_get_time();
         int wait_ms = 40;
         if (loop_start_us) {
+            timing_add(&s_timing.motion_work, wait_from - loop_start_us);
             int64_t spent_ms = (wait_from - loop_start_us) / 1000;
             wait_ms = spent_ms >= 39 ? 1 : (int)(40 - spent_ms);
             static int64_t gap_logged_us;   /* rate-limit the diagnostic itself */
@@ -1916,7 +2240,11 @@ static void stackchan_motion_task(void *arg)
             }
         }
         vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        int64_t previous_loop_start_us = loop_start_us;
         loop_start_us = esp_timer_get_time();
+        if (previous_loop_start_us) {
+            timing_add(&s_timing.motion_period, loop_start_us - previous_loop_start_us);
+        }
         unsigned parked = motion_park();
         if (parked && atomic_load(&s_motion_released) == parked) {
             quiet = true;   /* the power-off released torque and turned the LEDs off, as far as its black went */
@@ -1938,7 +2266,9 @@ static void stackchan_motion_task(void *arg)
          * tap clears the notification colour before this loop draws. */
         int64_t top_touch_since_us = esp_timer_get_time();
         top_touch_poll(now);
-        prev_top_touch_ms = (esp_timer_get_time() - top_touch_since_us) / 1000;
+        int64_t top_touch_us = esp_timer_get_time() - top_touch_since_us;
+        timing_add(&s_timing.top_touch, top_touch_us);
+        prev_top_touch_ms = top_touch_us / 1000;
         prev_led_failures = s_led_write_failures;
 
         /* Check battery power on every loop, asleep or not, so a low percentage read while the screen is
@@ -1982,7 +2312,11 @@ static void stackchan_motion_task(void *arg)
         taskENTER_CRITICAL(&s_muse_lock);
         s_muse_low = low_battery;
         bool low_ended = low_battery && muse_cancel_locked(true);
+        if (low_battery != low_battery_was && s_led_overlay.on) {
+            s_led_overlay.dirty = true;   /* suppressed on low, restored after */
+        }
         taskEXIT_CRITICAL(&s_muse_lock);
+        low_battery_was = low_battery;
         if (low_battery) {
             s_muse_pose_tries = 0;
         }
@@ -2005,6 +2339,13 @@ static void stackchan_motion_task(void *arg)
         }
         if (!quiet_hours && quiet_hours_was) {
             prev_mode = (muse_mode_t)-1;   /* restore torque/patterns now, not at the next mode change */
+        }
+        if (quiet_hours != quiet_hours_was) {
+            /* The overlay dims or brightens with quiet hours even when
+             * no explicit colour is lit underneath it. */
+            taskENTER_CRITICAL(&s_muse_lock);
+            if (s_led_overlay.on) s_led_overlay.dirty = true;
+            taskEXIT_CRITICAL(&s_muse_lock);
         }
         quiet_hours_was = quiet_hours;
         bool wake_armed = muse_wakeword_armed();   /* one read a loop: every branch below agrees */
@@ -2059,17 +2400,27 @@ static void stackchan_motion_task(void *arg)
         prev_wake_turn = wake_turn;
         prev_stream_speaking = stream_speaking;
         prev_mic_ring = mic_ring;
+        /* Preserve the Thinking arc and Speaking entry across a brief
+         * state flap (a caption hold or working gap during a tool fetch
+         * reset the arc to its start and read as erratic). A genuine new
+         * state after a longer gap starts fresh. */
         if (thinking_now && !thinking_was) {
-            thinking_since_us = now;
+            if (!thinking_last_us || now - thinking_last_us > 1500000) {
+                thinking_since_us = now;
+            }
             thinking_start_yaw = sent_yaw;
             thinking_start_pitch = sent_pitch;
         }
+        if (thinking_now) thinking_last_us = now;
         thinking_was = thinking_now;
         if (speaking_now && !speaking_was) {
-            speaking_since_us = now;
+            if (!speaking_last_us || now - speaking_last_us > 700000) {
+                speaking_since_us = now;
+            }
             speaking_start_yaw = sent_yaw;
             speaking_start_pitch = sent_pitch;
         }
+        if (speaking_now) speaking_last_us = now;
         speaking_was = speaking_now;
 
         /* The boot greet, once the first power reading is in: green,
@@ -2161,7 +2512,7 @@ static void stackchan_motion_task(void *arg)
                 wake_ack_fading = false;
             } else {
                 uint32_t draw = esp_random();
-                wake_variant = sc_wake_variant_choose(draw);
+                wake_variant = sc_wake_bag_choose(&s_wake_bag, draw);
                 wake_armed_since_us = now;
                 wake_start_yaw = sent_yaw;
                 wake_start_pitch = sent_pitch;
@@ -2175,9 +2526,10 @@ static void stackchan_motion_task(void *arg)
                 } else {
                     wake_curious_count++;
                 }
-                ESP_LOGI(TAG, "wake acknowledgement: %s (bucket %u, ack %u curious %u)",
+                ESP_LOGI(TAG, "wake acknowledgement: %s (bag slot %u/4, ack slot %u, %u left in block, ack %u curious %u)",
                          wake_variant == SC_WAKE_ACK ? "ack (1 in 4)" : "curious (3 in 4)",
-                         (unsigned)sc_wake_variant_bucket(draw),
+                         (unsigned)s_wake_bag.position, (unsigned)s_wake_bag.ack_slot + 1,
+                         (unsigned)s_wake_bag.remaining,
                          wake_ack_count, wake_curious_count);
             }
         }
@@ -2275,6 +2627,9 @@ static void stackchan_motion_task(void *arg)
         }
         if (woke) {
             listening_was = false;   /* its pulse restarts visibly below */
+            taskENTER_CRITICAL(&s_muse_lock);
+            if (s_led_overlay.on) s_led_overlay.dirty = true;   /* suppressed while dark, back on wake */
+            taskEXIT_CRITICAL(&s_muse_lock);
         }
         bool torque_was_on = torque_active;   /* a Muse move this loop starts from where the servos say, if not */
         float t = (float)(esp_timer_get_time() % 31415926) / 1000000.0f;
@@ -2338,6 +2693,8 @@ static void stackchan_motion_task(void *arg)
             listening_was = false;
             thinking_was = false;
             speaking_was = false;
+            thinking_last_us = 0;
+            speaking_last_us = 0;
         }
         call_ending_was = call_ending;
         if (in_call) {
@@ -2506,7 +2863,6 @@ static void stackchan_motion_task(void *arg)
             resume_start_yaw = sent_yaw;
             resume_start_pitch = sent_pitch;
         }
-        prev_owner = owner;
 
         /* Muse's explicit colour shows only when it owns the loop.
          * Under an animation it is held and redrawn afterwards. */
@@ -2517,6 +2873,60 @@ static void stackchan_motion_task(void *arg)
             /* The colour landed after the owner was sampled: it owns
              * this loop, so no legacy pattern draws over it. */
             owner = SC_PRESENTATION_EXPLICIT;
+        }
+        if (owner != prev_owner) {
+            /* The winner, with the inputs that chose it. Logged for call
+             * and conversation states, where a wrong light needs tracing;
+             * idle legacy/explicit churn stays quiet. */
+            bool trace = in_call || call_ending || wake_armed || wake_turn ||
+                         stream_speaking || sc_presentation_is_animation(owner) ||
+                         sc_presentation_is_animation(prev_owner);
+            if (trace) {
+                ESP_LOGI(TAG, "presentation owner %s -> %s (mode %s, call view %s, previous %lld ms, quiet %d, ptt lights only %d, stream speaking %d)",
+                         presentation_owner_name(prev_owner), presentation_owner_name(owner),
+                         board_mode_name(mode), board_call_view_name(muse_voice_call_view()),
+                         (long long)(owner_since_us ? (now - owner_since_us) / 1000 : 0),
+                         (int)quiet_hours, (int)ptt_lights_only, (int)stream_speaking);
+            }
+            owner_since_us = now;
+            prev_owner = owner;
+        }
+        timing_log_if_due(now, in_call || wake_armed || wake_turn || stream_speaking);
+
+        /* The per-LED overlay (job approval on LED 0): expire it on
+         * time even when nothing else writes, and redraw the base frame
+         * once when it changes under a legacy or explicit owner. An
+         * animation owner applies it on its next frame by itself. */
+        taskENTER_CRITICAL(&s_muse_lock);
+        if (s_led_overlay.on && s_led_overlay.until_us && now >= s_led_overlay.until_us) {
+            s_led_overlay.on = false;
+            s_led_overlay.dirty = true;
+        }
+        bool overlay_dirty = s_led_overlay.dirty;
+        if (overlay_dirty && (owner == SC_PRESENTATION_LEGACY ||
+                              owner == SC_PRESENTATION_EXPLICIT ||
+                              owner == SC_PRESENTATION_SAFETY)) {
+            s_led_overlay.dirty = false;
+        } else {
+            overlay_dirty = false;
+        }
+        taskEXIT_CRITICAL(&s_muse_lock);
+        if (overlay_dirty) {
+            if (owner == SC_PRESENTATION_SAFETY) {
+                (void)leds_black();   /* low battery: every LED off; retried until it lands */
+            } else if (lit) {
+                muse_light_redraw();   /* explicit colour redraws with the overlay */
+            } else if (owner == SC_PRESENTATION_LEGACY && mode == MUSE_MODE_IDLE &&
+                       !low_battery && !unread) {
+                if (stackchan_set_leds_rgb(0, 0, 0) != ESP_OK) {
+                    taskENTER_CRITICAL(&s_muse_lock);
+                    s_led_overlay.dirty = true;   /* write failed: redraw next loop */
+                    taskEXIT_CRITICAL(&s_muse_lock);
+                } else {
+                    s_muse_lit = false;
+                    s_leds_black_unsent = false;
+                }
+            }
         }
 
         int target_yaw = YAW_CENTER;
@@ -3285,13 +3695,48 @@ static lv_display_t *display_start(lv_indev_t **touch)
     }
     lvgl_port_lock(0);
     lv_indev_set_read_cb(*touch, touch_read);
+    lv_display_add_event_cb(disp, display_timing_event, LV_EVENT_ALL, NULL);
     lvgl_port_unlock();
     return disp;
 }
 
 static bool display_lock(int timeout_ms)
 {
-    return bsp_display_lock(timeout_ms < 0 ? 0 : (uint32_t)timeout_ms);
+    int64_t since_us = esp_timer_get_time();
+    bool locked = bsp_display_lock(timeout_ms < 0 ? 0 : (uint32_t)timeout_ms);
+    int64_t now = esp_timer_get_time();
+    timing_add(&s_timing.lock_wait, now - since_us);
+    if (!locked) {
+        taskENTER_CRITICAL(&s_timing_lock);
+        s_timing.lock_timeouts++;
+        taskEXIT_CRITICAL(&s_timing_lock);
+        return false;
+    }
+    taskENTER_CRITICAL(&s_timing_lock);
+    if (s_display_lock_owner == xTaskGetCurrentTaskHandle()) {
+        s_display_lock_depth++;
+    } else {
+        s_display_lock_owner = xTaskGetCurrentTaskHandle();
+        s_display_lock_depth = 1;
+        s_display_lock_since_us = now;
+    }
+    taskEXIT_CRITICAL(&s_timing_lock);
+    return true;
+}
+
+static void display_unlock(void)
+{
+    int64_t hold_us = -1;
+    taskENTER_CRITICAL(&s_timing_lock);
+    if (s_display_lock_owner == xTaskGetCurrentTaskHandle() && s_display_lock_depth) {
+        if (--s_display_lock_depth == 0) {
+            hold_us = esp_timer_get_time() - s_display_lock_since_us;
+            s_display_lock_owner = NULL;
+        }
+    }
+    taskEXIT_CRITICAL(&s_timing_lock);
+    if (hold_us >= 0) timing_add(&s_timing.lock_hold, hold_us);
+    bsp_display_unlock();
 }
 
 static void set_brightness(int pct)
@@ -3423,7 +3868,7 @@ static unsigned stale_keys_drain(void)
     return ev;
 }
 
-static unsigned poll_buttons(void)
+static unsigned poll_buttons_inner(void)
 {
     static unsigned tick;
     static bool held, click_down;   /* PWR down at the last read; a click's release, due at this poll */
@@ -3471,10 +3916,21 @@ static unsigned poll_buttons(void)
     return ev;
 }
 
+static unsigned poll_buttons(void)
+{
+    int64_t since_us = esp_timer_get_time();
+    unsigned ev = poll_buttons_inner();
+    timing_add(&s_timing.power_key, esp_timer_get_time() - since_us);
+    return ev;
+}
+
 static esp_err_t read_power(muse_power_t *out)
 {
+    int64_t since_us = esp_timer_get_time();
     /* The percentage only while the gauge reads back on: it decides the low-battery shutdown. */
-    return s_pmu ? muse_pmu_read_power_gauged(out) : ESP_ERR_INVALID_STATE;
+    esp_err_t err = s_pmu ? muse_pmu_read_power_gauged(out) : ESP_ERR_INVALID_STATE;
+    timing_add(&s_timing.power_read, esp_timer_get_time() - since_us);
+    return err;
 }
 
 /* A power-off's last writes before the PMU's: torque off, the LEDs off, for
@@ -3490,9 +3946,9 @@ static void motion_release(void)
 static esp_err_t power_off_now(void)
 {
     ESP_RETURN_ON_ERROR(bsp_display_backlight_off(), TAG, "backlight off");
-    bsp_display_lock(0);
+    display_lock(0);
     esp_err_t err = lvgl_port_stop();
-    bsp_display_unlock();
+    display_unlock();
     ESP_RETURN_ON_ERROR(err, TAG, "display stop");
     if (s_spk) {
         esp_codec_dev_close(s_spk);
@@ -3637,7 +4093,7 @@ static const muse_board_t s_board = {
     .touch = true,
     .diagonal_in = 2.0f,
     .talk_button = "power",
-    .talk_hint = { LV_ALIGN_TOP_LEFT, 8, 8 },
+    .talk_hint = { LV_ALIGN_TOP_RIGHT, -8, 8 },   /* call button, right corner */
     .talk_hint_call_button = true,
     .speaker_volume_max_percent = 120,   /* display 0-100 maps linearly to internal 0-120 */
     .touch_talk = true,
@@ -3645,7 +4101,7 @@ static const muse_board_t s_board = {
     .init = init,
     .display_start = display_start,
     .display_lock = display_lock,
-    .display_unlock = bsp_display_unlock,
+    .display_unlock = display_unlock,
     .set_brightness = set_brightness,
     .safe_display_off = safe_display_off,
     .audio_init = audio_init,

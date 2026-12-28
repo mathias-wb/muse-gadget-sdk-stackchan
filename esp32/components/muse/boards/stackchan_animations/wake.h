@@ -19,14 +19,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* "Hey Muse" acknowledgement variants, outside quiet hours only.
- * One wake in four gets the fast ack snap; the other three get the
- * slower curious tilt. Both go up and to Stack-Chan's left. The choice
- * is made once, when the wake arms, from one random draw. The draw
- * is mixed (a splitmix-style finaliser) and the top two bits taken,
- * so the choice never rests on the hardware RNG's low bits alone:
- * exactly one mixed bucket in four is ack, and tests can pin the draw
- * (0 is ack, 1 is curious). */
+/* "Hey Muse" acknowledgement variants. Exactly one wake in each block
+ * of four eligible wakes gets the fast ack snap; the other three get
+ * the slower curious tilt. Both go up and to Stack-Chan's left. This
+ * shuffled bag keeps the 1-in-4 rate Mathias asked for without the long
+ * curious runs independent draws produce (11 in a row was seen on
+ * hardware): the ack slot inside each block is chosen from one random
+ * draw, mixed with a splitmix-style finaliser and its top two bits
+ * taken, so the choice never rests on the hardware RNG's low bits
+ * alone. Only a wake that actually latches a variant consumes a slot:
+ * quiet wakes do (their dimmed colours show the variant), suppressed
+ * low/unread/dark wakes and wakes during a call do not. */
 typedef enum {
     SC_WAKE_ACK = 0,      /* fast snap, bright blue pulse decaying to a 30% afterglow */
     SC_WAKE_CURIOUS = 1,  /* slower smooth tilt, peaceful blue wave */
@@ -44,6 +47,27 @@ static inline uint32_t sc_wake_variant_bucket(uint32_t draw)
 static inline sc_wake_variant_t sc_wake_variant_choose(uint32_t draw)
 {
     return sc_wake_variant_bucket(draw) == 0 ? SC_WAKE_ACK : SC_WAKE_CURIOUS;
+}
+
+/* One shuffled bag of four eligible wakes. ack_slot is the position in
+ * the block that gets ack; position is the next slot to hand out. */
+typedef struct {
+    uint8_t ack_slot;   /* 0..3, valid while remaining is non-zero */
+    uint8_t position;   /* 0..3, the next slot in this block */
+    uint8_t remaining;  /* slots left in this block, 0: refill on next draw */
+} sc_wake_bag_t;
+
+static inline sc_wake_variant_t sc_wake_bag_choose(sc_wake_bag_t *bag, uint32_t draw)
+{
+    if (!bag->remaining) {
+        bag->ack_slot = (uint8_t)sc_wake_variant_bucket(draw);
+        bag->position = 0;
+        bag->remaining = 4;
+    }
+    sc_wake_variant_t variant = bag->position == bag->ack_slot ? SC_WAKE_ACK : SC_WAKE_CURIOUS;
+    bag->position++;
+    bag->remaining--;
+    return variant;
 }
 
 /* Servo raw-step offsets from centre (0.3125 degrees a step).

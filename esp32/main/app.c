@@ -5137,7 +5137,7 @@ static cJSON *stackchan_command(const char *command, cJSON *params) {
             return stackchan_refused(err, why);
         }
     } else if (strcmp(command, "stackchan.lights") == 0) {
-        int rgb[3], hold_s;
+        int rgb[3], hold_s, led;
         static const char *const keys[] = { "r", "g", "b" };
         for (int i = 0; i < 3; i++) {
             cJSON *v = params ? cJSON_GetObjectItem(params, keys[i]) : NULL;
@@ -5148,16 +5148,25 @@ static cJSON *stackchan_command(const char *command, cJSON *params) {
                 return command_error("invalid_params", "r, g and b are each 0 to 255, whole");
             }
         }
-        if (!stackchan_int(params, "hold_s", 0, 600, 10, &hold_s)) {
-            return command_error("invalid_params", "hold_s is 0 to 600 whole seconds");
+        /* led absent or -1: both strips in one colour, as before. led
+         * 0 to 11: that one LED over the rest (job approval is red on
+         * LED 0 only), held up to an hour or cleared with hold_s 0. */
+        if (!stackchan_int(params, "led", -1, 11, -1, &led)) {
+            return command_error("invalid_params", "led is -1 for both strips or 0 to 11 for one LED");
+        }
+        if (!stackchan_int(params, "hold_s", led >= 0 ? -1 : 0, led >= 0 ? 3600 : 600, 10, &hold_s)) {
+            return command_error("invalid_params", led >= 0 ? "hold_s is -1 (until cleared) or 0 to 3600 whole seconds for one LED"
+                                                             : "hold_s is 0 to 600 whole seconds");
         }
         if (!(result = stackchan_result(&payload)) || !cJSON_AddNumberToObject(payload, "r", rgb[0])
             || !cJSON_AddNumberToObject(payload, "g", rgb[1]) || !cJSON_AddNumberToObject(payload, "b", rgb[2])
-            || !cJSON_AddNumberToObject(payload, "hold_s", hold_s)) {
+            || !cJSON_AddNumberToObject(payload, "hold_s", hold_s)
+            || !cJSON_AddNumberToObject(payload, "led", led)) {
             cJSON_Delete(result);
             return command_error("out_of_memory", "failed to build the result");
         }
-        esp_err_t err = stackchan_lights(rgb[0], rgb[1], rgb[2], hold_s * 1000, &why);
+        esp_err_t err = led >= 0 ? stackchan_lights_led(led, rgb[0], rgb[1], rgb[2], hold_s * 1000, &why)
+                                 : stackchan_lights(rgb[0], rgb[1], rgb[2], hold_s * 1000, &why);
         if (err != ESP_OK) {
             cJSON_Delete(result);
             return stackchan_refused(err, why);

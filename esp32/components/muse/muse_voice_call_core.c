@@ -895,6 +895,7 @@ void muse_vc_gate_init(muse_vc_gate_t *g, bool full_duplex, int64_t tail_us)
     g->full_duplex = full_duplex;
     g->tail_us = tail_us;
     g->audible_until_us = 0;
+    g->presenting_until_us = 0;
     g->converge_us = g->hold_until_us = 0;
 }
 
@@ -908,10 +909,14 @@ void muse_vc_gate_playout(muse_vc_gate_t *g, const int16_t *pcm, size_t n, int64
     if (muse_vc_peak(pcm, n) < MUSE_VC_AUDIBLE_PEAK) {
         return;
     }
-    int64_t until = now_us + queued_us + (int64_t)n * 1000000 / MUSE_VC_MIC_RATE + g->tail_us;
+    int64_t presenting_until = now_us + queued_us + (int64_t)n * 1000000 / MUSE_VC_MIC_RATE;
+    int64_t until = presenting_until + g->tail_us;
     if (g->full_duplex && g->converge_us &&
         (!g->audible_until_us || now_us + queued_us >= g->audible_until_us + MUSE_VC_GATE_QUIET_US)) {
         g->hold_until_us = now_us + queued_us + g->converge_us;   /* a new reply starts sounding: the canceller converges */
+    }
+    if (presenting_until > g->presenting_until_us) {
+        g->presenting_until_us = presenting_until;
     }
     if (until > g->audible_until_us) {
         g->audible_until_us = until;
@@ -922,6 +927,9 @@ void muse_vc_gate_flush(muse_vc_gate_t *g, int64_t now_us)
 {
     if (g->audible_until_us > now_us + g->tail_us) {
         g->audible_until_us = now_us + g->tail_us;
+    }
+    if (g->presenting_until_us > now_us) {
+        g->presenting_until_us = now_us;   /* dropped playback stops showing at once */
     }
     if (g->hold_until_us > now_us) {
         g->hold_until_us = now_us;   /* barged in: the caller is talking, and the reply is gone */
@@ -1030,6 +1038,11 @@ bool muse_vc_talk_stats_take(muse_vc_talk_t *t, int *frames, int *passed, float 
 bool muse_vc_gate_audible(const muse_vc_gate_t *g, int64_t now_us)
 {
     return now_us < g->audible_until_us;
+}
+
+bool muse_vc_gate_presenting(const muse_vc_gate_t *g, int64_t now_us)
+{
+    return now_us < g->presenting_until_us;
 }
 
 bool muse_vc_gate_mic_open(const muse_vc_gate_t *g, int64_t now_us)

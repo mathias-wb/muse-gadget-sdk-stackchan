@@ -3217,11 +3217,99 @@ static void incoming_play(uint32_t gen)
 }
 
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
-/* A finished assistant row in the followed chat that no live turn owns (the turn detached and expired, the reply
- * was typed in the app, or it answers another message in the same chat): still the latest reply, so keep it for
- * review. Rows a live turn owns are stored by message_done() instead. */
-static void store_unowned_reply(cJSON *payload, cJSON *line)
+/* An assistant row in the followed chat that no live turn owns (the turn
+ * detached and expired, the reply was typed in the app, or it answers
+ * another message in the same chat): still the latest reply, so keep it
+ * for review. Rows a live turn owns are stored by message_done() instead.
+ *
+ * Ownership during a call: the call captions own what is being said, so
+ * a streaming call row must not churn Latest Reply (a fresh review turn
+ * and a log line per partial, as seen on 28 Dec) or replace the page
+ * mid-call. The newest unowned row is held and stored once the call is
+ * no longer active. Outside a call, one review turn is reused per row
+ * while it streams, and the keep is logged once per row, not per partial. */
+static char s_unowned_id[80];
+static uint32_t s_unowned_turn;
+static bool s_unowned_logged;
+static char s_held_id[80];
+static char *s_held_text;          /* PSRAM, MUSE_REVIEW_CAP */
+static int s_held_updates;
+static bool s_held_shortened;
+
+static void store_unowned_text(const char *id, const char *text, bool shortened)
 {
+    if (strcmp(s_unowned_id, id)) {
+        strlcpy(s_unowned_id, id, sizeof(s_unowned_id));
+        s_unowned_turn = muse_review_turn();
+        s_unowned_logged = false;
+    }
+    /* A row replayed after its turn already stored it changes nothing. */
+    char *kept = static_cast<char *>(psram_alloc(MUSE_REVIEW_CAP));
+    muse_review_snapshot_t snapshot{};
+    if (kept) muse_review_snapshot(kept, MUSE_REVIEW_CAP, &snapshot);
+    if (!kept || !snapshot.available || strcmp(kept, text)) {
+        muse_review_store_reply(s_unowned_turn, id, text, shortened);
+        if (!s_unowned_logged) {
+            s_unowned_logged = true;
+            ESP_LOGI(TAG, "latest reply kept from unowned chat reply %s (%u chars)", id,
+                     (unsigned)strlen(text));
+        }
+    }
+    free(kept);
+}
+
+static void flush_held_unowned_reply(void)
+{
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (muse_voice_call_active()) return;
+#endif
+    if (!s_held_id[0] || !s_held_text) return;
+    ESP_LOGI(TAG, "latest reply held during call stored after hang-up %s (%u chars, %d updates%s)",
+             s_held_id, (unsigned)strlen(s_held_text), s_held_updates,
+             s_held_shortened ? ", shortened" : "");
+    store_unowned_text(s_held_id, s_held_text, s_held_shortened);
+    s_held_id[0] = '\0';
+    s_held_updates = 0;
+    s_held_shortened = false;
+}
+
+static void hold_unowned_reply(const char *id, const char *text) __attribute__((unused));
+static void hold_unowned_reply(const char *id, const char *text)
+{
+    if (!s_held_text) {
+        s_held_text = static_cast<char *>(psram_alloc(MUSE_REVIEW_CAP));
+        if (!s_held_text) {   /* no room to hold it: keep the newest copy now */
+            store_unowned_text(id, text, false);
+            return;
+        }
+    }
+    bool same = !strcmp(s_held_id, id);
+    if (!same) {
+        strlcpy(s_held_id, id, sizeof(s_held_id));
+        s_held_updates = 0;
+        ESP_LOGI(TAG, "latest reply held during call %s (call captions own the reply)", id);
+    }
+    s_held_updates++;
+    s_held_shortened = strlen(text) >= MUSE_REVIEW_CAP;
+    strlcpy(s_held_text, text, MUSE_REVIEW_CAP);
+}
+
+static void drop_held_unowned_reply(const char *id)
+{
+    if (id && s_held_id[0] && !strcmp(s_held_id, id)) {
+        s_held_id[0] = '\0';
+        s_held_updates = 0;
+        s_held_shortened = false;
+    }
+    if (id && !strcmp(s_unowned_id, id)) {
+        s_unowned_id[0] = '\0';
+        s_unowned_logged = false;
+    }
+}
+
+static void store_unowned_reply(cJSON *payload, cJSON *line, bool final_hint)
+{
+    (void)final_hint;   /* rows and done events both store the newest copy */
     const char *id = msg_id(payload, line);
     if (!id || cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
         return;
@@ -3257,15 +3345,15 @@ static void store_unowned_reply(cJSON *payload, cJSON *line)
             text = visible;
         }
     }
-    /* A row replayed after its turn already stored it changes nothing. */
-    char *kept = static_cast<char *>(psram_alloc(MUSE_REVIEW_CAP));
-    muse_review_snapshot_t snapshot{};
-    if (kept) muse_review_snapshot(kept, MUSE_REVIEW_CAP, &snapshot);
-    if (!kept || !snapshot.available || strcmp(kept, text)) {
-        muse_review_store_reply(muse_review_turn(), id, text, false);
-        ESP_LOGI(TAG, "latest reply kept from unowned chat reply %s (%u chars)", id, (unsigned)strlen(text));
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (muse_voice_call_active()) {
+        hold_unowned_reply(id, text);
+    } else
+#endif
+    {
+        flush_held_unowned_reply();   /* an older held row lands first */
+        store_unowned_text(id, text, strlen(text) >= MUSE_REVIEW_CAP);
     }
-    free(kept);
     free(visible);
     free(owned);
 }
@@ -3308,9 +3396,9 @@ static void on_event(cJSON *line)
                 char *dup_owned = nullptr;
                 const char *dup_text = dup_id && !cJSON_IsFalse(cJSON_GetObjectItem(dup, "display_text_ready"))
                                            ? reply_text(dup, dup_id, &dup_owned) : nullptr;
-                if (dup_text && !dup_text[0]) muse_review_drop(dup_id);
+                if (dup_text && !dup_text[0]) { muse_review_drop(dup_id); drop_held_unowned_reply(dup_id); }
                 free(dup_owned);
-                if (s_turn.phase != P_WAIT_REPLY) store_unowned_reply(dup, line);
+                if (s_turn.phase != P_WAIT_REPLY) store_unowned_reply(dup, line, false);
             }
 #endif
             return;
@@ -3359,6 +3447,7 @@ static void on_event(cJSON *line)
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
         if (emptied && row) {
             muse_review_drop(id);   /* also a message of a turn that ended: the reply kept for review */
+            drop_held_unowned_reply(id);
         }
 #endif
         /* Emptied by this event, or before and not given text again by a row since: its text is no question. */
@@ -3386,7 +3475,7 @@ static void on_event(cJSON *line)
          * only final copy the subscription sends; the row may be not-ready,
          * replayed at the same seq, or absent. Dedupe in store_unowned_reply
          * makes storing both safe. */
-        store_unowned_reply(payload, line);
+        store_unowned_reply(payload, line, !strcmp(event, "delta.message_done"));
     }
 #endif
     if (s_turn.phase == P_IDLE) {
@@ -4984,6 +5073,9 @@ static void chat_task(void *arg)
             drop_connection("call send failed");
             continue;
         }
+#endif
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+        flush_held_unowned_reply();   /* lands once the call is no longer active */
 #endif
         pending_expire(now_us());   /* connected or not */
 #if CONFIG_MUSE_REALTIME_VOICE_CALL_REGISTER

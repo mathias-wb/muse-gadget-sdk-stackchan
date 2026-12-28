@@ -76,6 +76,12 @@ esp_err_t stackchan_lights(int r, int g, int b, int hold_ms, const char **why) {
     *why = board_err ? "the board says no" : NULL;
     return board_err;
 }
+esp_err_t stackchan_lights_led(int led, int r, int g, int b, int hold_ms, const char **why) {
+    calls++;
+    snprintf(asked, sizeof(asked), "lights_led %d %d %d %d %d", led, r, g, b, hold_ms);
+    *why = board_err ? "the board says no" : NULL;
+    return board_err;
+}
 
 %FUNCTIONS%
 
@@ -208,7 +214,17 @@ class StackChanCommandsTest(unittest.TestCase):
     def test_lights_take_a_whole_colour_and_a_hold(self):
         reply, asked = self.one("stackchan.lights", {"r": 255, "g": 0, "b": 64})
         self.assertEqual(asked, "lights 255 0 64 10000")
-        self.assertEqual(reply, {"ok": True, "payload": {"r": 255, "g": 0, "b": 64, "hold_s": 10}})
+        self.assertEqual(reply, {"ok": True, "payload": {"r": 255, "g": 0, "b": 64, "hold_s": 10, "led": -1}})
+        # One LED only (job approval: red on LED 0), longer hold allowed.
+        reply, asked = self.one("stackchan.lights", {"r": 255, "g": 0, "b": 0, "led": 0, "hold_s": 3600})
+        self.assertEqual(asked, "lights_led 0 255 0 0 3600000")
+        self.assertEqual(reply["payload"]["led"], 0)
+        reply, asked = self.one("stackchan.lights", {"r": 0, "g": 0, "b": 0, "led": 0, "hold_s": 0})
+        self.assertEqual(asked, "lights_led 0 0 0 0 0")
+        for params in ({"r": 255, "g": 0, "b": 0, "led": 12}, {"r": 255, "g": 0, "b": 0, "led": -2},
+                       {"r": 255, "g": 0, "b": 0, "led": 0, "hold_s": 3601}):
+            with self.subTest(params=params):
+                self.assertRefused("stackchan.lights", params, "invalid_params")
         reply, asked = self.one("stackchan.lights", {"r": 0, "g": 0, "b": 0, "hold_s": 0})
         self.assertEqual(asked, "lights 0 0 0 0")
         self.assertRefused("stackchan.lights", {"r": 255, "g": 0}, "missing_param")

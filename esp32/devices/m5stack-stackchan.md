@@ -91,7 +91,7 @@ Feetech bus servos consume ~300–500 mA when holding PID position. To ensure lo
 - Touch-to-talk: hold the on-screen mic (without live calls).
 - Physical push-to-talk: hold the lateral `PWR` button on the CoreS3.
 - Conversation mode, in a calls build (below): a big green call button
-  at the top left of the main screen replaces the mic icon, and a tap on
+  at the top right of the main screen replaces the mic icon, and a tap on
   it starts a live call; it turns red in a call, and a tap ends it. A
   short tap on the `PWR` button also starts a call and the next press
   hangs up, a double tap on the top panel toggles a call, and holding
@@ -168,7 +168,7 @@ quiet hours, mic/codecs stay powered, so battery life is much shorter.
 
 On a wake outside quiet hours, the screen wakes with
 `HEY MUSE HEARD - SPEAK NOW` and the head moves up and to its left:
-one wake in four gets the fast ack snap (about yaw -18, pitch +8)
+exactly one wake in each block of four eligible wakes gets the fast ack snap, in an unpredictable slot within the block (a shuffled bag, so long curious runs cannot happen; the longest possible run is six across a block boundary) (about yaw -18, pitch +8)
 with a bright listening-blue pulse (#1A2CFF, 26,44,255) that decays
 over about 0.9 s to a dim afterglow hold at 30% of the peak (8,13,77) while the wake is
 armed and through Listening capture; when the wake ends or is
@@ -177,9 +177,12 @@ about 0.7 s. The other three get the slower curious tilt
 (yaw -25, pitch +10, easing in over about 0.7 s) with a peaceful
 wave in the same #1A2CFF, which carries through Listening capture as the ack
 afterglow does, so the two stay tellable apart once speech starts.
-The variant is drawn once per wake from a mixed random draw (never
-the RNG's low bits alone) and logged with running ack/curious
-counts. In quiet hours
+The ack slot for each block is drawn once from a mixed random draw
+(never the RNG's low bits alone) and each wake is logged with its bag
+slot, the block's ack slot and running ack/curious counts. A slot is
+consumed only when a variant actually latches for an eligible wake:
+quiet wakes consume one, suppressed low, unread or dark wakes and
+wakes during a call do not. In quiet hours
 the variant still latches, so its own curious wave or ack pulse
 shows in listening blue at the dimmest step, with no head movement;
 quiet starting mid-ack or mid-curious dims the afterglow or wave
@@ -216,7 +219,7 @@ MUSE_WAKEWORD=1 MUSE_CALLS=1 ./tools/muse/board.sh build stackchan
 Stack-Chan's calls overlay
 (`devices/sdkconfig.muse-m5stack-stackchan-calls`) loads after the
 shared realtime overlay and turns wake-started calls back off. The
-main screen's top-left mic icon becomes a big green call button (56 px,
+main screen's top-right corner holds a big green call button in place of the mic icon (56 px,
 with 10 px more touch around it): a tap starts a hands-free live call
 over the Wi-Fi voice session, the button turns red while the call runs,
 and a tap ends it. A short tap, under the 250 ms hold threshold, on the
@@ -228,7 +231,23 @@ never a call. In the call the turns animate: your turn is Listening
 Muse speaking is the raised Speaking pose with its Purrito orange pulse.
 The call is half-duplex on this board: the microphone
 shuts while Muse is audible and for 300 ms after, so turns are taken
-and a spoken interruption does not barge in. It ends on the next
+and a spoken interruption does not barge in. The Speaking lights follow
+playback itself, not that 300 ms microphone settle tail, and the
+caller's own speech takes the view back to blue Listening at once.
+While a reply is awaited, including a silent tool fetch before any
+words, the view is purple Thinking rather than falling back to
+Listening. Every call-view change and every presentation-owner change
+during a call or conversation state is logged with its reason, the
+previous state's duration, the general mode and the call view, and a
+rate-limited timing summary separates LVGL lock wait and hold, frame
+render, flush submit and flush wait, motion period and work, top-touch,
+LED and power polling. Hang-up ignores late call media (a server stop
+goodbye still plays), waits up to 15 s for the end-call answer, and
+Latest Reply holds the newest unowned chat row during the call instead
+of churning on every streaming partial, storing it once after hang-up.
+Streamed spoken replies queue a 1 s first segment, a 1 s second segment
+and 2 s later segments, and flush a decoded partial segment early when
+less than 0.75 s is buffered ahead of the speaker. It ends on the next
 press, when Muse ends it, after 45 s with nothing said or played, or
 at the 15-minute length limit. Captions show the call state and the
 words heard and spoken; there is no greeting by default. The Muse VM
@@ -255,7 +274,7 @@ afterwards.
 | `stackchan.look` | `yaw` -80 to 80, `pitch` -15 to 55, `hold_s` 0-60 (5), `move_ms` 200-3000 (700) | Eases the head to the pose, holds it, then blends back over 0.6 s |
 | `stackchan.gesture` | `name` nod, shake or look_around; `count` 1-5 (2, look_around 1) | Nod about 12 degrees down, shake about 20 degrees each way, look around about 45 degrees each way |
 | `stackchan.celebrate` | `count` 1-5 (3) | A celebration: the head sways and bounces while a smooth rainbow travels across the 12 LEDs, each its own colour, fading in and out; 1.2 s a repeat |
-| `stackchan.lights` | `r`, `g`, `b` 0-255; `hold_s` 0-600 (10, 0 ends it) | The 12 LEDs in one colour, at most 168 of 255, then the status colours again |
+| `stackchan.lights` | `r`, `g`, `b` 0-255; `hold_s` 0-600 (10, 0 ends it); optional `led` -1 (both strips) or 0-11 with `hold_s` -1 (until cleared) or 0-3600 | The 12 LEDs in one colour, at most 168 of 255, then the status colours again. With `led`, only that LED takes the colour, over whatever the other eleven show: the job-approval light is red on LED 0 only, separate from the yellow and green colours on the rest. It waits under the celebration rainbow, dims in quiet hours, and clears on hold expiry, `hold_s` 0, or a top tap |
 
 Numbers are whole. Degrees are from the resting pose: negative yaw turns to Stack-Chan's own left, positive pitch
 looks up. A goal past the ranges above (yaw -180 to 180 and pitch -90 to 90 are taken) is clamped to them and the
