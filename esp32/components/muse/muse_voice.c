@@ -2771,6 +2771,8 @@ static void run_call(bool ptt, size_t waking_chunks)
     muse_vc_talk_reset(&c.talk);
     bool ended = false, local_hangup = false;
     int64_t caption_until = 0;
+    int64_t speaking_hold_until = 0;   /* one reply owner through short gaps */
+    bool barged = false;   /* caller talked over the reply: no latch refresh */
     int64_t assistant_busy_until = 0;
     int64_t reply_wait_until = 0;   /* user speech ended; its turn may not have arrived yet */
     int64_t ring_hold_until = 0;    /* bridge short capture-eligibility gaps in a live call */
@@ -2851,6 +2853,7 @@ static void run_call(bool ptt, size_t waking_chunks)
                        (int)muse_voice_call_working(),
                        call_view_name(muse_voice_call_view()));
                 caption_until = 0;
+                speaking_hold_until = 0;   /* caller's turn heard: reply owner ends */
                 say_again_until = 0;   /* its caption replaces the hint */
                 muse_state_set_caption("\"%s\"", text);
                 break;
@@ -2866,6 +2869,8 @@ static void run_call(bool ptt, size_t waking_chunks)
                     /* Text can lead the first audible chunk. Give even a
                      * text-only phrase time to appear, independently of AEC. */
                     caption_until = now + 600000;
+                    speaking_hold_until = now + 2500000;
+                    barged = false;   /* a new reply owns the turn */
                     call_view(MUSE_VOICE_VIEW_SPEAKING, "reply caption");
                 }
                 if (ev == MUSE_VOICE_CALL_EV_REPLY) {
@@ -2875,6 +2880,7 @@ static void run_call(bool ptt, size_t waking_chunks)
                 break;
             case MUSE_VOICE_CALL_EV_HOLD:
                 caption_until = 0;
+                speaking_hold_until = 0;
                 say_again_until = 0;   /* its caption replaces the hint */
                 c.server_hold = true;
                 finish_release(&c);
@@ -2888,6 +2894,7 @@ static void run_call(bool ptt, size_t waking_chunks)
                  * goes back to READY and asks for it again, for a few seconds. */
                 ESP_LOGI(TAG, "call: Muse dropped the input, asking to say it again");
                 caption_until = 0;
+                speaking_hold_until = 0;
                 reply_wait_until = 0;   /* nothing is coming: do not hold Working */
                 say_again_until = now + MUSE_HINT_MS * 1000LL;
                 say_again_press = c.press;   /* mid-hold, it shows for this hold too */
@@ -2966,10 +2973,18 @@ static void run_call(bool ptt, size_t waking_chunks)
          * the call was still in the caller's turn. Bridge gaps up to
          * 800 ms, but never while Muse is audible, on a server hold,
          * or after hang-up: those must read as capture paused. */
-        bool ring = capture_now ||
-                    (!ptt && c.live && !c.hung_up && !c.server_hold &&
-                     now < ring_hold_until &&
-                     !muse_vc_gate_audible(&c.gate, now));
+        /* The red ring means Listening, and only Listening. Capture
+         * can stay eligible in Working and Speaking gaps (barge-in,
+         * sentence pauses), and following eligibility there put the
+         * ring on in both. Gate on the visible view from the last
+         * pass: a view change turns it off or on one pass later,
+         * and the 800 ms bridge still covers capture gaps inside
+         * a Listening turn. */
+        bool ring = muse_voice_call_view() == MUSE_VOICE_VIEW_LISTENING &&
+                    (capture_now ||
+                     (!ptt && c.live && !c.hung_up && !c.server_hold &&
+                      now < ring_hold_until &&
+                      !muse_vc_gate_audible(&c.gate, now)));
         if (ring != prev_mic_ring) {
             /* bridge=1: the ring is held over a capture gap, not by
              * capture itself; audible=1 with on=1 is the ring showing
@@ -3016,6 +3031,9 @@ static void run_call(bool ptt, size_t waking_chunks)
 #endif
         if (flushed) {
             caption_until = 0;
+            speaking_hold_until = 0;   /* caller talked over it: reply owner ends */
+            assistant_busy_until = 0;  /* barge-in reaches Listening promptly */
+            barged = true;   /* the audible tail must not refresh the latches */
             muse_vc_gate_flush(&c.gate, now);
             muse_vc_talk_barge(&c.talk, now);   /* the caller talked over the reply: in full through its tail */
             if (!ptt && c.live && !c.hung_up && !c.server_hold) {
@@ -3089,17 +3107,28 @@ static void run_call(bool ptt, size_t waking_chunks)
         prev_user_speaking = user_speaking;
         bool working_now = muse_voice_call_working();
         bool awaiting_now = muse_voice_call_awaiting_reply();
-        if (speaking || audible_tail || now < caption_until || working_now || awaiting_now) assistant_busy_until = now + 1500000;
+        if (!barged && (speaking || audible_tail || now < caption_until || working_now || awaiting_now)) assistant_busy_until = now + 1500000;
+        /* A reply is one Speaking turn. Captions and playback arrive
+         * in pieces, with 45-60 ms and longer gaps between them.
+         * Without this hold each gap fell back to Working, then
+         * Speaking again, and the servo owner restarted with it.
+         * Refresh on audible speech and captions; a gap over
+         * 2.5 s with no reply activity is a real Working wait. */
+        if (!ptt && !barged && c.live && !c.hung_up && !c.server_hold &&
+            (speaking || now < caption_until)) {
+            speaking_hold_until = now + 2500000;
+        }
         if (speaking != prev_speaking || working_now != prev_working || awaiting_now != prev_awaiting ||
             audible_tail != prev_audible_tail || (now < caption_until) != prev_caption_hold ||
             user_speaking != prev_flags_user) {
-            SCDIAG("call_flags", "view=%s speaking=%d working=%d awaiting=%d audible_tail=%d caption_hold=%d user=%d mic=%d mic_ring=%d busy_for_ms=%lld reply_wait_for_ms=%lld played_frames=%u input_msgs=%u",
+            SCDIAG("call_flags", "view=%s speaking=%d working=%d awaiting=%d audible_tail=%d caption_hold=%d user=%d mic=%d mic_ring=%d busy_for_ms=%lld reply_wait_for_ms=%lld hold_ms=%lld played_frames=%u input_msgs=%u",
                    call_view_name(muse_voice_call_view()),
                    (int)speaking, (int)working_now, (int)awaiting_now,
                    (int)audible_tail, (int)(now < caption_until),
                    (int)user_speaking, (int)mic, (int)muse_mic_ring_on(),
                    (long long)(assistant_busy_until > now ? (assistant_busy_until - now) / 1000 : 0),
                    (long long)(reply_wait_until > now ? (reply_wait_until - now) / 1000 : 0),
+                   (long long)(speaking_hold_until > now ? (speaking_hold_until - now) / 1000 : 0),
                    (unsigned)n, (unsigned)(s_queue ? uxQueueMessagesWaiting(s_queue) : 0));
             prev_speaking = speaking; prev_working = working_now; prev_awaiting = awaiting_now;
             prev_audible_tail = audible_tail; prev_caption_hold = now < caption_until;
@@ -3127,6 +3156,9 @@ static void run_call(bool ptt, size_t waking_chunks)
             view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply playback sounding";
         } else if (now < caption_until) {
             view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply caption hold";
+        } else if (!ptt && now < speaking_hold_until &&
+                   (working_now || awaiting_now || now < assistant_busy_until)) {
+            view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply gap hold";
         } else if (!ptt) {
             bool busy = working_now || awaiting_now || now < assistant_busy_until || now < reply_wait_until;
             view = busy ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING;

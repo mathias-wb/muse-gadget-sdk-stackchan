@@ -149,7 +149,10 @@ class MicRingWiringTest(unittest.TestCase):
         call = voice[voice.index("static void run_call("):]
         call = call[:call.index("\n}\n")]
         self.assertIn("bool mic_eligible = mic;", call)
-        self.assertIn("bool ring = capture_now ||", call)
+        # In a call the ring means Listening only: capture eligibility
+        # alone put it on in Working and Speaking gaps.
+        self.assertIn("bool ring = muse_voice_call_view() == MUSE_VOICE_VIEW_LISTENING &&", call)
+        self.assertIn("(capture_now ||", call)
         self.assertIn("now < ring_hold_until", call)
         self.assertIn("!muse_vc_gate_audible(&c.gate, now)", call)
         self.assertIn("muse_mic_ring_set(ring);", call)
