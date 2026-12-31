@@ -73,6 +73,7 @@
 #endif
 
 #include "muse_chat_priv.h"
+#include "muse_scdiag.h"   /* SCDIAG diagnostic lines (logging only) */
 #include "muse_voice_call.h"
 #include "muse_voice_call_core.h"
 #include "muse_voice_call_priv.h"
@@ -284,6 +285,124 @@ static void *big_alloc(size_t n)
 
 static void publish(void);
 
+/* SCDIAG helpers (muse_scdiag.h): names for the enums, queue depths,
+ * and the per-stream chunk aggregates. Session task only, except
+ * s_diag_mic_agg (voice task). Lengths/counts/timing only. */
+static const char *vc_state_name(muse_vc_state_t state)
+{
+    switch (state) {
+    case MUSE_VC_IDLE: return "idle";
+    case MUSE_VC_OPENING: return "opening";
+    case MUSE_VC_CONNECTING: return "connecting";
+    case MUSE_VC_LIVE: return "live";
+    case MUSE_VC_ENDING: return "ending";
+    }
+    return "?";
+}
+
+static const char *vc_end_name(muse_vc_end_t reason)
+{
+    switch (reason) {
+    case MUSE_VC_END_NONE: return "none";
+    case MUSE_VC_END_LOCAL: return "local";
+    case MUSE_VC_END_STOP: return "stop";
+    case MUSE_VC_END_REMOTE: return "remote";
+    case MUSE_VC_END_REJECTED: return "rejected";
+    case MUSE_VC_END_FAILED: return "failed";
+    case MUSE_VC_END_NO_ANSWER: return "no_answer";
+    case MUSE_VC_END_IDLE: return "idle";
+    case MUSE_VC_END_MAX: return "max";
+    case MUSE_VC_END_LOST: return "lost";
+    }
+    return "?";
+}
+
+static const char *vc_ev_name(muse_vc_ev_kind_t kind)
+{
+    switch (kind) {
+    case MUSE_VC_EV_OTHER: return "other";
+    case MUSE_VC_EV_SESSION: return "session";
+    case MUSE_VC_EV_AUDIO: return "audio";
+    case MUSE_VC_EV_SPEECH_STARTED: return "speech_started";
+    case MUSE_VC_EV_SPEECH_STOPPED: return "speech_stopped";
+    case MUSE_VC_EV_RESPONSE_CREATED: return "response_created";
+    case MUSE_VC_EV_RESPONSE_DONE: return "response_done";
+    case MUSE_VC_EV_TURN_STARTED: return "turn_started";
+    case MUSE_VC_EV_TURN_SETTLED: return "turn_settled";
+    case MUSE_VC_EV_HOLD: return "hold";
+    case MUSE_VC_EV_REPLY_TEXT: return "reply_text";
+    case MUSE_VC_EV_REPLY_DONE: return "reply_done";
+    case MUSE_VC_EV_USER_TEXT: return "user_text";
+    case MUSE_VC_EV_STOP: return "stop";
+    case MUSE_VC_EV_ERROR: return "error";
+    case MUSE_VC_EV_INPUT_SUPPRESSED: return "input_suppressed";
+    }
+    return "?";
+}
+
+static const char *vc_emit_name(muse_voice_call_ev_t type)
+{
+    switch (type) {
+    case MUSE_VOICE_CALL_EV_NONE: return "none";
+    case MUSE_VOICE_CALL_EV_READY: return "ready";
+    case MUSE_VOICE_CALL_EV_HEARD: return "heard";
+    case MUSE_VOICE_CALL_EV_REPLY: return "reply";
+    case MUSE_VOICE_CALL_EV_HOLD: return "hold";
+    case MUSE_VOICE_CALL_EV_RESUME: return "resume";
+    case MUSE_VOICE_CALL_EV_ENDED: return "ended";
+    case MUSE_VOICE_CALL_EV_REPLY_START: return "reply_start";
+    case MUSE_VOICE_CALL_EV_SAY_AGAIN: return "say_again";
+    }
+    return "?";
+}
+
+static int32_t vc_out_q_frames(void)
+{
+    return s_out ? (int32_t)(xStreamBufferBytesAvailable(s_out) / sizeof(int16_t)) : -1;
+}
+
+static int32_t vc_in_q_bytes(void)
+{
+    return s_in ? (int32_t)xStreamBufferBytesAvailable(s_in) : -1;
+}
+
+static unsigned vc_events_q(void)
+{
+    return s_events ? (unsigned)uxQueueMessagesWaiting(s_events) : 0;
+}
+
+static int32_t vc_playback_q_frames(void)
+{
+    int32_t q = vc_out_q_frames();
+    return (q < 0 ? 0 : q) + (int32_t)s_defer.len + (int32_t)s_wait.len;
+}
+
+static muse_scdiag_agg_t s_diag_audio_agg, s_diag_reply_text_agg, s_diag_user_text_agg;
+static muse_scdiag_agg_t s_diag_mic_agg;   /* voice task */
+static bool s_diag_text_pending;           /* caption text queued, no audible chunk since */
+/* Unknown server events (MUSE_VC_EV_OTHER) can arrive in a flood.
+ * Coalesce them: first line at once, then at most one line a
+ * second carrying the count held back. Session task only. */
+static unsigned s_diag_other_held;
+static int64_t s_diag_other_last_ms;
+
+static void vc_flush_aggs(const char *reason)
+{
+    muse_scdiag_agg_flush(&s_diag_audio_agg, "vc_audio_agg", reason);
+    muse_scdiag_agg_flush(&s_diag_reply_text_agg, "vc_reply_text_agg", reason);
+    muse_scdiag_agg_flush(&s_diag_user_text_agg, "vc_user_text_agg", reason);
+    if (s_diag_other_held) {
+        SCDIAG("vc_event", "kind=other coalesced=%u reason=%s",
+               s_diag_other_held, reason);
+        s_diag_other_held = 0;
+    }
+    s_diag_other_last_ms = 0;
+    /* No caption text is pending into the next call. The mic agg
+     * is the voice task's; it flushes there (call start and the
+     * ENDED event read), never from here. */
+    s_diag_text_pending = false;
+}
+
 static bool emit(muse_voice_call_ev_t type, const char *text, bool local_hangup = false)
 {
     if (type == MUSE_VOICE_CALL_EV_ENDED) {
@@ -302,7 +421,15 @@ static bool emit(muse_voice_call_ev_t type, const char *text, bool local_hangup 
         strlcpy(ev.text, text, sizeof(ev.text));
     }
     /* Live reply pages retry on a full queue. Call boundaries can wait for room. */
-    return xQueueSend(s_events, &ev, type == MUSE_VOICE_CALL_EV_ENDED || type == MUSE_VOICE_CALL_EV_READY ? pdMS_TO_TICKS(200) : 0) == pdTRUE;
+    bool sent = xQueueSend(s_events, &ev, type == MUSE_VOICE_CALL_EV_ENDED || type == MUSE_VOICE_CALL_EV_READY ? pdMS_TO_TICKS(200) : 0) == pdTRUE;
+    if (type != MUSE_VOICE_CALL_EV_REPLY) {
+        SCDIAG("vc_emit", "type=%s gen=%u sent=%d events_msgs=%u text_bytes=%u local_hangup=%d state=%s",
+               vc_emit_name(type), (unsigned)ev.gen, (int)sent,
+               vc_events_q(),
+               (unsigned)strlen(ev.text), (int)local_hangup,
+               vc_state_name(s_call.state));
+    }
+    return sent;
 }
 
 /* A start never placed ends. With no call open it takes the call's place, as before; while an older call is still
@@ -424,6 +551,14 @@ static void queue_caption(const char *text, bool final)
     }
     memcpy(s_caption_text + s_caption_size, text, n);
     s_caption_size += n;
+    if (!s_diag_text_pending || final) {
+        SCDIAG("vc_caption_queued", "final=%d bytes=%u backlog_bytes=%u unread_bytes=%u since_pcm_ms=%lld playback_frames=%d",
+               (int)final, (unsigned)n, (unsigned)s_caption_size,
+               (unsigned)(s_caption_size - s_caption_read),
+               (long long)(s_last_pcm_us ? (now_us() - s_last_pcm_us) / 1000 : -1),
+               (int)vc_playback_q_frames());
+    }
+    s_diag_text_pending = true;
 }
 
 /* Reveal words against samples actually taken for the speaker. The service
@@ -774,8 +909,10 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         s_media_id = 0;
     }
     if (acts & MUSE_VC_ACT_RESET_END_CALL) {
-        ESP_LOGW(TAG, "end-call: no answer after %lld ms; keeping it for cleanup",
-                 (long long)((now - s_call.end_call_at_us) / 1000));
+        SCDIAG("vc_end_call_timeout", "waited_ms=%lld reason_code=%d reason=%s state=%s",
+               (long long)((now - s_call.end_call_at_us) / 1000),
+               (int)s_call.reason, vc_end_name(s_call.reason),
+               vc_state_name(s_call.state));
         muse_session_call_reset(s_end_id);
         s_end_id = 0;
         s_drop = true;
@@ -794,7 +931,11 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
             }
             strlcpy(s_end_sent, body, sizeof(s_end_sent));
             s_end_was_sent = true;
-            ESP_LOGI(TAG, "end-call %s (%s)", s_call.call_id, muse_vc_end_caption(s_call.reason));
+            SCDIAG("vc_end_call_sent", "reason_code=%d reason=%s call_hash=%08x state=%s duration_ms=%lld",
+                   (int)s_call.reason, vc_end_name(s_call.reason),
+                   (unsigned)muse_scdiag_hash(s_call.call_id),
+                   vc_state_name(s_call.state),
+                   (long long)((now - s_call.start_us) / 1000));
             muse_vc_call_end_call_sent(&s_call, now);
         }
     }
@@ -802,7 +943,12 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         return false;
     }
     if (acts & MUSE_VC_ACT_READY) {
-        ESP_LOGI(TAG, "call %s live after %d ms", s_call.call_id, (int)((now - s_call.start_us) / 1000));
+        SCDIAG("vc_ready", "gen=%u ptt=%d live_after_ms=%lld call_hash=%08x in_bytes=%d out_frames=%d events_msgs=%u",
+               (unsigned)s_call_gen, (int)s_ptt,
+               (long long)((now - s_call.start_us) / 1000),
+               (unsigned)muse_scdiag_hash(s_call.call_id),
+               (int)vc_in_q_bytes(), (int)vc_out_q_frames(),
+               vc_events_q());
         /* This call's record first: it replaces an earlier call's in one write, so a restart never finds neither. */
         s_saved_started_ms = wall_at(s_call.start_us, now);   /* the clock may have been set since it started */
         saved_put();
@@ -828,11 +974,22 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         } else {
             strlcpy(why, muse_vc_end_caption(s_call.reason), sizeof(why));
         }
-        ESP_LOGI(TAG, "call %s ended: %s after %.1fs; %u audio frames played, %u dropped, %u bad audio, "
-                      "%u bad lines, %u long lines skipped, %u late media bytes ignored",
-                 s_call.call_id, muse_vc_end_caption(s_call.reason), (now - s_call.start_us) / 1e6,
-                 (unsigned)s_frames_out, (unsigned)s_dropped_audio, (unsigned)s_bad_audio, (unsigned)s_bad_lines,
-                 (unsigned)s_lines.skipped, (unsigned)s_late_media_bytes);
+        vc_flush_aggs("call_end");
+        SCDIAG_CRIT("call_close_session", "reason_code=%d reason=%s http=%d duration_ms=%lld call_hash=%08x gen=%u ptt=%d frames_out=%u dropped=%u bad_audio=%u bad_lines=%u long_lines=%u late_bytes=%u duplicate=%u retired=%u",
+                    (int)s_call.reason, vc_end_name(s_call.reason),
+                    s_call.http_status,
+                    (long long)((now - s_call.start_us) / 1000),
+                    (unsigned)muse_scdiag_hash(s_call.call_id),
+                    (unsigned)s_call_gen, (int)s_ptt,
+                    (unsigned)s_frames_out, (unsigned)s_dropped_audio,
+                    (unsigned)s_bad_audio, (unsigned)s_bad_lines,
+                    (unsigned)s_lines.skipped, (unsigned)s_late_media_bytes,
+                    s_duplicate_audio, s_retired_audio);
+        SCDIAG_CRIT("call_close_queues", "gen=%u in_bytes=%d out_frames=%d defer_frames=%u wait_frames=%u events_msgs=%u",
+                    (unsigned)s_call_gen, (int)vc_in_q_bytes(),
+                    (int)vc_out_q_frames(), (unsigned)s_defer.len,
+                    (unsigned)s_wait.len,
+                    vc_events_q());
         s_media_id = s_end_id = 0;
         if (!s_cleanup.active || strcmp(s_cleanup.call_id, s_call.call_id) != 0) {
             saved_clear(s_call.call_id);   /* ended, or never needed ending */
@@ -1109,6 +1266,18 @@ static void publish(void)
         st |= ST_WORKING;
     }
     s_status.store((gen << 16) | st);
+    static uint32_t diag_prev;
+    uint32_t diag_now = (gen << 16) | (st & ~ST_SENDING);
+    if (diag_now != diag_prev) {
+        diag_prev = diag_now;
+        SCDIAG("vc_status", "gen=%u bits=0x%x state=%s ptt=%d speaking=%d awaiting=%d working=%d held=%d in_bytes=%d out_frames=%d defer_frames=%u wait_frames=%u events_msgs=%u",
+               (unsigned)gen, (unsigned)st, vc_state_name(s_call.state),
+               (int)s_ptt, (int)s_call.speaking, (int)s_call.awaiting_reply,
+               (int)muse_vc_call_working(&s_call), (int)s_call.held,
+               (int)vc_in_q_bytes(), (int)vc_out_q_frames(),
+               (unsigned)s_defer.len, (unsigned)s_wait.len,
+               vc_events_q());
+    }
 }
 
 /* From a stream handler: what can't wait (flush, hold) now, the rest at the next poll. */
@@ -1122,7 +1291,11 @@ static bool take(uint32_t acts)
         muse_vc_resampler_init(&s_down, MUSE_VC_WIRE_RATE, MUSE_VC_MIC_RATE);
     }
     if (acts & MUSE_VC_ACT_HOLD) {
-        ESP_LOGI(TAG, "input %s", s_call.held ? "held" : "resumed");
+        SCDIAG("vc_hold", "held=%d state=%s speaking=%d awaiting=%d working=%d in_bytes=%d out_frames=%d",
+               (int)s_call.held, vc_state_name(s_call.state),
+               (int)s_call.speaking, (int)s_call.awaiting_reply,
+               (int)muse_vc_call_working(&s_call),
+               (int)vc_in_q_bytes(), (int)vc_out_q_frames());
         /* Whatever the mic queued until now was captured before or during the
          * hold, even if it's released before the next poll: none of it goes up. */
         drain_in();
@@ -1147,19 +1320,30 @@ static bool taking_audio(void)
 
 static void play(const muse_vc_event_t &ev, int64_t now)
 {
+    /* Chunk arrival, aggregated (1 line/s): bytes are the wire span,
+     * frames land in agg_frames once decoded, drops in agg_drop.
+     * Queue depth (playback frames) is sampled, not read per chunk. */
+    muse_scdiag_agg_add(&s_diag_audio_agg, "vc_audio_agg", now / 1000,
+                        (uint32_t)ev.audio.n, 0,
+                        muse_scdiag_agg_wants_qdepth(&s_diag_audio_agg, now / 1000)
+                            ? vc_playback_q_frames() : -1);
     if (!taking_audio()) {
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
     }
     if (!ev.audio_rate_ok) {
         s_bad_audio++;
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
     }
     if (!s_ptt && s_barge_fenced) {
         muse_vc_gate_retire(s_gate, ev.response_id);   /* a reply first heard now is the cancelled one: never plays */
         ++s_retired_audio;   /* after a device barge-in: maybe the cancelled reply's */
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
     }
     if (!s_ptt && s_flush_req.load() != s_flush_ack.load()) {
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;   /* barged in: the reader hasn't emptied the buffer yet (PTT: it waits in s_defer) */
     }
     muse_vc_gate_verdict_t verdict = MUSE_VC_GATE_PLAY;
@@ -1175,12 +1359,14 @@ static void play(const muse_vc_event_t &ev, int64_t now)
             return;
         }
         if (verdict == MUSE_VC_GATE_DROP) {
+            muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
             return;   /* stale, unattributed, or no new turn to answer */
         }
     }
     audio_format format = ev.audio_cavd ? audio_format::continuous : audio_format::legacy;
     if (!s_ptt && s_format != audio_format::unknown && s_format != format) {
         ++s_duplicate_audio;
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
     }
     muse_vc_resampler_t before = s_down;
@@ -1188,12 +1374,27 @@ static void play(const muse_vc_event_t &ev, int64_t now)
     long n = muse_vc_decode_audio(&s_down, ev.audio, s_dec, DEC_BYTES, s_pcm, &audible);
     if (n < 0) {
         s_bad_audio++;
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
     }
     if (!s_ptt && !muse_vc_hands_free_audio(s_gate, ev.response_id, audible)) {
         s_down = before;   /* no interpolation from a discarded packet */
         ++s_retired_audio;
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
+    }
+    muse_scdiag_agg_frames(&s_diag_audio_agg, "vc_audio_agg", now / 1000,
+                           (uint32_t)n,
+                           muse_scdiag_agg_wants_qdepth(&s_diag_audio_agg, now / 1000)
+                               ? vc_playback_q_frames() : -1);
+    if (audible && n > 0 && s_diag_text_pending) {
+        /* First audible chunk after caption text queued: the
+         * speech-after-text lag, with the backlog it must catch up. */
+        s_diag_text_pending = false;
+        SCDIAG("vc_audio_after_text", "since_text_ms=%lld frames=%ld caption_backlog_bytes=%u playback_frames=%d ptt=%d",
+               (long long)(s_last_text_us ? (now - s_last_text_us) / 1000 : -1),
+               n, (unsigned)(s_caption_size - s_caption_read),
+               (int)vc_playback_q_frames(), (int)s_ptt);
     }
     if (audible) {
         if (!s_ptt) s_format = format;
@@ -1206,6 +1407,7 @@ static void play(const muse_vc_event_t &ev, int64_t now)
     if (s_ptt) {
         if (verdict == MUSE_VC_GATE_HOLD) {
             if (!ring_push(&s_wait, s_pcm, (size_t)n)) {
+                muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
                 reply_lost();
             }
             return;
@@ -1215,6 +1417,7 @@ static void play(const muse_vc_event_t &ev, int64_t now)
             out_write(s_pcm, (size_t)n);
             s_frames_out++;
         } else if (!ring_push(&s_defer, s_pcm, (size_t)n)) {
+            muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
             if (ptt_playable()) {
                 s_dropped_audio++;   /* behind on playback: rx_full should have held the socket */
             } else {
@@ -1225,6 +1428,7 @@ static void play(const muse_vc_event_t &ev, int64_t now)
     }
     if (xStreamBufferSpacesAvailable(s_out) < bytes) {
         s_dropped_audio++;
+        muse_scdiag_agg_drop(&s_diag_audio_agg, "vc_audio_agg", now / 1000, 1);
         return;
     }
     s_last_pcm_us = now;
@@ -1273,16 +1477,31 @@ static void on_line(void *ctx, const char *line, size_t len)
         s_reply[0] = '\0';
         break;
     case MUSE_VC_EV_REPLY_TEXT:
+        muse_scdiag_agg_add(&s_diag_reply_text_agg, "vc_reply_text_agg",
+                            now / 1000, (uint32_t)ev.text.n, 0,
+                            muse_scdiag_agg_wants_qdepth(&s_diag_reply_text_agg, now / 1000)
+                                ? vc_playback_q_frames() : -1);
         if (before && captions) {
             reply_caption(ev.text, false);
         }
         break;
     case MUSE_VC_EV_REPLY_DONE:
+        muse_scdiag_agg_flush(&s_diag_reply_text_agg, "vc_reply_text_agg",
+                              "reply_done");
+        SCDIAG("vc_event", "kind=reply_done text_bytes=%u state=%s speaking=%d awaiting=%d working=%d playback_frames=%d",
+               (unsigned)ev.text.n, vc_state_name(s_call.state),
+               (int)s_call.speaking, (int)s_call.awaiting_reply,
+               (int)muse_vc_call_working(&s_call), (int)vc_playback_q_frames());
         if (before && captions) {
             reply_caption(ev.text, true);
         }
         break;
     case MUSE_VC_EV_USER_TEXT:
+        /* queue unit here: mic input bytes. */
+        muse_scdiag_agg_add(&s_diag_user_text_agg, "vc_user_text_agg",
+                            now / 1000, (uint32_t)ev.text.n, 0,
+                            muse_scdiag_agg_wants_qdepth(&s_diag_user_text_agg, now / 1000)
+                                ? vc_in_q_bytes() : -1);
         if (before) {
             char heard[EV_TEXT];
             muse_chat_tail_words(decode_caption(ev.text), heard, sizeof(heard));
@@ -1295,11 +1514,20 @@ static void on_line(void *ctx, const char *line, size_t len)
         if (ev.status.p) {
             muse_vc_json_unescape(ev.status, status, sizeof(status));
         }
-        ESP_LOGI(TAG, "response done%s%s", status[0] ? ": " : "", status);
+        muse_scdiag_agg_flush(&s_diag_audio_agg, "vc_audio_agg", "response_done");
+        /* status is a server string: length and hash only, never
+         * the string itself. */
+        SCDIAG("vc_event", "kind=response_done status_len=%u status_hash=%08x state=%s speaking=%d awaiting=%d working=%d playback_frames=%d caption_backlog_bytes=%u",
+               (unsigned)strlen(status), (unsigned)muse_scdiag_hash(status),
+               vc_state_name(s_call.state),
+               (int)s_call.speaking, (int)s_call.awaiting_reply,
+               (int)muse_vc_call_working(&s_call), (int)vc_playback_q_frames(),
+               (unsigned)(s_caption_size - s_caption_read));
         break;
     }
     case MUSE_VC_EV_ERROR: {
-        /* The code and type only: the message can carry what the caller said. */
+        /* The message can carry what the caller said: never log it,
+         * and code/type below go out as length and hash only. */
         char code[48] = "", etype[48] = "";
         if (ev.code.p) {
             muse_vc_json_unescape(ev.code, code, sizeof(code));
@@ -1307,14 +1535,22 @@ static void on_line(void *ctx, const char *line, size_t len)
         if (ev.etype.p) {
             muse_vc_json_unescape(ev.etype, etype, sizeof(etype));
         }
-        ESP_LOGW(TAG, "server error: code %s, type %s", code[0] ? code : "-", etype[0] ? etype : "-");
+        /* code/type are server strings: length and hash only. */
+        SCDIAG("vc_event", "kind=error code_len=%u code_hash=%08x type_len=%u type_hash=%08x state=%s speaking=%d awaiting=%d working=%d",
+               (unsigned)strlen(code), (unsigned)muse_scdiag_hash(code),
+               (unsigned)strlen(etype), (unsigned)muse_scdiag_hash(etype),
+               vc_state_name(s_call.state), (int)s_call.speaking,
+               (int)s_call.awaiting_reply, (int)muse_vc_call_working(&s_call));
         if (!before || !strcmp(code, "session_dead")) {
             strlcpy(s_error, code[0] ? code : etype[0] ? etype : "CALL FAILED", sizeof(s_error));
         }
         break;
     }
     case MUSE_VC_EV_STOP:
-        ESP_LOGI(TAG, "session_control stop");
+        SCDIAG("vc_event", "kind=stop state=%s speaking=%d awaiting=%d working=%d playback_frames=%d",
+               vc_state_name(s_call.state), (int)s_call.speaking,
+               (int)s_call.awaiting_reply, (int)muse_vc_call_working(&s_call),
+               (int)vc_playback_q_frames());
         break;
     default:
         break;
@@ -1354,7 +1590,10 @@ static void on_line(void *ctx, const char *line, size_t len)
              * dead provider session held) and won't answer it: nothing is
              * coming, so the voice task stops waiting and asks again. */
             s_st &= ~ST_HEARD;
-            ESP_LOGI(TAG, "input dropped by Muse: asking the caller to say it again");
+            SCDIAG("vc_input_dropped", "state=%s speaking=%d awaiting=%d working=%d in_bytes=%d",
+                   vc_state_name(s_call.state), (int)s_call.speaking,
+                   (int)s_call.awaiting_reply, (int)muse_vc_call_working(&s_call),
+                   (int)vc_in_q_bytes());
             emit(MUSE_VOICE_CALL_EV_SAY_AGAIN, nullptr);
         }
         if (muse_vc_reply_gate_done(s_gate, &ev)) {
@@ -1366,6 +1605,60 @@ static void on_line(void *ctx, const char *line, size_t len)
         } else {
             defer_clear();
         }
+    }
+    /* Transition-bound server events (text/audio deltas aggregate
+     * above; response_done/error/stop/reply_done logged in the
+     * switch). State is after the lifecycle took the event. */
+    switch (ev.kind) {
+    case MUSE_VC_EV_SESSION:
+    case MUSE_VC_EV_SPEECH_STARTED:
+    case MUSE_VC_EV_SPEECH_STOPPED:
+    case MUSE_VC_EV_RESPONSE_CREATED:
+    case MUSE_VC_EV_TURN_STARTED:
+    case MUSE_VC_EV_TURN_SETTLED:
+    case MUSE_VC_EV_HOLD:
+    case MUSE_VC_EV_INPUT_SUPPRESSED:
+    case MUSE_VC_EV_OTHER:
+        if (ev.kind == MUSE_VC_EV_SPEECH_STOPPED ||
+            ev.kind == MUSE_VC_EV_TURN_STARTED) {
+            muse_scdiag_agg_flush(&s_diag_user_text_agg, "vc_user_text_agg",
+                                  vc_ev_name(ev.kind));
+        }
+        if (ev.kind == MUSE_VC_EV_RESPONSE_CREATED) {
+            s_diag_text_pending = false;
+        }
+        {
+            /* Unknown events coalesce (see s_diag_other_held): the
+             * first logs at once, a flood logs at most once a
+             * second with coalesced=N held back since the last. */
+            unsigned diag_coalesced = 0;
+            bool diag_log = true;
+            if (ev.kind == MUSE_VC_EV_OTHER) {
+                int64_t diag_now_ms = now / 1000;
+                if (s_diag_other_last_ms &&
+                    diag_now_ms - s_diag_other_last_ms < 1000) {
+                    s_diag_other_held++;
+                    diag_log = false;
+                } else {
+                    diag_coalesced = s_diag_other_held;
+                    s_diag_other_held = 0;
+                    s_diag_other_last_ms = diag_now_ms ? diag_now_ms : 1;
+                }
+            }
+            if (diag_log) {
+                SCDIAG("vc_event", "kind=%s coalesced=%u state=%s speaking=%d awaiting=%d working=%d held=%d text_bytes=%u in_bytes=%d playback_frames=%d events_msgs=%u",
+                       vc_ev_name(ev.kind), diag_coalesced,
+                       vc_state_name(s_call.state),
+                       (int)s_call.speaking, (int)s_call.awaiting_reply,
+                       (int)muse_vc_call_working(&s_call), (int)s_call.held,
+                       (unsigned)ev.text.n, (int)vc_in_q_bytes(),
+                       (int)vc_playback_q_frames(),
+                       vc_events_q());
+            }
+        }
+        break;
+    default:
+        break;
     }
 }
 
@@ -1456,7 +1749,10 @@ static bool pump_mic(int64_t now)
         s_barge_done = barge;
         if (!s_ptt && s_call.state == MUSE_VC_LIVE && s_media_id) {
             const char *open = s_call.open_response;   /* created and not done, by id */
-            ESP_LOGI(TAG, "barge-in from the device: %s", open[0] ? "the reply cancelled" : "playback flushed");
+            SCDIAG("vc_barge_in", "reply_open=%d state=%s playback_frames=%d caption_backlog_bytes=%u",
+                   (int)(open[0] != '\0'), vc_state_name(s_call.state),
+                   (int)vc_playback_q_frames(),
+                   (unsigned)(s_caption_size - s_caption_read));
             take(MUSE_VC_ACT_FLUSH);   /* as Muse's own: what played retired, captions cleared, downlink resynced */
             s_barge_fenced = true;
             s_fence_held = false;
@@ -1525,10 +1821,14 @@ static bool begin_call(uint32_t gen)
     s_stop_drain_until = 0;
     s_stop_ended = false;
     if (!muse_session_call_connect()) {
+        SCDIAG_CRIT("vc_begin_fail", "stage=connect gen=%u ptt=%d configured=%d",
+                    (unsigned)gen, (int)s_ptt, (int)muse_chat_configured());
         emit(MUSE_VOICE_CALL_EV_ENDED, muse_chat_configured() ? "CAN'T REACH MUSE" : "MUSE NOT SET UP");
         return true;
     }
     if (s_end_gen.load() == gen || s_quit.load()) {
+        SCDIAG_CRIT("vc_begin_fail", "stage=hung_up_connect gen=%u ptt=%d quit=%d",
+                    (unsigned)gen, (int)s_ptt, (int)s_quit.load());
         /* Hung up, or quit, while the connection was made or checked: never place the call. */
         emit(MUSE_VOICE_CALL_EV_ENDED, muse_vc_end_caption(MUSE_VC_END_LOCAL), true);
         return true;
@@ -1549,6 +1849,8 @@ static bool begin_call(uint32_t gen)
     if (!muse_vc_admission_for_thread(id, device ? device : "", thread_id, greeting, SCREEN, admission,
                                       sizeof(admission)) ||
         strlcat(admission, MUSE_VC_CAPABILITY_OFFER, sizeof(admission)) >= sizeof(admission)) {
+        SCDIAG_CRIT("vc_begin_fail", "stage=admission gen=%u ptt=%d call_hash=%08x",
+                    (unsigned)gen, (int)s_ptt, (unsigned)muse_scdiag_hash(id));
         emit(MUSE_VOICE_CALL_EV_ENDED, "CALL FAILED");
         return true;
     }
@@ -1593,6 +1895,9 @@ static bool begin_call(uint32_t gen)
     s_end_was_sent = s_end_final = false;
     s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = s_late_media_bytes = 0;
     if (s_quit.load() || s_end_gen.load() == gen) {
+        SCDIAG_CRIT("vc_begin_fail", "stage=hung_up_record gen=%u ptt=%d quit=%d call_hash=%08x",
+                    (unsigned)gen, (int)s_ptt, (int)s_quit.load(),
+                    (unsigned)muse_scdiag_hash(id));
         /* Quit, or hung up, while the platform kept the record: never place the call, and keep nothing of it. */
         saved_clear(id);
         muse_vc_call_lost(&s_call, now);
@@ -1603,12 +1908,16 @@ static bool begin_call(uint32_t gen)
     snprintf(path, sizeof(path), "/voice/realtime?call_id=%s", id);
     s_media_id = muse_session_call_open(true, path, "application/x-ndjson; charset=utf-8", admission, false);
     if (!s_media_id) {
+        SCDIAG_CRIT("vc_begin_fail", "stage=media_open gen=%u ptt=%d call_hash=%08x",
+                    (unsigned)gen, (int)s_ptt, (unsigned)muse_scdiag_hash(id));
         take(muse_vc_call_lost(&s_call, now));
         run(s_acts);
         s_acts = 0;
         return false;
     }
-    ESP_LOGI(TAG, "calling: %s", id);
+    SCDIAG("vc_begin", "gen=%u ptt=%d call_hash=%08x in_bytes=%d events_msgs=%u",
+           (unsigned)gen, (int)s_ptt, (unsigned)muse_scdiag_hash(id),
+           (int)vc_in_q_bytes(), vc_events_q());
     return true;
 }
 
@@ -1670,6 +1979,10 @@ static void take_commands(int64_t now)
             s_taken_gen = gen;
             s_pending_gen = gen;
             s_ptt = ptt;
+            SCDIAG("vc_start_taken", "gen=%u ptt=%d state=%s in_bytes=%d out_frames=%d events_msgs=%u",
+                   (unsigned)gen, (int)ptt, vc_state_name(s_call.state),
+                   (int)vc_in_q_bytes(), (int)vc_out_q_frames(),
+                   vc_events_q());
             s_st = 0;
             s_talk = false;
             s_tail_left = 0;
@@ -1733,6 +2046,9 @@ static bool poll_once(void)
             if (s_gate_started != s_pending_gen) {
                 /* This start's one try: the one already in flight, or a new one. */
                 s_gate_started = s_pending_gen;
+                SCDIAG("vc_start_waiting", "reason=cleanup gen=%u cleanup_id=%d state=%s",
+                       (unsigned)s_pending_gen, (int)(s_cleanup_id != 0),
+                       vc_state_name(s_call.state));
                 if (!s_cleanup_id && muse_session_call_connect()) {
                     cleanup_send(now);
                 }
@@ -1828,7 +2144,9 @@ void muse_voice_call_head(int64_t id, int status, const char *date, size_t date_
             s_wall_known = true;
         }
     }
-    ESP_LOGI(TAG, "realtime: HTTP %d after %d ms", status, (int)((now - s_call.start_us) / 1000));
+    SCDIAG("vc_head", "http=%d after_start_ms=%lld state=%s gen=%u",
+           status, (long long)((now - s_call.start_us) / 1000),
+           vc_state_name(s_call.state), (unsigned)s_call_gen);
     take(muse_vc_call_head(&s_call, status, now));
 }
 
@@ -1844,7 +2162,9 @@ void muse_voice_call_data(int64_t id, const uint8_t *data, size_t len)
              * ended summary and do not parse it into presentation state.
              * A server stop is the one ending whose goodbye still plays. */
             if (!s_late_media_bytes) {
-                ESP_LOGI(TAG, "ignoring late call media after hang-up");
+                SCDIAG("vc_late_media", "state=%s reason_code=%d reason=%s first_bytes=%u",
+                       vc_state_name(s_call.state), (int)s_call.reason,
+                       vc_end_name(s_call.reason), (unsigned)len);
             }
             s_late_media_bytes += (uint32_t)len;
             return;
@@ -1878,7 +2198,11 @@ void muse_voice_call_stream_end(int64_t id, bool ok, int status)
     }
     if (id == s_media_id) {
         s_media_id = 0;
-        ESP_LOGI(TAG, "realtime stream %s (HTTP %d)", ok ? "ended" : "failed", status);
+        SCDIAG("vc_media_end", "ok=%d http=%d state=%s reason_code=%d reason=%s duration_ms=%lld playback_frames=%d",
+               (int)ok, status, vc_state_name(s_call.state),
+               (int)s_call.reason, vc_end_name(s_call.reason),
+               (long long)((now_us() - s_call.start_us) / 1000),
+               (int)vc_playback_q_frames());
         take(muse_vc_call_media_end(&s_call, ok, ok ? 0 : status, now_us()));
     } else if (id == s_end_id) {
         s_end_id = 0;
@@ -1893,7 +2217,10 @@ void muse_voice_call_stream_end(int64_t id, bool ok, int status)
             s_unconfirmed = true;   /* refused: not sent again, and not confirmed either */
         }
         if (!confirmed) {
-            ESP_LOGW(TAG, "end-call not confirmed (HTTP %d)", status);
+            SCDIAG("vc_end_call_answer", "ok=%d http=%d confirmed=0 final=%d state=%s reason_code=%d reason=%s",
+                   (int)ok, status, (int)s_end_final,
+                   vc_state_name(s_call.state), (int)s_call.reason,
+                   vc_end_name(s_call.reason));
             s_drop = true;
             cleanup_keep(now_us());
         }
@@ -1917,6 +2244,11 @@ void muse_voice_call_disconnected(void)
         return;
     }
     int64_t now = now_us();
+    SCDIAG_CRIT("vc_disconnected", "state=%s reason_code=%d reason=%s gen=%u pending_gen=%u playback_frames=%d in_bytes=%d",
+                vc_state_name(s_call.state), (int)s_call.reason,
+                vc_end_name(s_call.reason), (unsigned)s_call_gen,
+                (unsigned)s_pending_gen, (int)vc_playback_q_frames(),
+                (int)vc_in_q_bytes());
     /* A call in progress, or ending without a confirmed end-call, may live on at Muse. */
     if (s_call.state != MUSE_VC_IDLE) {
         cleanup_keep(now);
@@ -1961,6 +2293,9 @@ static uint32_t publish_start(bool ptt)
         talk_word(gen, true);
     }
     s_gen.store(gen);
+    SCDIAG("vc_start_req", "gen=%u ptt=%d in_bytes=%d out_frames=%d events_msgs=%u",
+           (unsigned)gen, (int)ptt, (int)vc_in_q_bytes(),
+           (int)vc_out_q_frames(), vc_events_q());
     muse_session_call_wake();
     return gen;
 }
@@ -2005,6 +2340,7 @@ extern "C" void muse_voice_call_start(void)
     if (!s_inited) {
         return;
     }
+    muse_scdiag_agg_flush(&s_diag_mic_agg, "vc_mic_agg", "call_start");
     v_call = true;
     v_buffering = true;
     v_first_sample = 0;
@@ -2022,6 +2358,7 @@ extern "C" void muse_voice_call_start_ptt(void)
     if (!s_inited) {
         return;
     }
+    muse_scdiag_agg_flush(&s_diag_mic_agg, "vc_mic_agg", "call_start");
     v_call = v_ptt = v_talking = true;
     v_overflow = false;
     v_press = s_press_req.fetch_add(1) + 1;
@@ -2041,6 +2378,9 @@ extern "C" void muse_voice_call_set_talking(bool held)
         v_press = s_press_req.fetch_add(1) + 1;
         drain_out();   /* the old reply stops now; read() finishes the fence */
     }
+    SCDIAG("vc_talking", "held=%d press=%u in_bytes=%d out_frames=%d",
+           (int)held, (unsigned)v_press, (int)vc_in_q_bytes(),
+           (int)vc_out_q_frames());
     talk_word(s_gen.load(), held);
     muse_session_call_wake();
 }
@@ -2048,6 +2388,7 @@ extern "C" void muse_voice_call_set_talking(bool held)
 extern "C" void muse_voice_call_barge_in(void)
 {
     if (s_inited) {   /* the session ignores it on a push-to-talk call */
+        SCDIAG("vc_barge_req", "out_frames=%d", (int)vc_out_q_frames());
         s_barge_req.fetch_add(1);
         muse_session_call_wake();
     }
@@ -2056,6 +2397,10 @@ extern "C" void muse_voice_call_barge_in(void)
 extern "C" void muse_voice_call_end(void)
 {
     if (s_inited) {
+        SCDIAG("vc_end_req", "gen=%u ptt=%d in_bytes=%d out_frames=%d events_msgs=%u",
+               (unsigned)s_gen.load(), (int)v_ptt, (int)vc_in_q_bytes(),
+               (int)vc_out_q_frames(),
+               vc_events_q());
         if (v_ptt) {
             talk_word(s_gen.load(), false);
         }
@@ -2082,6 +2427,7 @@ extern "C" bool muse_voice_call_audio(const int16_t *pcm, size_t frames)
     if (!s_in || !v_call || s_quit.load()) {
         return false;   /* (quitting: the call's mic goes nowhere) */
     }
+    int64_t diag_now_ms = now_us() / 1000;
     if (v_ptt) {
         uint32_t st;
         if (!v_talking || v_overflow || (status_mine(&st) && (st & (ST_HOLD | ST_ENDED)))) {
@@ -2089,12 +2435,19 @@ extern "C" bool muse_voice_call_audio(const int16_t *pcm, size_t frames)
         }
         if (xStreamBufferSpacesAvailable(s_in) < bytes) {
             v_overflow = true;
+            muse_scdiag_agg_drop(&s_diag_mic_agg, "vc_mic_agg", diag_now_ms, 1);
             return false;
         }
     } else if (xStreamBufferBytesAvailable(s_in) + bytes > HANDS_FREE_IN_BYTES ||
                xStreamBufferSpacesAvailable(s_in) < bytes) {
+        muse_scdiag_agg_drop(&s_diag_mic_agg, "vc_mic_agg", diag_now_ms, 1);
         return false;   /* the session is behind (or not live): this audio is lost either way */
     }
+    /* queue unit here: mic input bytes, sampled. */
+    muse_scdiag_agg_add(&s_diag_mic_agg, "vc_mic_agg", diag_now_ms,
+                        (uint32_t)bytes, (uint32_t)frames,
+                        muse_scdiag_agg_wants_qdepth(&s_diag_mic_agg, diag_now_ms)
+                            ? vc_in_q_bytes() : -1);
     xStreamBufferSend(s_in, pcm, bytes, 0);
     s_in_written.fetch_add((uint32_t)bytes);
     return true;
@@ -2108,6 +2461,7 @@ extern "C" size_t muse_voice_call_read(int16_t *pcm, size_t frames, bool *flushe
     }
     uint32_t req = s_flush_req.load();
     if (req != s_flush_ack.load()) {
+        SCDIAG("vc_playback_flush", "kind=barge out_frames=%d", (int)vc_out_q_frames());
         drain_out();
         s_flush_ack.store(req);
         *flushed = true;
@@ -2129,14 +2483,39 @@ extern "C" size_t muse_voice_call_read(int16_t *pcm, size_t frames, bool *flushe
     size_t n = xStreamBufferReceive(s_out, pcm, frames * sizeof(int16_t), 0) / sizeof(int16_t);
     if (!v_ptt && n && muse_vc_peak(pcm, n) >= MUSE_VC_AUDIBLE_PEAK)
         s_spoken_frames.fetch_add(n, std::memory_order_relaxed);
+    {
+        /* Playback start/gap edges: speech onset against the caption
+         * lines, and gaps between sentences. Voice task only. */
+        static bool diag_playing;
+        static int64_t diag_gap_since_us;
+        int64_t diag_now = now_us();
+        if (n && !diag_playing) {
+            diag_playing = true;
+            SCDIAG("vc_playback_start", "frames=%u out_frames=%d gap_ms=%lld ptt=%d",
+                   (unsigned)n, (int)vc_out_q_frames(),
+                   (long long)(diag_gap_since_us ? (diag_now - diag_gap_since_us) / 1000 : -1),
+                   (int)v_ptt);
+        } else if (!n && diag_playing) {
+            diag_playing = false;
+            diag_gap_since_us = diag_now;
+            SCDIAG("vc_playback_gap", "out_frames=%d ptt=%d", (int)vc_out_q_frames(),
+                   (int)v_ptt);
+        }
+    }
     return n;
 }
 
 extern "C" size_t muse_voice_call_read_paced(int16_t *pcm, size_t frames, bool *flushed)
 {
+    static bool diag_buffering;   /* voice task only, as v_buffering */
     if (!s_out || s_flush_req.load() != s_flush_ack.load()) {
         v_buffering = true;
         v_first_sample = 0;
+        if (!diag_buffering) {
+            diag_buffering = true;
+            SCDIAG("vc_playback_buffering", "buffering=1 available_frames=-1 wait_ms=0 flush_pending=%d",
+                   (int)(s_flush_req.load() != s_flush_ack.load()));
+        }
         return muse_voice_call_read(pcm, frames, flushed);
     }
     size_t available = xStreamBufferBytesAvailable(s_out) / sizeof(int16_t);
@@ -2149,6 +2528,14 @@ extern "C" size_t muse_voice_call_read_paced(int16_t *pcm, size_t frames, bool *
         /* Three 20 ms blocks absorb a short delivery gap. A final short
          * packet is released at the deadline even if nothing follows it. */
         v_buffering = available < MUSE_VC_MIC_RATE * 60 / 1000 && now - v_first_sample < 60000;
+    }
+    {
+        if (v_buffering != diag_buffering) {
+            diag_buffering = v_buffering;
+            SCDIAG("vc_playback_buffering", "buffering=%d available_frames=%u wait_ms=%lld",
+                   (int)v_buffering, (unsigned)available,
+                   (long long)(v_first_sample ? (now_us() - v_first_sample) / 1000 : 0));
+        }
     }
     if (v_buffering) {
         *flushed = false;
@@ -2175,6 +2562,7 @@ extern "C" muse_voice_call_ev_t muse_voice_call_event_detail(char *text, size_t 
             }
             if (ev.type == MUSE_VOICE_CALL_EV_ENDED) {
                 v_call = v_ptt = v_talking = false;
+                muse_scdiag_agg_flush(&s_diag_mic_agg, "vc_mic_agg", "call_end");
             }
             if (local_hangup) *local_hangup = ev.local_hangup;
             strlcpy(text, ev.text, cap);

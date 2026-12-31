@@ -56,9 +56,14 @@ LEFT = {
     'muse_voice_call_save': 'weak only with CONFIG_MUSE_REALTIME_VOICE_SAVED_CALL off, as no firmware defines it '
                             'then; on, there is no default',
     'muse_voice_call_load': 'the same',
+    'muse_scdiag_emit': 'a weak reference at call sites only (MUSE_SCDIAG_WEAK in muse_scdiag.h); '
+                        'muse_scdiag.c defines MUSE_SCDIAG_DEFINE, so its definition is strong. It sits in '
+                        'the muse component linked whole (WHOLE_ARCHIVE) whenever CONFIG_MUSE_ENABLED. '
+                        'Callers that build without that option (main/sound_play.c) or alone in a host '
+                        'harness get no SCDIAG lines instead of a link error',
 }
 
-WEAK = re.compile(r'__attribute__\s*\(\([^)]*\bweak(_import)?\b|^\s*#\s*pragma\s+weak\b')
+WEAK = re.compile(r'__attribute__\s*\(\([^)]*\bweak(_import)?\b|^\s*#\s*pragma\s+weak\b|\bMUSE_SCDIAG_WEAK\b')
 CALL = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
 PRAGMA = re.compile(r'#\s*pragma\s+weak\s+([A-Za-z_]\w*)')
 
@@ -69,6 +74,8 @@ def weak_symbols():
         if path.suffix not in ('.c', '.cpp', '.h') or not path.is_file():
             continue
         for n, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
+            if line.lstrip().startswith('#define'):
+                continue   # a macro definition; its use sites are counted
             if WEAK.search(line):
                 pragma = PRAGMA.search(line)
                 names = [pragma.group(1)] if pragma else \

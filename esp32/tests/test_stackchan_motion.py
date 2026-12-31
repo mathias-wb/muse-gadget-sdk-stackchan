@@ -76,6 +76,10 @@ typedef int esp_err_t;
 #define ESP_LOGW(tag, ...) do { (void)(tag); if (0) printf(__VA_ARGS__); } while (0)
 #define ESP_LOGE(tag, ...) ((void)(tag))
 #define ESP_LOGD(tag, ...) ((void)(tag))
+/* SCDIAG diagnostic lines: format-checked, printed nowhere. */
+#define SCDIAG(ev, ...) do { (void)(ev); if (0) printf(__VA_ARGS__); } while (0)
+#define SCDIAG_CRIT(ev, ...) do { (void)(ev); if (0) printf(__VA_ARGS__); } while (0)
+#define SCDIAG_DUMP(why) ((void)(why))
 #define ESP_RETURN_ON_FALSE(c, e, tag, ...) do { if (!(c)) return (e); } while (0)
 #define ESP_RETURN_ON_ERROR(x, tag, ...) do { esp_err_t err_ = (x); if (err_ != ESP_OK) return err_; } while (0)
 typedef int uart_port_t;
@@ -3169,6 +3173,7 @@ class StackChanMotionTest(unittest.TestCase):
                  "stackchan_lights", "stackchan_lights_led", "stackchan_animation_run", "stackchan_animation_run_id",
                  "animation_ease", "animation_lerp", "animation_pose_target", "hold_present_pose", "animation_light",
                  "presentation_owner_name", "board_mode_name", "board_call_view_name",
+                 "diag_servo_timeline", "diag_servo_goal",
                  "display_lock", "display_unlock",
                  "top_tap_single", "top_touch_poll", "stackchan_motion_task",
                  "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",

@@ -60,6 +60,7 @@
 #include "muse_battery_policy.h"   /* MUSE_BATTERY_SHUTDOWN_HYSTERESIS_PCT: the low-battery cut's own check */
 #include "muse_mem.h"
 #include "muse_mic_ring.h"   /* muse_mic_ring_on(): the mic capturing for a talk press, from the press */
+#include "muse_scdiag.h"     /* SCDIAG diagnostic lines (logging only) */
 #include "muse_pmu.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -1334,7 +1335,9 @@ static bool muse_cancel_locked(bool light)
 static void muse_log_cancel(bool on, bool light, const char *why)
 {
     if (on) {
-        ESP_LOGI(TAG, "Muse's moves%s ended: %s", light ? " and colour" : "", why);
+        SCDIAG("anim_stop", "why=\"%s\" light=%d mode=%d call_view=%d mic_ring=%d",
+               why, (int)light, (int)muse_state_mode(NULL),
+               (int)muse_voice_call_view(), (int)muse_mic_ring_on());
     }
 }
 
@@ -1431,14 +1434,20 @@ static bool muse_head(int64_t now, bool torque, int last_yaw, int last_pitch, in
     *gen = atomic_load(&s_muse_gen);   /* this frame's plans: a cancel after it drops the frame */
     bool started = s_muse_head.starts != starts;
     int kind = (int)s_muse_head.cur.kind, from_yaw = s_muse_head.from_yaw, from_pitch = s_muse_head.from_pitch;
+    int queue_n = s_muse_head.n;
+    bool running = s_muse_head.running, blending = s_muse_head.blending;
     taskEXIT_CRITICAL(&s_muse_lock);
     if (started) {
-        ESP_LOGI(TAG, "Muse's move %d starts from yaw %d (%s), pitch %d (%s)", kind, from_yaw,
-                 yaw_read ? "read" : "last goal", from_pitch, pitch_read ? "read" : "last goal");
+        SCDIAG("servo_move_start", "kind=%d from_yaw=%d from_pitch=%d yaw_read=%d pitch_read=%d queue=%d running=%d blending=%d call_view=%d mic_ring=%d",
+               kind, from_yaw, from_pitch, (int)yaw_read, (int)pitch_read,
+               queue_n, (int)running, (int)blending,
+               (int)muse_voice_call_view(), (int)muse_mic_ring_on());
     }
     static bool had;
     if (had && !on) {
-        ESP_LOGI(TAG, "Muse's moves done, blended back: last goals yaw %d, pitch %d", last_yaw, last_pitch);
+        SCDIAG("servo_moves_done", "last_yaw=%d last_pitch=%d queue=%d call_view=%d mic_ring=%d",
+               last_yaw, last_pitch, queue_n, (int)muse_voice_call_view(),
+               (int)muse_mic_ring_on());
     }
     had = on;
     return on;
@@ -1726,6 +1735,8 @@ static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int
     }
     bool queued = can_queue &&
                   sc_head_push(&s_muse_head, m, esp_timer_get_time(), &starts);
+    int queue_n = s_muse_head.n;
+    bool running = s_muse_head.running;
     taskEXIT_CRITICAL(&s_muse_lock);
     if (cancelled) {
         *why = "the animation was stopped";
@@ -1748,8 +1759,10 @@ static esp_err_t stackchan_move_gen(stackchan_move_kind_t kind, int yaw_deg, int
         out->starts_in_ms = starts;
         out->duration_ms = sc_move_duration_ms(&m);
     }
-    ESP_LOGI(TAG, "Muse's move %d queued: yaw %d, pitch %d, count %d, starts in %d ms", (int)kind, m.yaw, m.pitch,
-             m.count, starts);
+    SCDIAG("servo_move_queued", "kind=%d yaw=%d pitch=%d count=%d starts_in_ms=%d queue=%d running=%d mode=%d call_view=%d mic_ring=%d",
+           (int)kind, m.yaw, m.pitch, m.count, starts, queue_n, (int)running,
+           (int)muse_state_mode(NULL), (int)muse_voice_call_view(),
+           (int)muse_mic_ring_on());
     return ESP_OK;
 }
 
@@ -1892,6 +1905,8 @@ esp_err_t stackchan_animation_run(const sc_animation_descriptor_t *animation,
     }
     muse_wake();   /* before arming: waking cancels old plans, not this one */
     taskENTER_CRITICAL(&s_muse_lock);
+    const char *prev_anim_id = s_animation.on && s_animation.descriptor
+                                   ? s_animation.descriptor->id : "-";
     bool ended = muse_cancel_locked(false);
     s_animation.on = true;
     s_animation.descriptor = animation;
@@ -1929,7 +1944,11 @@ esp_err_t stackchan_animation_run(const sc_animation_descriptor_t *animation,
         muse_log_cancel(cancelled, false, "the animation could not queue");
         return err;
     }
-    ESP_LOGI(TAG, "animation %s running", animation->id);
+    SCDIAG("anim_start", "id=%s prev_id=%s pose_driven=%d steps=%d duration_ms=%d gen=%u mode=%d call_view=%d mic_ring=%d",
+           animation->id, prev_anim_id, (int)pose_driven,
+           animation->step_count, animation->duration_ms, gen,
+           (int)muse_state_mode(NULL), (int)muse_voice_call_view(),
+           (int)muse_mic_ring_on());
     return ESP_OK;
 }
 
@@ -2018,13 +2037,23 @@ static void animation_light(int64_t now, bool lit, muse_mode_t mode, bool quiet_
     bool on = s_animation.on;
     const sc_animation_descriptor_t *animation = s_animation.descriptor;
     int64_t elapsed_ms = on ? (now - s_animation.start_us) / 1000 : 0;
+    bool diag_ended = false;
     if (on && (quiet_hours || low_battery || !animation ||
                elapsed_ms >= animation->duration_ms)) {
         s_animation.on = false;
         on = false;
+        diag_ended = true;
         atomic_store(&s_animation_ended, true);
     }
     taskEXIT_CRITICAL(&s_muse_lock);
+    if (diag_ended) {
+        SCDIAG("anim_end", "id=%s elapsed_ms=%lld duration_ms=%d quiet=%d low_battery=%d mode=%d call_view=%d mic_ring=%d",
+               animation && animation->id ? animation->id : "-",
+               (long long)elapsed_ms,
+               animation ? animation->duration_ms : -1, (int)quiet_hours,
+               (int)low_battery, (int)mode, (int)muse_voice_call_view(),
+               (int)muse_mic_ring_on());
+    }
     if (on && unread) {
         /* Masked dark, not frozen on its last frame. An explicit
          * colour underneath is redrawn when the animation ends. */
@@ -2099,6 +2128,54 @@ static const char *board_call_view_name(muse_voice_view_t view)
     case MUSE_VOICE_VIEW_ENDING: return "ending";
     }
     return "?";
+}
+
+/* SCDIAG: a state timeline (thinking/speaking/listening) starting
+ * again. restart=1: the arc begins at its start (gap over the
+ * preserve window, or first ever); restart=0: a brief flap, the
+ * timeline is preserved. Motion task only. */
+static void diag_servo_timeline(const char *state, bool restart, int64_t gap_ms,
+                                int start_yaw, int start_pitch, muse_mode_t mode,
+                                bool mic_ring)
+{
+    SCDIAG("servo_timeline", "state=%s action=%s gap_ms=%lld start_yaw=%d start_pitch=%d mode=%s call_view=%s mic_ring=%d in_call=%d",
+           state, restart ? "restart" : "preserve", (long long)gap_ms,
+           start_yaw, start_pitch, board_mode_name(mode),
+           board_call_view_name(muse_voice_call_view()), (int)mic_ring,
+           (int)muse_voice_in_call());
+}
+
+/* SCDIAG: a goal far from the last goal sent, in one motion loop.
+ * Normal timelines and queued moves interpolate, so a step over
+ * 48 steps (about 15 degrees) between loops is the
+ * visible jump. Coalesced to one line per 250 ms with a suppressed
+ * count, so a flapping owner cannot flood the log it is measured
+ * by. Motion task only; call just before the goals are written. */
+static void diag_servo_goal(sc_presentation_owner_t owner, muse_mode_t mode,
+                            int target_yaw, int target_pitch,
+                            int sent_yaw, int sent_pitch, bool muse_plan,
+                            bool mic_ring)
+{
+    const int jump_steps = 48;   /* about 15 degrees in one loop */
+    int dyaw = target_yaw - sent_yaw, dpitch = target_pitch - sent_pitch;
+    if ((dyaw < 0 ? -dyaw : dyaw) <= jump_steps &&
+        (dpitch < 0 ? -dpitch : dpitch) <= jump_steps) {
+        return;
+    }
+    static int64_t last_us;
+    static unsigned suppressed;
+    int64_t now = esp_timer_get_time();
+    if (last_us && now - last_us < 250000) {
+        suppressed++;
+        return;
+    }
+    last_us = now;
+    SCDIAG("servo_jump", "owner=%s mode=%s call_view=%s dyaw=%d dpitch=%d from_yaw=%d from_pitch=%d to_yaw=%d to_pitch=%d muse_plan=%d mic_ring=%d in_call=%d suppressed=%u",
+           presentation_owner_name(owner), board_mode_name(mode),
+           board_call_view_name(muse_voice_call_view()), dyaw, dpitch,
+           sent_yaw, sent_pitch, target_yaw, target_pitch, (int)muse_plan,
+           (int)mic_ring, (int)muse_voice_in_call(), suppressed);
+    suppressed = 0;
 }
 
 static void stackchan_motion_task(void *arg)
@@ -2407,20 +2484,28 @@ static void stackchan_motion_task(void *arg)
          * reset the arc to its start and read as erratic). A genuine new
          * state after a longer gap starts fresh. */
         if (thinking_now && !thinking_was) {
-            if (!thinking_last_us || now - thinking_last_us > 1500000) {
+            bool restart = !thinking_last_us || now - thinking_last_us > 1500000;
+            if (restart) {
                 thinking_since_us = now;
             }
             thinking_start_yaw = sent_yaw;
             thinking_start_pitch = sent_pitch;
+            diag_servo_timeline("thinking", restart,
+                                thinking_last_us ? (now - thinking_last_us) / 1000 : -1,
+                                sent_yaw, sent_pitch, mode, mic_ring);
         }
         if (thinking_now) thinking_last_us = now;
         thinking_was = thinking_now;
         if (speaking_now && !speaking_was) {
-            if (!speaking_last_us || now - speaking_last_us > 700000) {
+            bool restart = !speaking_last_us || now - speaking_last_us > 700000;
+            if (restart) {
                 speaking_since_us = now;
             }
             speaking_start_yaw = sent_yaw;
             speaking_start_pitch = sent_pitch;
+            diag_servo_timeline("speaking", restart,
+                                speaking_last_us ? (now - speaking_last_us) / 1000 : -1,
+                                sent_yaw, sent_pitch, mode, mic_ring);
         }
         if (speaking_now) speaking_last_us = now;
         speaking_was = speaking_now;
@@ -2788,11 +2873,15 @@ static void stackchan_motion_task(void *arg)
             /* Preserve the Listening timeline across a brief call-state
              * flap, as Thinking and Speaking already do. Restarting it
              * on every flap made the servos jump in conversation mode. */
-            if (!listening_last_us || now - listening_last_us > 1500000) {
+            bool restart = !listening_last_us || now - listening_last_us > 1500000;
+            if (restart) {
                 listening_since_us = now;
             }
             listening_start_yaw = sent_yaw;
             listening_start_pitch = sent_pitch;
+            diag_servo_timeline("listening", restart,
+                                listening_last_us ? (now - listening_last_us) / 1000 : -1,
+                                sent_yaw, sent_pitch, mode, mic_ring);
             if (!in_call && !quiet_hours && torque_active && !low_battery) {
                 /* Stop travel already under way under the finger.
                  * After this one hold, push-to-talk writes no goals. */
@@ -2803,7 +2892,10 @@ static void stackchan_motion_task(void *arg)
         listening_was = listening_now;
 
         if (mode != prev_mode || woke) {
-            ESP_LOGD(TAG, "Mode changed: %d -> %d", prev_mode, mode);
+            SCDIAG("board_mode", "old=%s new=%s woke=%d call_view=%s mic_ring=%d in_call=%d quiet=%d",
+                   board_mode_name(prev_mode), board_mode_name(mode), (int)woke,
+                   board_call_view_name(muse_voice_call_view()), (int)mic_ring,
+                   (int)in_call, (int)quiet_hours);
 
             /* Re-enable torque when leaving idle into an active
              * state, except in quiet hours or a lights-only
@@ -2891,11 +2983,14 @@ static void stackchan_motion_task(void *arg)
                          stream_speaking || sc_presentation_is_animation(owner) ||
                          sc_presentation_is_animation(prev_owner);
             if (trace) {
-                ESP_LOGI(TAG, "presentation owner %s -> %s (mode %s, call view %s, previous %lld ms, quiet %d, ptt lights only %d, stream speaking %d)",
-                         presentation_owner_name(prev_owner), presentation_owner_name(owner),
-                         board_mode_name(mode), board_call_view_name(muse_voice_call_view()),
-                         (long long)(owner_since_us ? (now - owner_since_us) / 1000 : 0),
-                         (int)quiet_hours, (int)ptt_lights_only, (int)stream_speaking);
+                SCDIAG("servo_owner", "old=%s new=%s mode=%s call_view=%s prev_duration_ms=%lld quiet=%d ptt_lights_only=%d stream_speaking=%d mic_ring=%d in_call=%d sent_yaw=%d sent_pitch=%d",
+                       presentation_owner_name(prev_owner),
+                       presentation_owner_name(owner), board_mode_name(mode),
+                       board_call_view_name(muse_voice_call_view()),
+                       (long long)(owner_since_us ? (now - owner_since_us) / 1000 : 0),
+                       (int)quiet_hours, (int)ptt_lights_only,
+                       (int)stream_speaking, (int)mic_ring, (int)in_call,
+                       sent_yaw, sent_pitch);
             }
             owner_since_us = now;
             prev_owner = owner;
@@ -3534,6 +3629,8 @@ static void stackchan_motion_task(void *arg)
                 pitch_stall_reset();
                 torque_active = true;
             }
+            diag_servo_goal(owner, mode, target_yaw, target_pitch,
+                            sent_yaw, sent_pitch, true, mic_ring);
             scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, 40, 0);
             if (stalled) {
                 target_pitch = hold;   /* held where it stalled */
@@ -3568,6 +3665,8 @@ static void stackchan_motion_task(void *arg)
                                 owner == SC_PRESENTATION_SPEAKING ||
                                 owner == SC_PRESENTATION_DEVELOPER || call_motion
                             ? 40 : 35;
+            diag_servo_goal(owner, mode, target_yaw, target_pitch,
+                            sent_yaw, sent_pitch, false, mic_ring);
             scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, speed, 0);
             /* Feedback is a UART wait in the motion loop. State poses
              * move slowly, so checking pitch stall every second loop

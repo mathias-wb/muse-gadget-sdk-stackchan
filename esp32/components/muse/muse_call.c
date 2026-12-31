@@ -23,6 +23,7 @@
 #if CONFIG_MUSE_SOUND_PLAY
 #include "muse_voice.h"
 #endif
+#include "muse_scdiag.h"   /* SCDIAG diagnostic lines (logging only) */
 #include "muse_subs.h"
 
 #include <stdatomic.h>
@@ -164,7 +165,14 @@ static void set_phase(muse_call_phase_t phase)
     static muse_call_video_met_t s_vm;
     muse_call_phase_t was = call_phase();
     if (phase != was) {
-        ESP_LOGI(TAG, "%s -> %s", muse_call_phase_name(was), muse_call_phase_name(phase));
+        static int64_t phase_since_us;
+        int64_t phase_now_us = now_us();
+        SCDIAG("phone_call_phase", "old=%s new=%s prev_duration_ms=%lld unproven=%d mode=%d",
+               muse_call_phase_name(was), muse_call_phase_name(phase),
+               (long long)(phase_since_us ? (phase_now_us - phase_since_us) / 1000 : 0),
+               (int)((atomic_load(&s_call) & MUSE_CALL_WORD_UNPROVEN) != 0),
+               (int)muse_state_mode(NULL));
+        phase_since_us = phase_now_us;
         bool starts = (phase == MUSE_CALL_CONNECTING || phase == MUSE_CALL_LIVE) &&
                       (was == MUSE_CALL_NONE || was == MUSE_CALL_ASKED);
         {

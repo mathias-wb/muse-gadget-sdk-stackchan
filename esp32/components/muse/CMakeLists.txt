@@ -36,6 +36,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_charged.c"        # Sleep when charged: what counts as charged, pure C
         "muse_status_conn.c"
         "muse_mic_ring.c"
+        "muse_scdiag.c"          # SCDIAG diagnostic lines (muse_scdiag.h)
         "muse_turn_dot.c"
         "muse_clock.c"
         "muse_audio.c"

@@ -82,6 +82,11 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t)
     return pdTRUE;
 }
 
+unsigned uxQueueMessagesWaiting(QueueHandle_t q)
+{
+    return q ? (unsigned)q->items.size() : 0;
+}
+
 StreamBufferHandle_t xStreamBufferCreateWithCaps(size_t size, size_t, uint32_t)
 {
     return new fake_stream{ size, {} };

@@ -26,6 +26,7 @@
 #include "esp_log.h"
 #include "muse_lang.h"
 #include "muse_review.h"
+#include "muse_scdiag.h"   /* SCDIAG diagnostic lines (logging only) */
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_ui.h"
@@ -141,6 +142,11 @@ static void update_reveal(void)
         /* A new spoken segment (even same chat turn): rebind reveal to this
          * audio from its start, whatever a previous segment left behind. */
         s_audio_session = session;
+        SCDIAG("latest_audio_bind", "session=%u turn=%u bytes=%u reveal_base=%u reveal_len=%u loaded_age_ms=%u clip_progress_permille=%d visible=%d",
+               (unsigned)session, (unsigned)s_shown_turn, (unsigned)s_full_len,
+               (unsigned)s_reveal_base, (unsigned)s_reveal_len,
+               (unsigned)lv_tick_diff(lv_tick_get(), s_reply_loaded),
+               (int)(clip_progress * 1000.0f), (int)s_visible);
         s_last_progress = 0;
         s_audio_started = false;
         s_reveal_complete = false;
@@ -149,11 +155,25 @@ static void update_reveal(void)
         s_reply_loaded = lv_tick_get();
     }
     if (clip_playing && clip_progress > s_last_progress) s_last_progress = clip_progress;
+    if ((speaking || clip_playing) && !s_audio_started) {
+        SCDIAG("latest_audio_start", "session=%u turn=%u bytes=%u reveal_base=%u reveal_len=%u loaded_age_ms=%u speaking=%d clip_playing=%d clip_progress_permille=%d mode=%d visible=%d",
+               (unsigned)s_audio_session, (unsigned)s_shown_turn,
+               (unsigned)s_full_len, (unsigned)s_reveal_base,
+               (unsigned)s_reveal_len,
+               (unsigned)lv_tick_diff(lv_tick_get(), s_reply_loaded),
+               (int)speaking, (int)clip_playing,
+               (int)(clip_progress * 1000.0f), (int)mode, (int)s_visible);
+    }
     if (speaking || clip_playing) s_audio_started = true;
     if (s_audio_started && !speaking && !clip_playing && mode == MUSE_MODE_IDLE) {
         if (s_last_progress >= 0.999f || !s_last_progress) {
             s_reveal_complete = true;
             s_reveal_len = s_full_len;
+            SCDIAG("latest_reveal_complete", "reason=audio_ended turn=%u bytes=%u last_progress_permille=%d loaded_age_ms=%u visible=%d",
+                   (unsigned)s_shown_turn, (unsigned)s_full_len,
+                   (int)(s_last_progress * 1000.0f),
+                   (unsigned)lv_tick_diff(lv_tick_get(), s_reply_loaded),
+                   (int)s_visible);
             show_reveal(s_follow_bottom);
             return;
         }
@@ -161,6 +181,10 @@ static void update_reveal(void)
          * end. Reveal the unspoken rest at reading pace from here. */
         s_audio_started = false;
         s_reveal_timing = true;
+        SCDIAG("latest_reveal_timed", "reason=audio_ended_partial turn=%u bytes=%u reveal_len=%u last_progress_permille=%d loaded_age_ms=%u",
+               (unsigned)s_shown_turn, (unsigned)s_full_len,
+               (unsigned)s_reveal_len, (int)(s_last_progress * 1000.0f),
+               (unsigned)lv_tick_diff(lv_tick_get(), s_reply_loaded));
         s_reveal_started = lv_tick_get() -
             (uint32_t)((s_reveal_len - s_reveal_base) * 1000 / 14);
     }
@@ -180,7 +204,14 @@ static void update_reveal(void)
             if (s_reveal_len != s_reveal_base) { s_reveal_len = s_reveal_base; show_reveal(false); }
             return;   /* wait for TTS generation/download/playback */
         }
-        if (!s_reveal_timing) { s_reveal_timing = true; s_reveal_started = now; }
+        if (!s_reveal_timing) {
+            s_reveal_timing = true; s_reveal_started = now;
+            SCDIAG("latest_reveal_timed", "reason=grace_expired turn=%u bytes=%u reveal_base=%u loaded_age_ms=%u streaming=%d",
+                   (unsigned)s_shown_turn, (unsigned)s_full_len,
+                   (unsigned)s_reveal_base,
+                   (unsigned)lv_tick_diff(now, s_reply_loaded),
+                   (int)s_shown_streaming);
+        }
         uint32_t elapsed = lv_tick_diff(now, s_reveal_started);
         target = s_reveal_base + (size_t)((uint64_t)elapsed * 14 / 1000);
     }
@@ -189,7 +220,14 @@ static void update_reveal(void)
     bool follow = s_follow_bottom;
     int y = lv_obj_get_scroll_y(s_scroll);
     s_reveal_len = target;
-    if (target >= s_full_len && !s_shown_streaming) s_reveal_complete = true;
+    if (target >= s_full_len && !s_shown_streaming && !s_reveal_complete) {
+        s_reveal_complete = true;
+        SCDIAG("latest_reveal_complete", "reason=progress turn=%u bytes=%u reveal_base=%u loaded_age_ms=%u speaking=%d clip_playing=%d visible=%d",
+               (unsigned)s_shown_turn, (unsigned)s_full_len,
+               (unsigned)s_reveal_base,
+               (unsigned)lv_tick_diff(lv_tick_get(), s_reply_loaded),
+               (int)speaking, (int)clip_playing, (int)s_visible);
+    }
     show_reveal(follow);
     if (!follow) scroll_internal(y);
 }
@@ -223,11 +261,13 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
     s_epoch = snapshot.epoch;
     s_withdrawn = snapshot.withdrawn;
     bool same_turn = was_available && snapshot.available && snapshot.turn == old_turn;
+    bool diag_append = false, diag_new_segment = false, diag_revision_changed = false;
     s_shown_available = snapshot.available;
     if (snapshot.available) {
         prepare_display(s_display, snapshot.shortened);
         s_full_len = strlen(s_display);
         bool revision_changed = snapshot.revision != old_revision;
+        diag_revision_changed = revision_changed;
         /* Reset per spoken segment, not per chat turn. One turn can hold
          * several messages: partials stream in, audio plays, then more text
          * lands. Keying reset on turn alone left s_audio_started/grace from
@@ -239,9 +279,11 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
         bool audio_live = muse_state_mode(NULL) == MUSE_MODE_SPEAKING || muse_voice_sound_progress() >= 0.0f;
         bool append = was_available && old_prefix && old_full_len && old_full_len < s_full_len &&
                       !memcmp(old_prefix, s_display, old_full_len);
+        diag_append = append;
         bool new_segment = (!same_turn && !append) ||
             (revision_changed && (!audio_live ? (!snapshot.streaming || !s_audio_started || s_reveal_complete)
                                               : s_reveal_complete));
+        diag_new_segment = new_segment;
         if (new_segment) {
             if (!append) { s_reader_scrolled_away = false; s_follow_bottom = true; follow_bottom = true; }
             s_reveal_base = append ? old_full_len : 0;
@@ -269,7 +311,13 @@ static void load_reply_at(int scroll_y, bool follow_bottom)
         scroll_y = 0;
         if (!s_reader_scrolled_away) { follow_bottom = true; s_follow_bottom = true; }
     }
-    ESP_LOGI("latest_reply", "desync t=%u load revision=%u turn=%u bytes=%u scroll_y=%d follow=%d", (unsigned)lv_tick_get(), (unsigned)s_revision, (unsigned)s_shown_turn, (unsigned)s_full_len, scroll_y, (int)follow_bottom);
+    SCDIAG("latest_load", "revision=%u turn=%u bytes=%u available=%d streaming=%d same_turn=%d append=%d new_segment=%d revision_changed=%d reveal_base=%u reveal_len=%u audio_started=%d session=%u scroll_y=%d follow=%d visible=%d",
+           (unsigned)s_revision, (unsigned)s_shown_turn, (unsigned)s_full_len,
+           (int)s_shown_available, (int)s_shown_streaming, (int)same_turn,
+           (int)diag_append, (int)diag_new_segment, (int)diag_revision_changed,
+           (unsigned)s_reveal_base, (unsigned)s_reveal_len,
+           (int)s_audio_started, (unsigned)s_audio_session, scroll_y,
+           (int)follow_bottom, (int)s_visible);
     if (follow_bottom && !s_reader_scrolled_away) {
         scroll_internal(LV_COORD_MAX);
     } else {
@@ -325,6 +373,10 @@ static void new_reply_cb(lv_event_t *event)
     muse_review_snapshot_t snapshot;
     muse_review_snapshot(incoming, MUSE_REVIEW_CAP, &snapshot);
     if (!snapshot.available) { heap_caps_free(incoming); return; }
+    SCDIAG("latest_new_reply", "revision=%u turn=%u bytes=%u streaming=%d shortened=%d visible=%d",
+           (unsigned)snapshot.revision, (unsigned)snapshot.turn,
+           (unsigned)strlen(incoming), (int)snapshot.streaming,
+           (int)snapshot.shortened, (int)s_visible);
     prepare_display(incoming, snapshot.shortened);
 
     int old_y = lv_obj_get_scroll_y(s_scroll);

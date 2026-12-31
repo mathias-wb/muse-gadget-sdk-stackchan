@@ -27,6 +27,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/idf_additions.h"
+#include "freertos/queue.h"   /* uxQueueMessagesWaiting: SCDIAG queue depth */
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -35,6 +36,7 @@
 #include "muse_adpcm.h"
 #include "muse_audio.h"
 #include "muse_mic_ring.h"
+#include "muse_scdiag.h"   /* SCDIAG diagnostic lines (logging only) */
 #include "muse_board.h"
 #include "muse_chat.h"
 #include "muse_input.h"
@@ -459,6 +461,7 @@ typedef struct {
     muse_voice_clip_fence_t fence;
     uint32_t token;
     uint32_t seq;   /* queue sequence, for segment loss logging */
+    int64_t queued_us;   /* when it queued (SCDIAG enqueue->start delay) */
     bool voice_reply;   /* media.stream_file TTS, not generic sound.play */
 } clip_slot_t;
 static uint32_t s_clip_seq;   /* under s_clip_mux */
@@ -469,6 +472,7 @@ static volatile float s_clip_progress = -1.0f;
 static volatile float s_stream_progress = -1.0f;   /* media.stream_file cumulative progress, -1 inactive */
 static volatile uint32_t s_sound_session;
 static volatile uint32_t s_clip_drops;   /* under s_clip_mux: each stop for good, the one playing's too */
+static int64_t s_clip_start_us, s_clip_end_us;   /* voice task only: SCDIAG segment timing */
 static volatile uint32_t s_clip_mutes;   /* under s_clip_mux: mutes alone, so a press can't look like one */
 /* The stops a clip goes on after, told apart by identity (clip_stop returns these very arrays), not by their text. */
 static const char CLIP_FOR_CLIENT_REPLY[] = "client reply";
@@ -488,9 +492,9 @@ static void clip_drop_muted(const char *why, bool mute)
     s_clip_mutes += mute;
     taskEXIT_CRITICAL(&s_clip_mux);
     if (next || resume) {
-        ESP_LOGW(TAG, "sound.play: dropped for %s (next seq %u %u frames, resume seq %u %u frames)",
-                 why, (unsigned)next_seq, (unsigned)next_n, (unsigned)resume_seq,
-                 (unsigned)resume_n);
+        SCDIAG("clip_drop", "why=\"%s\" next_seq=%u next_frames=%u resume_seq=%u resume_frames=%u",
+               why, (unsigned)next_seq, (unsigned)next_n, (unsigned)resume_seq,
+               (unsigned)resume_n);
     }
     free(next);
     free(resume);
@@ -628,7 +632,15 @@ void muse_voice_set_stream_progress(float progress)
 #if CONFIG_MUSE_SOUND_PLAY
     /* Session starts when audio is actually moving, not when the stream
      * command lands or its first segment queues: auto-nav keys on it. */
-    if (progress > 0.0f && s_stream_progress <= 0.0f) s_sound_session++;
+    if (progress > 0.0f && s_stream_progress <= 0.0f) {
+        s_sound_session++;
+        SCDIAG("stream_audible", "session=%u progress_permille=%d",
+               (unsigned)s_sound_session, (int)(progress * 1000.0f));
+    }
+    if (progress < 0.0f && s_stream_progress >= 0.0f) {
+        SCDIAG("stream_inactive", "session=%u last_progress_permille=%d",
+               (unsigned)s_sound_session, (int)(s_stream_progress * 1000.0f));
+    }
     s_stream_progress = progress;
 #else
     (void)progress;
@@ -2592,7 +2604,8 @@ static void call_input(call_ui_t *c)
     muse_input_event_t ev;
     const char *muted = call_muted_reason();
     if (!c->hung_up && muted) {
-        ESP_LOGI(TAG, "call: hanging up (%s)", muted);
+        SCDIAG("call_hangup_req", "reason=muted detail=\"%s\" live=%d ptt=%d",
+               muted, (int)c->live, (int)c->ptt);
         c->muted_reason = muted;
         c->hung_up = true;
     }
@@ -2635,12 +2648,18 @@ static void call_input(call_ui_t *c)
     if (!c->hung_up && wake_call_off(&c->asked)) {
         /* The wake that asked for it was turned off (Settings, wake.off, Muse's wakeword.disable): the mic shuts now,
          * this read never goes (the caller checks hung_up), and the hang-up drops what the session hasn't sent. */
-        ESP_LOGI(TAG, "call: hanging up (wake word listening turned off)");
+        SCDIAG("call_hangup_req", "reason=wake_off live=%d ptt=%d",
+               (int)c->live, (int)c->ptt);
         c->hung_up = true;
     }
     if (c->release_until && (c->hung_up || c->server_hold ||
         esp_timer_get_time() >= c->release_until)) finish_release(c);
     if (c->hung_up && !c->give_up) {
+        /* First hang-up edge, whatever set it (press, end-call, epoch,
+         * shutdown, mute, wake off): the lines above name mute/wake. */
+        SCDIAG("call_hangup_req", "reason=initiated live=%d ptt=%d muted=%d press=%u input_msgs=%u",
+               (int)c->live, (int)c->ptt, (int)(c->muted_reason != NULL),
+               c->press, (unsigned)(s_queue ? uxQueueMessagesWaiting(s_queue) : 0));
         c->held = false;
         c->give_up = esp_timer_get_time() + CALL_END_WAIT_US;
         muse_voice_call_end();
@@ -2693,13 +2712,14 @@ static void call_view(muse_voice_view_t view, const char *why)
              view == MUSE_VOICE_VIEW_ENDING) mode = MUSE_MODE_IDLE;   /* hang-up is not Thinking */
     if (view != shown) {
         int64_t now = esp_timer_get_time();
-        ESP_LOGI(TAG, "call view %s -> %s (%s, mode %s, previous %lld ms, user speaking %d, awaiting reply %d, working %d)",
-                 call_view_name(shown), call_view_name(view), why ? why : "?",
-                 call_mode_name(mode),
-                 (long long)(shown_since_us ? (now - shown_since_us) / 1000 : 0),
-                 (int)muse_voice_call_user_speaking(),
-                 (int)muse_voice_call_awaiting_reply(),
-                 (int)muse_voice_call_working());
+        SCDIAG("call_view", "old=%s new=%s why=\"%s\" mode=%s prev_duration_ms=%lld user=%d awaiting=%d working=%d mic_ring=%d input_msgs=%u",
+               call_view_name(shown), call_view_name(view), why ? why : "?",
+               call_mode_name(mode),
+               (long long)(shown_since_us ? (now - shown_since_us) / 1000 : 0),
+               (int)muse_voice_call_user_speaking(),
+               (int)muse_voice_call_awaiting_reply(),
+               (int)muse_voice_call_working(), (int)muse_mic_ring_on(),
+               (unsigned)(s_queue ? uxQueueMessagesWaiting(s_queue) : 0));
         shown = view;
         shown_since_us = now;
     }
@@ -2755,6 +2775,7 @@ static void run_call(bool ptt, size_t waking_chunks)
     int64_t reply_wait_until = 0;   /* user speech ended; its turn may not have arrived yet */
     int64_t ring_hold_until = 0;    /* bridge short capture-eligibility gaps in a live call */
     bool prev_mic_ring = false, prev_speaking = false, prev_working = false, prev_awaiting = false;
+    bool prev_audible_tail = false, prev_caption_hold = false, prev_flags_user = false;
     bool prev_user_speaking = false;
     int64_t say_again_until = 0;   /* CAPTION_SAY_AGAIN shows (a hint) until then */
     unsigned say_again_press = 0;  /* the press it came in; a later one clears it */
@@ -2763,6 +2784,10 @@ static void run_call(bool ptt, size_t waking_chunks)
     unsigned empty_during_speech = 0, write_errors = 0;
 #endif
     atomic_store(&s_ptt_call, ptt);
+    int64_t call_start_us = esp_timer_get_time();
+    SCDIAG("call_start", "ptt=%d asked_age_ms=%lld input_msgs=%u", (int)ptt,
+           (long long)(asked_us ? (call_start_us - asked_us) / 1000 : -1),
+           (unsigned)(s_queue ? uxQueueMessagesWaiting(s_queue) : 0));
     call_view(MUSE_VOICE_VIEW_CONNECTING, "call starting");
     muse_input_clear_call_pending(s_press_mark);
     if (atomic_load(&s_shutdown) || c.input_epoch != muse_input_call_epoch()) {
@@ -2816,10 +2841,15 @@ static void run_call(bool ptt, size_t waking_chunks)
             switch (ev) {
             case MUSE_VOICE_CALL_EV_READY:
                 c.live = true;
+                SCDIAG("call_ready", "ptt=%d connect_ms=%lld", (int)ptt,
+                       (long long)((now - call_start_us) / 1000));
                 muse_state_set_caption(ptt ? "Hold yellow to talk" : "In a call, press to hang up");
                 break;
             case MUSE_VOICE_CALL_EV_HEARD:
-                ESP_LOGI(TAG, "desync t=%lld heard-final caption bytes=%u", (long long)(now/1000), (unsigned)strlen(text));
+                SCDIAG("caption", "kind=heard_final bytes=%u awaiting=%d working=%d view=%s",
+                       (unsigned)strlen(text), (int)muse_voice_call_awaiting_reply(),
+                       (int)muse_voice_call_working(),
+                       call_view_name(muse_voice_call_view()));
                 caption_until = 0;
                 say_again_until = 0;   /* its caption replaces the hint */
                 muse_state_set_caption("\"%s\"", text);
@@ -2827,7 +2857,11 @@ static void run_call(bool ptt, size_t waking_chunks)
             case MUSE_VOICE_CALL_EV_REPLY_START:
             case MUSE_VOICE_CALL_EV_REPLY:
                 assistant_busy_until = now + 1500000;
-                ESP_LOGI(TAG, "desync t=%lld %s caption bytes=%u awaiting=%d working=%d", (long long)(now/1000), ev==MUSE_VOICE_CALL_EV_REPLY_START?"reply-start":"caption", (unsigned)strlen(text), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working());
+                SCDIAG("caption", "kind=%s bytes=%u awaiting=%d working=%d view=%s mic_ring=%d",
+                       ev == MUSE_VOICE_CALL_EV_REPLY_START ? "reply_start" : "reply_page",
+                       (unsigned)strlen(text), (int)muse_voice_call_awaiting_reply(),
+                       (int)muse_voice_call_working(),
+                       call_view_name(muse_voice_call_view()), (int)muse_mic_ring_on());
                 if (!ptt && c.live && !c.hung_up && !c.server_hold) {
                     /* Text can lead the first audible chunk. Give even a
                      * text-only phrase time to appear, independently of AEC. */
@@ -2861,6 +2895,10 @@ static void run_call(bool ptt, size_t waking_chunks)
                 break;
             case MUSE_VOICE_CALL_EV_ENDED:
                 ended = true;
+                SCDIAG_CRIT("call_ended_event", "local_hangup=%d hung_up=%d live=%d duration_ms=%lld caption_bytes=%u",
+                            (int)local_hangup, (int)c.hung_up, (int)c.live,
+                            (long long)((now - call_start_us) / 1000),
+                            (unsigned)strlen(text));
                 break;
             default:
                 break;
@@ -2932,7 +2970,21 @@ static void run_call(bool ptt, size_t waking_chunks)
                     (!ptt && c.live && !c.hung_up && !c.server_hold &&
                      now < ring_hold_until &&
                      !muse_vc_gate_audible(&c.gate, now));
-        if (ring != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", ring?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
+        if (ring != prev_mic_ring) {
+            /* bridge=1: the ring is held over a capture gap, not by
+             * capture itself; audible=1 with on=1 is the ring showing
+             * while Muse speaks. */
+            SCDIAG("mic_ring", "on=%d view=%s audible=%d capture=%d bridge=%d reason=call_capture eligible=%d accepted=%d user=%d awaiting=%d working=%d hung_up=%d hold=%d live=%d ring_hold_for_ms=%lld",
+                   (int)ring, call_view_name(muse_voice_call_view()),
+                   (int)muse_vc_gate_audible(&c.gate, now), (int)capture_now,
+                   (int)(ring && !capture_now),
+                   (int)mic_eligible, (int)mic,
+                   (int)muse_voice_call_user_speaking(),
+                   (int)muse_voice_call_awaiting_reply(),
+                   (int)muse_voice_call_working(), (int)c.hung_up,
+                   (int)c.server_hold, (int)c.live,
+                   (long long)(ring_hold_until > now ? (ring_hold_until - now) / 1000 : 0));
+        }
         prev_mic_ring = ring;
         muse_mic_ring_set(ring);
         if (ptt && mic) {
@@ -3029,15 +3081,29 @@ static void run_call(bool ptt, size_t waking_chunks)
              * hold if no turn ever comes (suppressed input, say);
              * new user speech above cancels it at once. */
             reply_wait_until = now + 6000000;
-            ESP_LOGI(TAG, "desync t=%lld user speech ended, holding working for reply turn", (long long)(now/1000));
+            SCDIAG("user_speech_end", "hold_ms=6000 awaiting=%d working=%d view=%s mic_ring=%d",
+                   (int)muse_voice_call_awaiting_reply(),
+                   (int)muse_voice_call_working(),
+                   call_view_name(muse_voice_call_view()), (int)muse_mic_ring_on());
         }
         prev_user_speaking = user_speaking;
         bool working_now = muse_voice_call_working();
         bool awaiting_now = muse_voice_call_awaiting_reply();
         if (speaking || audible_tail || now < caption_until || working_now || awaiting_now) assistant_busy_until = now + 1500000;
-        if (speaking != prev_speaking || working_now != prev_working || awaiting_now != prev_awaiting) {
-            ESP_LOGI(TAG, "desync t=%lld state speaking=%d audible_tail=%d caption_hold=%d working=%d awaiting=%d user=%d mic=%d busy_until=%lld queue_frames=%u", (long long)(now/1000), (int)speaking,(int)audible_tail,(int)(now<caption_until),(int)working_now,(int)awaiting_now,(int)user_speaking,(int)mic,(long long)(assistant_busy_until/1000),(unsigned)n);
-            prev_speaking=speaking; prev_working=working_now; prev_awaiting=awaiting_now;
+        if (speaking != prev_speaking || working_now != prev_working || awaiting_now != prev_awaiting ||
+            audible_tail != prev_audible_tail || (now < caption_until) != prev_caption_hold ||
+            user_speaking != prev_flags_user) {
+            SCDIAG("call_flags", "view=%s speaking=%d working=%d awaiting=%d audible_tail=%d caption_hold=%d user=%d mic=%d mic_ring=%d busy_for_ms=%lld reply_wait_for_ms=%lld played_frames=%u input_msgs=%u",
+                   call_view_name(muse_voice_call_view()),
+                   (int)speaking, (int)working_now, (int)awaiting_now,
+                   (int)audible_tail, (int)(now < caption_until),
+                   (int)user_speaking, (int)mic, (int)muse_mic_ring_on(),
+                   (long long)(assistant_busy_until > now ? (assistant_busy_until - now) / 1000 : 0),
+                   (long long)(reply_wait_until > now ? (reply_wait_until - now) / 1000 : 0),
+                   (unsigned)n, (unsigned)(s_queue ? uxQueueMessagesWaiting(s_queue) : 0));
+            prev_speaking = speaking; prev_working = working_now; prev_awaiting = awaiting_now;
+            prev_audible_tail = audible_tail; prev_caption_hold = now < caption_until;
+            prev_flags_user = user_speaking;
         }
         /* The reply has been seen: the gap hold has done its work.
          * Clear it, or a short reply leaves Working showing for the
@@ -3140,8 +3206,14 @@ static void run_call(bool ptt, size_t waking_chunks)
         bool transient = c.muted_reason || (ended ? local_hangup : c.hung_up);
         go_idle_for(caption, transient ? CALL_ENDED_HINT_MS : 0);
     }
+    SCDIAG_CRIT("call_close", "ended=%d local_hangup=%d hung_up=%d muted=%d ptt=%d live=%d press=%u duration_ms=%lld text_bytes=%u",
+                (int)ended, (int)local_hangup, (int)c.hung_up,
+                (int)(c.muted_reason != NULL), (int)ptt, (int)c.live, c.press,
+                (long long)((esp_timer_get_time() - call_start_us) / 1000),
+                (unsigned)strlen(text));
     call_view(MUSE_VOICE_VIEW_NONE, "call ended");
     atomic_store(&s_ptt_call, false);
+    SCDIAG_DUMP("call_close");
 }
 #endif
 
@@ -3822,8 +3894,18 @@ static void play_clip(void)
         if (!pcm) {
             return;
         }
-        ESP_LOGI(TAG, "desync t=%lld sound.play: segment %u started (%u to %u frames)", (long long)(esp_timer_get_time()/1000), (unsigned)seq,
-                 (unsigned)from, (unsigned)n);
+        {
+            int64_t start_us = esp_timer_get_time();
+            s_clip_start_us = start_us;
+            taskENTER_CRITICAL(&s_clip_mux);
+            int clip_q = (s_clip_next.pcm ? 1 : 0) + (s_clip_resume.pcm ? 1 : 0);
+            taskEXIT_CRITICAL(&s_clip_mux);
+            SCDIAG("clip_start", "seq=%u from=%u frames=%u voice_reply=%d queued_wait_ms=%lld boundary_gap_ms=%lld clips_held=%d stream_progress_permille=%d",
+                   (unsigned)seq, (unsigned)from, (unsigned)n, (int)voice_reply,
+                   (long long)(slot.queued_us ? (start_us - slot.queued_us) / 1000 : -1),
+                   (long long)(s_clip_end_us ? (start_us - s_clip_end_us) / 1000 : -1),
+                   clip_q, (int)(s_stream_progress * 1000.0f));
+        }
         bool woke = false;
         const char *stop = NULL;
         size_t played = from;
@@ -3881,13 +3963,14 @@ static void play_clip(void)
                      !muse_chat_reply_waiting() && !clip_call_waits();
         taskEXIT_CRITICAL(&s_clip_mux);
         if (resume_held_seq) {
-            ESP_LOGW(TAG, "sound.play: segment %u tail skipped, resume slot holds segment %u",
-                     (unsigned)seq, (unsigned)resume_held_seq);
+            SCDIAG("clip_tail_skipped", "seq=%u resume_held_seq=%u",
+                   (unsigned)seq, (unsigned)resume_held_seq);
         }
-        ESP_LOGI(TAG, "desync t=%lld sound.play: segment %u played %.2f to %.2f of %.2f s%s%s%s", (long long)(esp_timer_get_time()/1000), (unsigned)seq,
-                 from / (double)MUSE_AUDIO_RATE,
-                 played / (double)MUSE_AUDIO_RATE, n / (double)MUSE_AUDIO_RATE, stop ? ", stopped: " : "",
-                 stop ? stop : "", pcm ? "" : " (goes on after it)");
+        s_clip_end_us = esp_timer_get_time();
+        SCDIAG("clip_end", "seq=%u from=%u played=%u frames=%u voice_reply=%d stop=\"%s\" resume=%d play_ms=%lld",
+               (unsigned)seq, (unsigned)from, (unsigned)played, (unsigned)n,
+               (int)voice_reply, stop ? stop : "-", (int)(pcm == NULL),
+               (long long)((s_clip_end_us - s_clip_start_us) / 1000));
         free(pcm);
         if (!again) return;
     }
@@ -4608,8 +4691,9 @@ bool muse_voice_clip_pending(void)
         }
         taskEXIT_CRITICAL(&s_clip_mux);
         if (stale) {
-            ESP_LOGW(TAG, "sound.play: segment %u skipped, its session ended while queued",
-                     (unsigned)slot.seq);
+            SCDIAG("clip_skipped", "seq=%u reason=session_ended queued_wait_ms=%lld",
+                   (unsigned)slot.seq,
+                   (long long)(slot.queued_us ? (esp_timer_get_time() - slot.queued_us) / 1000 : -1));
         }
         free(stale);
     }
@@ -4659,15 +4743,22 @@ static muse_voice_clip_t request_clip(int16_t *pcm, size_t frames, unsigned owne
          * boundary has no silence; a regular sound still needs an idle speaker. */
         s_clip_next = (clip_slot_t){ .pcm = pcm, .n = frames, .at = 0, .owner = owner,
                                      .fence = fence, .token = token, .seq = ++s_clip_seq,
+                                     .queued_us = esp_timer_get_time(),
                                      .voice_reply = allow_next };
         r = MUSE_VOICE_CLIP_QUEUED;
     }
     uint32_t queued_seq = r == MUSE_VOICE_CLIP_QUEUED ? s_clip_next.seq : 0;
+    int clip_q = (s_clip_next.pcm ? 1 : 0) + (s_clip_resume.pcm ? 1 : 0) +
+                 (s_clip_playing ? 1 : 0);
     taskEXIT_CRITICAL(&s_clip_mux);
     if (r == MUSE_VOICE_CLIP_QUEUED) {
-        ESP_LOGI(TAG, "desync t=%lld sound.play: segment %u queued (%u frames%s)", (long long)(esp_timer_get_time()/1000), (unsigned)queued_seq,
-                 (unsigned)frames, allow_next ? ", next slot" : "");
+        SCDIAG("clip_queued", "seq=%u frames=%u voice_reply=%d allow_next=%d clips_held=%d",
+               (unsigned)queued_seq, (unsigned)frames, (int)allow_next,
+               (int)allow_next, clip_q);
         muse_state_nudge();
+    } else {
+        SCDIAG("clip_refused", "result=%d frames=%u voice_reply=%d clips_held=%d",
+               (int)r, (unsigned)frames, (int)allow_next, clip_q);
     }
     return r;
 }
@@ -4710,8 +4801,8 @@ void muse_voice_notes_forget(void)
     s_clip_next.pcm = s_clip_resume.pcm = NULL;
     taskEXIT_CRITICAL(&s_clip_mux);
     if (next || resume) {
-        ESP_LOGW(TAG, "sound.play: dropped for owner change (next seq %u, resume seq %u)",
-                 (unsigned)next_seq, (unsigned)resume_seq);
+        SCDIAG("clip_drop", "why=\"owner change\" next_seq=%u resume_seq=%u",
+               (unsigned)next_seq, (unsigned)resume_seq);
     }
     free(next);
     free(resume);

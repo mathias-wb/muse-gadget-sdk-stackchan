@@ -45,6 +45,7 @@
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
 #include "muse_avatar_motion.h"
 #endif
+#include "muse_scdiag.h"   /* SCDIAG diagnostic lines (logging only) */
 #include "muse_settings.h"
 #include "muse_voice.h"
 #if CONFIG_MUSE_MEDIA_STREAM_FILE
@@ -73,6 +74,8 @@ typedef struct job {
     unsigned owner;     /* muse_voice_owner() then */
     uint32_t drops;     /* muse_voice_clip_drops() then */
     int64_t asked_us;
+    int64_t queued_us;  /* when it joined the job queue (SCDIAG wait) */
+    uint32_t diag_id;   /* SCDIAG job sequence, lengths/timing only */
     bool stream;        /* media.stream_file, not sound.play */
     bool append;        /* stream only: append text to previous segment's reply */
     uint32_t turn;      /* stream only: Latest Reply turn shared by append segments */
@@ -124,6 +127,10 @@ static void worker_finishing(void) {
     queue_lock();
     if (!s_queue_count && !s_reserved) { s_worker_active = false; atomic_store(&s_busy, false); }
     queue_unlock();
+}
+static uint32_t s_diag_job_seq;   /* under s_queue_lock */
+static int queue_waiting(void) {
+    queue_lock(); int n = s_queue_count; queue_unlock(); return n;
 }
 static bool queue_has_stream(void) {
     queue_lock(); bool has = false;
@@ -526,11 +533,18 @@ static void run(job_t *job)
     free(pcm);
     cJSON *result;
     if (ok) {
-        ESP_LOGI(TAG, "queued: %u bytes of MP3 -> %d ms of sound%s (download %d ms)", (unsigned)len,
-                 duration_ms, truncated ? ", cut short (30 s, or the rest unreadable)" : "", download_ms);
+        SCDIAG("sound_queued", "id=%u bytes=%u duration_ms=%d truncated=%d download_ms=%d ask_age_ms=%lld waiting=%d",
+               (unsigned)job->diag_id, (unsigned)len, duration_ms,
+               (int)truncated, download_ms,
+               (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+               queue_waiting());
         result = answer;
     } else {
-        ESP_LOGW(TAG, "not played: %s (%u bytes, download %d ms)", o.code, (unsigned)len, download_ms);
+        SCDIAG("sound_not_played", "id=%u code=%s bytes=%u download_ms=%d ask_age_ms=%lld waiting=%d",
+               (unsigned)job->diag_id, o.code ? o.code : "?", (unsigned)len,
+               download_ms,
+               (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+               queue_waiting());
         cJSON_Delete(answer);
         result = failure_json(&o);
     }
@@ -611,6 +625,7 @@ typedef struct {
     int partial_flushes;
     int kbps;
     bool truncated;
+    muse_scdiag_agg_t chunk_agg;   /* fetched chunks, 1 summary line/s */
 } stream_t;
 
 static size_t stream_segment_target(stream_t *st)
@@ -626,8 +641,10 @@ static void stream_sync_segments(stream_t *st)
     while (segment > st->segment_seen) {
         st->segment_seen++;
         if (st->current_frames) {
-            ESP_LOGI(TAG, "media.stream_file segment %u finished (%u frames)",
-                     (unsigned)st->current_seq, (unsigned)st->current_frames);
+            SCDIAG("stream_seg_end", "id=%u seq=%u frames=%u base_frames=%u queued_segs=%d waiting_jobs=%d",
+                   (unsigned)st->job->diag_id, (unsigned)st->current_seq,
+                   (unsigned)st->current_frames, (unsigned)st->base_frames,
+                   st->queued_count, queue_waiting());
             st->base_frames += st->current_frames;
         }
         st->current_frames = 0;
@@ -639,16 +656,21 @@ static void stream_sync_segments(stream_t *st)
             st->queued_count--;
             if (!st->audible_us) {
                 st->audible_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "media.stream_file audible +%d ms after command, +%d ms after first byte",
-                         (int)((st->audible_us - st->job->asked_us) / 1000),
-                         st->first_byte_us ? (int)((st->audible_us - st->first_byte_us) / 1000) : -1);
+                SCDIAG("stream_audible_poll", "id=%u after_ask_ms=%lld after_first_byte_ms=%lld text_bytes=%u waiting_jobs=%d",
+                       (unsigned)st->job->diag_id,
+                       (long long)((st->audible_us - st->job->asked_us) / 1000),
+                       (long long)(st->first_byte_us ? (st->audible_us - st->first_byte_us) / 1000 : -1),
+                       (unsigned)(st->job->text ? strlen(st->job->text) : 0),
+                       queue_waiting());
             }
-            ESP_LOGI(TAG, "media.stream_file segment %u started (%u frames)",
-                     (unsigned)st->current_seq, (unsigned)st->current_frames);
+            SCDIAG("stream_seg_start", "id=%u seq=%u frames=%u queued_segs=%d waiting_jobs=%d",
+                   (unsigned)st->job->diag_id, (unsigned)st->current_seq,
+                   (unsigned)st->current_frames, st->queued_count,
+                   queue_waiting());
         } else {
             st->skipped++;
-            ESP_LOGW(TAG, "media.stream_file segment started with no queue record (skipped %d)",
-                     st->skipped);
+            SCDIAG("stream_seg_no_record", "id=%u skipped=%d queued_segs=%d",
+                   (unsigned)st->job->diag_id, st->skipped, st->queued_count);
         }
     }
 }
@@ -676,19 +698,21 @@ static void stream_check_underrun(stream_t *st)
         if (!st->underrun_since) {
             st->underrun_since = esp_timer_get_time();
             st->underruns++;
-            ESP_LOGW(TAG, "media.stream_file underrun %d: speaker idle at %u frames decoded "
-                          "(offset %u bytes, pending %u frames, queued %d, current %u, ahead %u ms, "
-                          "last fetch %d ms max %d, last sidecar %d ms max %d, partial flushes %d)",
-                     st->underruns, (unsigned)st->decoded_frames, (unsigned)st->offset,
-                     (unsigned)st->pending_frames, st->queued_count,
-                     (unsigned)st->current_frames,
-                     (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
-                     st->last_fetch_ms, st->max_fetch_ms,
-                     st->last_sidecar_ms, st->max_sidecar_ms, st->partial_flushes);
+            SCDIAG("stream_underrun_start", "id=%u n=%d ahead_ms=%u pending_frames=%u queued_segs=%d decoded_frames=%u offset=%u current_frames=%u last_fetch_ms=%d max_fetch_ms=%d last_sidecar_ms=%d max_sidecar_ms=%d partial_flushes=%d waiting_jobs=%d",
+                   (unsigned)st->job->diag_id, st->underruns,
+                   (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
+                   (unsigned)st->pending_frames, st->queued_count,
+                   (unsigned)st->decoded_frames, (unsigned)st->offset,
+                   (unsigned)st->current_frames,
+                   st->last_fetch_ms, st->max_fetch_ms,
+                   st->last_sidecar_ms, st->max_sidecar_ms, st->partial_flushes,
+                   queue_waiting());
         }
     } else if (st->underrun_since) {
-        ESP_LOGW(TAG, "media.stream_file underrun ended after %d ms",
-                 (int)((esp_timer_get_time() - st->underrun_since) / 1000));
+        SCDIAG("stream_underrun_end", "id=%u gap_ms=%lld decoded_frames=%u queued_segs=%d waiting_jobs=%d",
+               (unsigned)st->job->diag_id,
+               (long long)((esp_timer_get_time() - st->underrun_since) / 1000),
+               (unsigned)st->decoded_frames, st->queued_count, queue_waiting());
         st->underrun_since = 0;
     }
 }
@@ -732,8 +756,15 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
 {
     job_t *job = st->job;
     uint32_t seq = ++st->next_seq;
+    int64_t wait_since_us = 0;
+    /* Busy retries run every 10 ms. Coalesce their log line: the
+     * first at once, then at most one a second, with the retry
+     * count and the busy span so far. */
+    unsigned busy_retries = 0;
+    int64_t busy_since_us = 0, busy_logged_us = 0;
     for (;;) {
         while (muse_voice_clip_queued()) {
+            if (!wait_since_us) wait_since_us = esp_timer_get_time();
             stream_progress(st, false);
             stream_check_underrun(st);
             if (!session_current(job)) {
@@ -750,15 +781,35 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
             }
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        if (wait_since_us) {
+            SCDIAG("stream_seg_wait", "id=%u seq=%u wait_ms=%lld frames=%u waiting_jobs=%d",
+                   (unsigned)job->diag_id, (unsigned)seq,
+                   (long long)((esp_timer_get_time() - wait_since_us) / 1000),
+                   (unsigned)frames, queue_waiting());
+            wait_since_us = 0;
+        }
         if (queue_clip_by(job, &pcm, frames, st->o, false, true)) break;
         if (!pcm || !st->o->code || strcmp(st->o->code, "busy")) {
             free(pcm);
-            ESP_LOGW(TAG, "media.stream_file segment %u not queued: %s", (unsigned)seq,
-                     st->o->code ? st->o->code : "?");
+            SCDIAG("stream_seg_not_queued", "id=%u seq=%u code=%s frames=%u waiting_jobs=%d",
+                   (unsigned)job->diag_id, (unsigned)seq,
+                   st->o->code ? st->o->code : "?", (unsigned)frames,
+                   queue_waiting());
             return false;
         }
         st->o->code = NULL;   /* busy: the segment is still ours, wait and retry */
-        ESP_LOGW(TAG, "media.stream_file segment %u busy, retrying (backpressure)", (unsigned)seq);
+        {
+            int64_t busy_now_us = esp_timer_get_time();
+            if (!busy_since_us) busy_since_us = busy_now_us;
+            busy_retries++;
+            if (!busy_logged_us || busy_now_us - busy_logged_us >= 1000000) {
+                busy_logged_us = busy_now_us;
+                SCDIAG("stream_seg_busy", "id=%u seq=%u retries=%u busy_ms=%lld frames=%u waiting_jobs=%d",
+                       (unsigned)job->diag_id, (unsigned)seq, busy_retries,
+                       (long long)((busy_now_us - busy_since_us) / 1000),
+                       (unsigned)frames, queue_waiting());
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (st->queued_count < STREAM_QUEUED_MAX) {
@@ -768,17 +819,24 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
         st->queued_count++;
     } else {
         st->skipped++;
-        ESP_LOGW(TAG, "media.stream_file segment %u queued with no progress record (skipped %d)",
-                 (unsigned)seq, st->skipped);
+        SCDIAG("stream_seg_no_record", "id=%u seq=%u skipped=%d queued_segs=%d",
+               (unsigned)job->diag_id, (unsigned)seq, st->skipped,
+               st->queued_count);
     }
-    ESP_LOGI(TAG, "media.stream_file segment %u queued (%u frames, %d waiting, ahead %u ms, pending %u frames)",
-             (unsigned)seq, (unsigned)frames, st->queued_count,
-             (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
-             (unsigned)st->pending_frames);
+    SCDIAG("stream_seg_queued", "id=%u seq=%u frames=%u queued_segs=%d ahead_ms=%u pending_frames=%u decoded_frames=%u ask_age_ms=%lld waiting_jobs=%d",
+           (unsigned)job->diag_id, (unsigned)seq, (unsigned)frames,
+           st->queued_count,
+           (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
+           (unsigned)st->pending_frames, (unsigned)st->decoded_frames,
+           (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+           queue_waiting());
     if (!st->started) {
         st->first_queued_us = esp_timer_get_time();
-        ESP_LOGI(TAG, "media.stream_file first segment queued +%d ms after command (%u frames)",
-                 (int)((st->first_queued_us - job->asked_us) / 1000), (unsigned)frames);
+        SCDIAG("stream_first_queued", "id=%u after_ask_ms=%lld frames=%u text_bytes=%u waiting_jobs=%d",
+               (unsigned)job->diag_id,
+               (long long)((st->first_queued_us - job->asked_us) / 1000),
+               (unsigned)frames,
+               (unsigned)(job->text ? strlen(job->text) : 0), queue_waiting());
     }
     if (!st->started && job->append && job->text && !st->text_stored) {
         /* Append only once this sentence is queued behind the previous one:
@@ -786,6 +844,11 @@ static bool stream_queue_segment(stream_t *st, int16_t *pcm, size_t frames)
          * text it is not speaking yet. Same turn appends in muse_review. */
         muse_review_store(job->turn, job->text);
         st->text_stored = true;
+        SCDIAG("stream_text_stored", "id=%u phase=first_segment append=1 turn=%u text_bytes=%u ask_age_ms=%lld waiting_jobs=%d",
+               (unsigned)job->diag_id, (unsigned)job->turn,
+               (unsigned)strlen(job->text),
+               (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+               queue_waiting());
     }
     st->started = true;
     stream_progress(st, false);   /* 0 until audible: no auto-nav yet */
@@ -808,9 +871,10 @@ static bool stream_flush_pending(stream_t *st, bool final)
             return true;
         }
         st->partial_flushes++;
-        ESP_LOGI(TAG, "media.stream_file partial segment flush (%u frames, ahead %u ms)",
-                 (unsigned)st->pending_frames,
-                 (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE));
+        SCDIAG("stream_partial_flush", "id=%u pending_frames=%u ahead_ms=%u queued_segs=%d waiting_jobs=%d",
+               (unsigned)st->job->diag_id, (unsigned)st->pending_frames,
+               (unsigned)(stream_buffered_ahead_frames(st) * 1000 / SOUND_RATE),
+               st->queued_count, queue_waiting());
     }
     /* Queue exactly one segment; decoder overshoot past it is the next
      * segment's start, carried over, never dropped and never played from
@@ -911,10 +975,19 @@ static void run_stream(job_t *job)
         if (!job->append) {
             muse_review_store(job->turn, job->text);
             st.text_stored = true;
+            SCDIAG("stream_text_stored", "id=%u phase=start append=0 turn=%u text_bytes=%u ask_age_ms=%lld waiting_jobs=%d",
+                   (unsigned)job->diag_id, (unsigned)job->turn,
+                   (unsigned)strlen(job->text),
+                   (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+                   queue_waiting());
         }
     }
-    ESP_LOGI(TAG, "media.stream_file command received +%d ms after ask (append=%d)",
-             (int)((esp_timer_get_time() - job->asked_us) / 1000), job->append);
+    SCDIAG("stream_start", "id=%u append=%d turn=%u text_bytes=%u kind=%s ask_age_ms=%lld queue_wait_ms=%lld waiting_jobs=%d",
+           (unsigned)job->diag_id, (int)job->append, (unsigned)job->turn,
+           (unsigned)(job->text ? strlen(job->text) : 0), job->kind,
+           (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+           (long long)(job->queued_us ? (esp_timer_get_time() - job->queued_us) / 1000 : -1),
+           queue_waiting());
     /* No progress/session yet: text is stored blank under Latest Reply's
      * audio grace, and auto-nav waits for audible playback, not this command
      * landing or the 2 s prebuffer filling. */
@@ -959,10 +1032,10 @@ static void run_stream(job_t *job)
             st.last_sidecar_ms = (int)((esp_timer_get_time() - side_since_us) / 1000);
             if (st.last_sidecar_ms > st.max_sidecar_ms) st.max_sidecar_ms = st.last_sidecar_ms;
             if (st.last_sidecar_ms > 250) {
-                ESP_LOGW(TAG, "media.stream_file slow sidecar poll %d ms (ahead %u ms, pending %u frames)",
-                         st.last_sidecar_ms,
-                         (unsigned)(stream_buffered_ahead_frames(&st) * 1000 / SOUND_RATE),
-                         (unsigned)st.pending_frames);
+                SCDIAG("stream_slow_sidecar", "id=%u sidecar_ms=%d ahead_ms=%u pending_frames=%u waiting_jobs=%d",
+                       (unsigned)job->diag_id, st.last_sidecar_ms,
+                       (unsigned)(stream_buffered_ahead_frames(&st) * 1000 / SOUND_RATE),
+                       (unsigned)st.pending_frames, queue_waiting());
             }
             if (side < 0 && !side_error) {
                 /* Synthesis failed part-way (voice service overloaded is
@@ -987,10 +1060,10 @@ static void run_stream(job_t *job)
         st.last_fetch_ms = (int)((esp_timer_get_time() - fetch_since_us) / 1000);
         if (st.last_fetch_ms > st.max_fetch_ms) st.max_fetch_ms = st.last_fetch_ms;
         if (st.started && st.last_fetch_ms > 250) {
-            ESP_LOGW(TAG, "media.stream_file slow fetch %d ms at offset %u (ahead %u ms, pending %u frames)",
-                     st.last_fetch_ms, (unsigned)st.offset,
-                     (unsigned)(stream_buffered_ahead_frames(&st) * 1000 / SOUND_RATE),
-                     (unsigned)st.pending_frames);
+            SCDIAG("stream_slow_fetch", "id=%u fetch_ms=%d offset=%u ahead_ms=%u pending_frames=%u waiting_jobs=%d",
+                   (unsigned)job->diag_id, st.last_fetch_ms, (unsigned)st.offset,
+                   (unsigned)(stream_buffered_ahead_frames(&st) * 1000 / SOUND_RATE),
+                   (unsigned)st.pending_frames, queue_waiting());
         }
         if (!session_current(job)) { ok = fail(&o, "session_changed", MSG_STALE); break; }
         if (r.timed_out || r.not_sent) {
@@ -1024,16 +1097,34 @@ static void run_stream(job_t *job)
         }
         if (!st.first_byte_us) {
             st.first_byte_us = esp_timer_get_time();
-            ESP_LOGI(TAG, "media.stream_file first byte +%d ms after command",
-                     (int)((st.first_byte_us - job->asked_us) / 1000));
+            SCDIAG("stream_first_byte", "id=%u after_ask_ms=%lld bytes=%u text_bytes=%u waiting_jobs=%d",
+                   (unsigned)job->diag_id,
+                   (long long)((st.first_byte_us - job->asked_us) / 1000),
+                   (unsigned)r.len,
+                   (unsigned)(job->text ? strlen(job->text) : 0),
+                   queue_waiting());
         }
+        /* queue unit here: waiting jobs, sampled, not per chunk. */
+        int64_t chunk_now_ms = esp_timer_get_time() / 1000;
+        muse_scdiag_agg_add(&st.chunk_agg, "stream_chunk_agg",
+                            chunk_now_ms, (uint32_t)r.len, 0,
+                            muse_scdiag_agg_wants_qdepth(&st.chunk_agg, chunk_now_ms)
+                                ? queue_waiting() : -1);
         st.offset += r.len;
         last_growth = esp_timer_get_time();
         if (st.kbps > 0 && final_size) {
             size_t by_bytes = (size_t)((uint64_t)final_size * 8 * SOUND_RATE / ((uint64_t)st.kbps * 1000));
             if (by_bytes > st.estimate_frames) st.estimate_frames = by_bytes;
         }
-        ok = stream_feed(&st, dec, chunk, r.len, false);
+        {
+            size_t decoded_before = st.decoded_frames;
+            ok = stream_feed(&st, dec, chunk, r.len, false);
+            muse_scdiag_agg_frames(&st.chunk_agg, "stream_chunk_agg",
+                                   chunk_now_ms,
+                                   (uint32_t)(st.decoded_frames - decoded_before),
+                                   muse_scdiag_agg_wants_qdepth(&st.chunk_agg, chunk_now_ms)
+                                       ? queue_waiting() : -1);
+        }
         if (ok && st.kbps > 0 && final_size) {
             size_t by_bytes = (size_t)((uint64_t)final_size * 8 * SOUND_RATE / ((uint64_t)st.kbps * 1000));
             if (by_bytes > st.estimate_frames) st.estimate_frames = by_bytes;
@@ -1068,15 +1159,28 @@ static void run_stream(job_t *job)
         stream_progress(&st, !side_error);
         vTaskDelay(pdMS_TO_TICKS(300));   /* Latest Reply completes its reveal */
     }
+    muse_scdiag_agg_flush(&st.chunk_agg, "stream_chunk_agg", "stream_end");
     if (ok) {
-        ESP_LOGI(TAG, "media.stream_file: %u bytes -> %u frames (%s), %u segments, %d underrun%s, %d skipped, "
-                      "%d partial flushes, max fetch %d ms, max sidecar %d ms%s",
-                 (unsigned)st.offset, (unsigned)st.decoded_frames, job->kind,
-                 (unsigned)st.next_seq, st.underruns, st.underruns == 1 ? "" : "s", st.skipped,
-                 st.partial_flushes, st.max_fetch_ms, st.max_sidecar_ms,
-                 st.truncated ? ", truncated" : "");
+        SCDIAG("stream_end", "id=%u kind=%s truncated=%d underruns=%d bytes=%u frames=%u segments=%u skipped=%d partial_flushes=%d max_fetch_ms=%d max_sidecar_ms=%d text_bytes=%u waiting_jobs=%d",
+               (unsigned)job->diag_id, job->kind, (int)st.truncated,
+               st.underruns, (unsigned)st.offset,
+               (unsigned)st.decoded_frames, (unsigned)st.next_seq,
+               st.skipped, st.partial_flushes, st.max_fetch_ms,
+               st.max_sidecar_ms,
+               (unsigned)(job->text ? strlen(job->text) : 0), queue_waiting());
+        SCDIAG("stream_timing", "id=%u total_ms=%lld first_byte_ms=%lld first_queued_ms=%lld audible_ms=%lld",
+               (unsigned)job->diag_id,
+               (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+               (long long)(st.first_byte_us ? (st.first_byte_us - job->asked_us) / 1000 : -1),
+               (long long)(st.first_queued_us ? (st.first_queued_us - job->asked_us) / 1000 : -1),
+               (long long)(st.audible_us ? (st.audible_us - job->asked_us) / 1000 : -1));
     } else {
-        ESP_LOGW(TAG, "media.stream_file not played: %s (%u bytes)", o.code ? o.code : "?", (unsigned)st.offset);
+        SCDIAG("stream_not_played", "id=%u code=%s bytes=%u frames=%u total_ms=%lld first_byte_ms=%lld waiting_jobs=%d",
+               (unsigned)job->diag_id, o.code ? o.code : "?",
+               (unsigned)st.offset, (unsigned)st.decoded_frames,
+               (long long)((esp_timer_get_time() - job->asked_us) / 1000),
+               (long long)(st.first_byte_us ? (st.first_byte_us - job->asked_us) / 1000 : -1),
+               queue_waiting());
     }
     if (!chained && !queue_has_stream()) muse_voice_set_stream_progress(-1.0f);
     free(st.pending);
@@ -1118,11 +1222,29 @@ static void worker(void *arg)
             }
             queue_unlock();
             if (!job) break;
+            {
+                uint32_t diag_id = job->diag_id;
+                bool diag_stream = job->stream;
+                int64_t diag_asked_us = job->asked_us;
+                int64_t diag_queued_us = job->queued_us;
+                int64_t diag_start_us = esp_timer_get_time();
+                SCDIAG("media_job_start", "id=%u stream=%d append=%d text_bytes=%u queue_wait_ms=%lld ask_age_ms=%lld waiting=%d",
+                       (unsigned)diag_id, (int)diag_stream, (int)job->append,
+                       (unsigned)(job->text ? strlen(job->text) : 0),
+                       (long long)(diag_queued_us ? (diag_start_us - diag_queued_us) / 1000 : -1),
+                       (long long)((diag_start_us - diag_asked_us) / 1000),
+                       queue_waiting());
 #if CONFIG_MUSE_MEDIA_STREAM_FILE
-            if (job->stream) run_stream(job);
-            else
+                if (job->stream) run_stream(job);
+                else
 #endif
-            run(job);
+                run(job);
+                SCDIAG("media_job_end", "id=%u stream=%d run_ms=%lld total_ms=%lld waiting=%d",
+                       (unsigned)diag_id, (int)diag_stream,
+                       (long long)((esp_timer_get_time() - diag_start_us) / 1000),
+                       (long long)((esp_timer_get_time() - diag_asked_us) / 1000),
+                       queue_waiting());
+            }
         }
     }
 }
@@ -1162,7 +1284,11 @@ static cJSON *start_command(cJSON *params, const char *request_id,
     bool active = s_worker_active || s_queue_count || s_reserved;
     bool full = s_queue_count + s_reserved >= STREAM_QUEUE_MAX + (s_worker_active ? 0 : 1);
     if ((!stream && active) || (stream && full)) {
+        int waiting = s_queue_count, reserved = s_reserved;
         queue_unlock();
+        SCDIAG("media_job_refused", "stream=%d reason=busy waiting=%d reserved=%d active=%d text_bytes=%u append=%d",
+               (int)stream, waiting, reserved, (int)active,
+               (unsigned)(text ? strlen(text) : 0), (int)append);
         return error_result("busy", stream ? "too many spoken segments are queued: try again in a moment"
                                            : "a sound is still downloading: try again in a moment");
     }
@@ -1223,14 +1349,25 @@ static cJSON *start_command(cJSON *params, const char *request_id,
     }
     queue_lock();
     s_reserved--;
+    job->diag_id = ++s_diag_job_seq;
+    job->queued_us = esp_timer_get_time();
     if (s_queue_tail) s_queue_tail->next = job; else s_queue_head = job;
     s_queue_tail = job;
     int waiting = ++s_queue_count;
+    int reserved = s_reserved;
+    bool worker_active = s_worker_active;
+    /* Capture before the notify: the worker may run and free the job
+     * before the log line below reads it. */
+    uint32_t diag_id = job->diag_id;
+    bool diag_append = job->append;
+    unsigned diag_turn = job->turn;
+    unsigned diag_text_bytes = (unsigned)(job->text ? strlen(job->text) : 0);
     queue_unlock();
     xTaskNotifyGive(s_worker);
-    ESP_LOGI(TAG, "%s queued: %u-character path, %d waiting, append=%d",
-             stream ? "media.stream_file" : "sound.play",
-             (unsigned)strlen(path), waiting, job->append);
+    SCDIAG("media_job_queued", "id=%u stream=%d waiting=%d reserved=%d worker_active=%d append=%d turn=%u text_bytes=%u path_bytes=%u",
+           (unsigned)diag_id, (int)stream, waiting, reserved,
+           (int)worker_active, (int)diag_append, diag_turn,
+           diag_text_bytes, (unsigned)strlen(path));
     return async;
 }
 

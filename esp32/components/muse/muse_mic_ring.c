@@ -15,6 +15,7 @@
  */
 
 #include "muse_mic_ring.h"
+#include "muse_scdiag.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -70,6 +71,10 @@ void muse_mic_ring_set(bool on)
     if (atomic_exchange(&s_ring_on, on) == on) {
         return;
     }
+    /* The actual ring transition, whoever asked: the call loop adds
+     * its own mic_ring line with the reason and call state. */
+    SCDIAG("mic_ring_set", "on=%d gen=%u", (int)on,
+           (unsigned)(atomic_load(&s_ring_gen) + 1));
     atomic_fetch_add(&s_ring_gen, 1);
     void (*fn)(bool) = s_ring_listener;
     if (fn) {

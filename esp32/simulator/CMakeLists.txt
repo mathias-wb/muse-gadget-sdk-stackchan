@@ -251,6 +251,7 @@ target_sources(muse_simulator PRIVATE
     "${MUSE_COMPONENT_DIR}/../muse_gadget_ble/haptics/mg_haptics.c"
     "${MUSE_COMPONENT_DIR}/../muse_gadget_ble/haptics/mg_haptic_test.c"
     "${MUSE_COMPONENT_DIR}/muse_mic_ring.c"
+    "${MUSE_COMPONENT_DIR}/muse_scdiag.c"
     "${MUSE_COMPONENT_DIR}/muse_turn_dot.c"
     "${MUSE_COMPONENT_DIR}/muse_home.c"
     "${MUSE_COMPONENT_DIR}/muse_status_conn.c"
