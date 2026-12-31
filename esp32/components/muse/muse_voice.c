@@ -2752,7 +2752,10 @@ static void run_call(bool ptt, size_t waking_chunks)
     bool ended = false, local_hangup = false;
     int64_t caption_until = 0;
     int64_t assistant_busy_until = 0;
+    int64_t reply_wait_until = 0;   /* user speech ended; its turn may not have arrived yet */
+    int64_t ring_hold_until = 0;    /* bridge short capture-eligibility gaps in a live call */
     bool prev_mic_ring = false, prev_speaking = false, prev_working = false, prev_awaiting = false;
+    bool prev_user_speaking = false;
     int64_t say_again_until = 0;   /* CAPTION_SAY_AGAIN shows (a hint) until then */
     unsigned say_again_press = 0;  /* the press it came in; a later one clears it */
 #if CONFIG_LV_USE_SNAPSHOT
@@ -2851,6 +2854,7 @@ static void run_call(bool ptt, size_t waking_chunks)
                  * goes back to READY and asks for it again, for a few seconds. */
                 ESP_LOGI(TAG, "call: Muse dropped the input, asking to say it again");
                 caption_until = 0;
+                reply_wait_until = 0;   /* nothing is coming: do not hold Working */
                 say_again_until = now + MUSE_HINT_MS * 1000LL;
                 say_again_press = c.press;   /* mid-hold, it shows for this hold too */
                 muse_state_set_hint(CAPTION_SAY_AGAIN);
@@ -2915,10 +2919,19 @@ static void run_call(bool ptt, size_t waking_chunks)
         /* Eligibility, not enqueue success: the ring flapped about
          * 315 ms on and 105 ms off when it followed accepted chunks,
          * because a saturated uplink backlog rejects chunks while the
-         * mic stays open. Any loss of eligibility (PTT release, gate
-         * closure, hold, hang-up, epoch or capture-window end) turns
-         * it off at once, so it never claims capture while paused. */
-        bool ring = capture_now;
+         * mic stays open. PTT release, hold, hang-up, epoch and
+         * capture-window end turn it off at once. The bridge below
+         * covers only short gaps in a live hands-free call. */
+        if (capture_now) ring_hold_until = now + 800000;
+        /* Between spoken messages a brief eligibility gap (a failed
+         * read, a short gate closure) dropped the ring even though
+         * the call was still in the caller's turn. Bridge gaps up to
+         * 800 ms, but never while Muse is audible, on a server hold,
+         * or after hang-up: those must read as capture paused. */
+        bool ring = capture_now ||
+                    (!ptt && c.live && !c.hung_up && !c.server_hold &&
+                     now < ring_hold_until &&
+                     !muse_vc_gate_audible(&c.gate, now));
         if (ring != prev_mic_ring) ESP_LOGI(TAG, "mic ring %s t=%lld reason=call-capture view=%s user=%d awaiting=%d working=%d hung_up=%d", ring?"on":"off", (long long)(now/1000), call_view_name(muse_voice_call_view()), (int)muse_voice_call_user_speaking(), (int)muse_voice_call_awaiting_reply(), (int)muse_voice_call_working(), (int)c.hung_up);
         prev_mic_ring = ring;
         muse_mic_ring_set(ring);
@@ -3006,6 +3019,19 @@ static void run_call(bool ptt, size_t waking_chunks)
             ((!status.heard && !status.reply_open) || (status.reply_done && !audible_tail))) c.awaiting = false;
         if (ptt && (status.heard || status.reply_open) && !status.reply_done) c.awaiting = true;
         bool user_speaking = !ptt && muse_voice_call_user_speaking();
+        if (user_speaking) {
+            reply_wait_until = 0;
+        } else if (prev_user_speaking && c.live && !c.hung_up && !c.server_hold) {
+            /* Speech stopped, but the turn that makes awaiting/working
+             * true can arrive seconds later, after the app already
+             * shows the reply. Without this hold the view fell back
+             * to blue Listening in that gap. Six seconds bounds the
+             * hold if no turn ever comes (suppressed input, say);
+             * new user speech above cancels it at once. */
+            reply_wait_until = now + 6000000;
+            ESP_LOGI(TAG, "desync t=%lld user speech ended, holding working for reply turn", (long long)(now/1000));
+        }
+        prev_user_speaking = user_speaking;
         bool working_now = muse_voice_call_working();
         bool awaiting_now = muse_voice_call_awaiting_reply();
         if (speaking || audible_tail || now < caption_until || working_now || awaiting_now) assistant_busy_until = now + 1500000;
@@ -3013,8 +3039,11 @@ static void run_call(bool ptt, size_t waking_chunks)
             ESP_LOGI(TAG, "desync t=%lld state speaking=%d audible_tail=%d caption_hold=%d working=%d awaiting=%d user=%d mic=%d busy_until=%lld queue_frames=%u", (long long)(now/1000), (int)speaking,(int)audible_tail,(int)(now<caption_until),(int)working_now,(int)awaiting_now,(int)user_speaking,(int)mic,(long long)(assistant_busy_until/1000),(unsigned)n);
             prev_speaking=speaking; prev_working=working_now; prev_awaiting=awaiting_now;
         }
+        /* The reply has been seen: the gap hold has done its work.
+         * Clear it, or a short reply leaves Working showing for the
+         * rest of the 6 seconds instead of the next Listening turn. */
+        if (speaking || now < caption_until) reply_wait_until = 0;
         bool genuine_user_turn = user_speaking && mic && !speaking && !audible_tail && now >= caption_until && !awaiting_now && now >= assistant_busy_until;
-        if (genuine_user_turn) caption_until = 0;
         muse_voice_view_t view;
         const char *view_why;
         if (c.hung_up) {
@@ -3033,9 +3062,11 @@ static void run_call(bool ptt, size_t waking_chunks)
         } else if (now < caption_until) {
             view = MUSE_VOICE_VIEW_SPEAKING; view_why = "reply caption hold";
         } else if (!ptt) {
-            bool busy = working_now || awaiting_now || now < assistant_busy_until;
+            bool busy = working_now || awaiting_now || now < assistant_busy_until || now < reply_wait_until;
             view = busy ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING;
-            view_why = busy ? (awaiting_now ? "awaiting reply" : "assistant busy latch") : "caller turn";
+            view_why = busy ? (awaiting_now ? "awaiting reply" :
+                               now < reply_wait_until ? "reply turn not arrived yet" :
+                               "assistant busy latch") : "caller turn";
         } else if (c.release_until || c.awaiting || status.sending) {
             view = MUSE_VOICE_VIEW_THINKING; view_why = "push-to-talk awaiting reply";
         } else if (status.working) {

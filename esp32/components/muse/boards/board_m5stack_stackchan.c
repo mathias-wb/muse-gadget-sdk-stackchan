@@ -2178,7 +2178,7 @@ static void stackchan_motion_task(void *arg)
     bool listening_was = false;
     bool in_call_was = false;
     bool call_ending_was = false;
-    int64_t listening_since_us = 0;
+    int64_t listening_since_us = 0, listening_last_us = 0;
     int listening_start_yaw = YAW_CENTER, listening_start_pitch = PITCH_CENTER;
     /* A push-to-talk turn is lights-only from the press until its
      * reply ends: Listening blue, Thinking purple and Speaking
@@ -2695,6 +2695,7 @@ static void stackchan_motion_task(void *arg)
             listening_was = false;
             thinking_was = false;
             speaking_was = false;
+            listening_last_us = 0;
             thinking_last_us = 0;
             speaking_last_us = 0;
         }
@@ -2784,7 +2785,12 @@ static void stackchan_motion_task(void *arg)
             }
         }
         if (listening_now && !listening_was) {
-            listening_since_us = now;
+            /* Preserve the Listening timeline across a brief call-state
+             * flap, as Thinking and Speaking already do. Restarting it
+             * on every flap made the servos jump in conversation mode. */
+            if (!listening_last_us || now - listening_last_us > 1500000) {
+                listening_since_us = now;
+            }
             listening_start_yaw = sent_yaw;
             listening_start_pitch = sent_pitch;
             if (!in_call && !quiet_hours && torque_active && !low_battery) {
@@ -2793,6 +2799,7 @@ static void stackchan_motion_task(void *arg)
                 hold_present_pose(&sent_yaw, &sent_pitch);
             }
         }
+        if (listening_now) listening_last_us = now;
         listening_was = listening_now;
 
         if (mode != prev_mode || woke) {

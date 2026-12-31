@@ -149,7 +149,9 @@ class MicRingWiringTest(unittest.TestCase):
         call = voice[voice.index("static void run_call("):]
         call = call[:call.index("\n}\n")]
         self.assertIn("bool mic_eligible = mic;", call)
-        self.assertIn("bool ring = capture_now;", call)
+        self.assertIn("bool ring = capture_now ||", call)
+        self.assertIn("now < ring_hold_until", call)
+        self.assertIn("!muse_vc_gate_audible(&c.gate, now)", call)
         self.assertIn("muse_mic_ring_set(ring);", call)
         self.assertLess(call.index("muse_mic_ring_set(ring);"), call.index("muse_mic_ring_set(false);"))
         # Not the idle pre-roll: nothing goes anywhere from it.
