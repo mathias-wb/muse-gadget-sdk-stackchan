@@ -24,7 +24,8 @@ enum GadgetLinkProofTests {
         func onRequestStreaming(_ want: Bool) {}
         func onKeyframeRequest() {}
         func onStreamStopped() {}
-        func onStartRefused(_ reason: String) {}
+        var refusals: [String] = []
+        func onStartRefused(_ reason: String) { refusals.append(reason) }
         func onBufferUpdate(avail: Int64, received: Int64, shown: Int, dropped: Int, decodeMs: Int) {}
         var disconnects: [Bool] = []
         func onDisconnected(wasReady: Bool) { disconnects.append(wasReady) }
@@ -101,6 +102,19 @@ enum GadgetLinkProofTests {
         g.onControl([34, 3, 1])
         check(got() == [.recovery] && !g.proven && g.takeControl().isEmpty, "recovery during a proof: \(got())")
 
+        /* A recovery declaration after a start (Start automatically before the status answer): the start is
+         * refused once, so what feeds it stops; the gadget's refusal of it after that refuses nothing more. */
+        let lr = Listener(), gr = GadgetLink(listener: lr)   /* not closed: its listener hears the refusal */
+        gr.proofRequired = false
+        gr.startStreaming(w: 240, h: 240, fps: 24, kbps: 400, playoutMs: 0)
+        gr.sendFrame(Data(count: 10))
+        gr.onControl([16, 0xFE, 10, 1, 1, 1])
+        check(lr.refusals == ["recovery"] && !gr.streaming() && gr.queuedBytes() == 0, "recovery after a start: \(lr.refusals)")
+        gr.onControl([25, 0x84, 1, 8, 0])
+        check(lr.refusals == ["recovery"], "recovery's refused start: \(lr.refusals)")
+        gr.onControl([16, 0xFE, 10, 1, 1, 1])
+        check(lr.refusals == ["recovery"], "a declaration with no stream refused one: \(lr.refusals)")
+
         /* The app's link: no proof asked (camera, clips, web page): no key, no proof, streams as before. */
         let g2 = GadgetLink(listener: l)
         g2.proofRequired = false
@@ -133,5 +147,14 @@ enum GadgetLinkProofTests {
         g.sendFrame(Data(count: 10))
         check(g.proven && g.queuedBytes() == 10, "no mirror frame after the match")
         _ = l
+
+        var logs: [String] = []
+        g.onDeviceLog = { logs.append($0) }
+        g.onNusLog(Data("first ".utf8))
+        g.onNusLog(Data("line\r\n\nsecond\n".utf8))
+        check(logs == ["first line", "second"], "NUS log lines split across notifications")
+        g.onNusLog(Data(repeating: 65, count: 4097))
+        g.onNusLog(Data("after\n".utf8))
+        check(logs.last == "after", "NUS log buffer did not reset after overflow")
     }
 }

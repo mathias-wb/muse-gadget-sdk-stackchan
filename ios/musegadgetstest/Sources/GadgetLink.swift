@@ -68,6 +68,8 @@ enum Mg {
     static let vpPlayout: UInt8 = 6, vpTiles: UInt8 = 7
     static let bufferDrop: UInt8 = 1
 
+    static let errorRecovery = 8   /* mg_error_code_recovery */
+
     /* An mg_error_code_t as a word ("busy"; "code N" for one this app doesn't know). */
     static func errorName(_ code: Int) -> String {
         let names = ["", "unsupported", "invalid length", "invalid value", "busy", "not found", "proof required",
@@ -209,6 +211,7 @@ final class GadgetLink: VideoLink, CBCentralManagerDelegate, CBPeripheralDelegat
         micLock.unlock()
     }
     var onDeviceLog: ((String) -> Void)?
+    private var logBuf = Data()
     /* [ui_input, ...] notifications (touch events, hid_status), on the BLE queue. */
     var onUiInput: (([UInt8]) -> Void)?
 
@@ -495,6 +498,7 @@ final class GadgetLink: VideoLink, CBCentralManagerDelegate, CBPeripheralDelegat
 
     func disconnected() {
         nusTx = nil
+        logBuf.removeAll()
         proof = nil
         lock.lock()
         per = nil
@@ -687,9 +691,21 @@ final class GadgetLink: VideoLink, CBCentralManagerDelegate, CBPeripheralDelegat
         } else if c.uuid == Mg.control {
             onControl([UInt8](v))
         } else if c.uuid == Mg.nusTx {
-            for line in String(decoding: v, as: UTF8.self).split(separator: "\n") where !line.isEmpty {
-                onDeviceLog?(String(line))
+            onNusLog(v)
+        }
+    }
+
+    func onNusLog(_ data: Data) {
+        logBuf.append(data)
+        while let nl = logBuf.firstIndex(of: 0x0A) {
+            let line = String(decoding: logBuf[logBuf.startIndex..<nl], as: UTF8.self).replacingOccurrences(of: "\r", with: "")
+            logBuf.removeSubrange(logBuf.startIndex...nl)
+            if !line.isEmpty {
+                onDeviceLog?(line)
             }
+        }
+        if logBuf.count > 4096 {
+            logBuf.removeAll()
         }
     }
 
@@ -727,10 +743,18 @@ final class GadgetLink: VideoLink, CBCentralManagerDelegate, CBPeripheralDelegat
             mlog("the gadget is in a recovery mode")
             proofDone(.recovery)   /* trust nothing from it, with or without a key, and run no proof */
             lock.lock()
+            let wasStreaming = isStreaming
             provenFlag = false
             isStreaming = false
             frameQ.removeAll()
+            cur = nil
+            queued = 0
             lock.unlock()
+            if wasStreaming {
+                /* It refuses the start too (mg_error_code_recovery), which then finds no stream:
+                 * refused here, so what feeds the stream stops. */
+                listener?.onStartRefused(Mg.errorName(Mg.errorRecovery))
+            }
             return
         }
         if cmd == Mg.cmdUiInput {

@@ -786,13 +786,25 @@ final class GadgetLink extends VideoLink {
         if (cmd == Mg.CMD_SUPPORTED_FEATURES && v.length > 2 && (v[1] & 0xff) == Mg.SUB_FEATURE
                 && (v[2] & 0xff) == Mg.CMD_REQUEST_STATUS) {
             Log.i(TAG, "the gadget is in a recovery mode");
-            boolean done;
+            boolean done, wasStreaming;
             synchronized (proofLock) {
                 done = finishProof(TokenProof.Outcome.RECOVERY, -1);   /* trust nothing from it, with or without a key, and run no proof */
                 proven = false;
             }
+            synchronized (lock) {
+                wasStreaming = streaming;
+                streaming = false;
+                frameQ.clear();
+                cur = null;
+                queuedBytes = 0;
+            }
             if (done) {
                 proofReport();
+            }
+            if (wasStreaming) {
+                /* It refuses the start too (mg_error_code_recovery), which then finds no stream:
+                 * refused here, so what feeds the stream stops. */
+                l.onStartRefused(Mg.errorName(Mg.ERROR_RECOVERY));
             }
             return;
         }
